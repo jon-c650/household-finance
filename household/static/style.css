@@ -93,7 +93,7 @@ summary { cursor: pointer; color: var(--brand); font-weight: 650; }
 .brand { display: inline-flex; align-items: center; gap: .65rem; font-weight: 750; color: var(--ink); text-decoration: none; line-height: 1.1; }
 .sidebar .brand { color: #fff; padding: .2rem .45rem; }
 .sidebar .brand small { color: var(--nav-ink); font-weight: 500; margin: 0; }
-.mark { display: grid; place-items: center; width: 2.1rem; height: 2.1rem; border-radius: 10px; background: linear-gradient(135deg, #3987e5, #1baf7a); color: #fff; font-weight: 800; }
+.mark { display: grid; place-items: center; flex: none; width: 2.1rem; height: 2.1rem; border-radius: 10px; background: linear-gradient(135deg, #3987e5, #1baf7a); color: #fff; font-weight: 800; }
 .side-cta { display: flex; align-items: center; justify-content: center; gap: .5rem; padding: .65rem; border-radius: var(--radius-sm); background: var(--brand); color: #fff; font-weight: 650; text-decoration: none; }
 .side-cta:hover { background: #3987e5; color: #fff; }
 .sidebar nav { display: grid; gap: .1rem; }
@@ -681,3 +681,4 @@ form[data-autosave] select { min-width: 10.5rem; }
 .sources { margin: .4rem 0; padding-left: 1.1rem; font-size: .9rem; }
 .sources li { margin: .2rem 0; overflow-wrap: anywhere; }
 .project-card .bar { margin-top: .6rem; }
+.mark svg { width: 72%; height: 72%; }

@@ -1,4 +1,4 @@
-{% from "icons.html" import icon %}
+{% from "icons.html" import icon, brand_mark %}
 <!doctype html>
 <html lang="en">
 <head>
@@ -11,6 +11,7 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="apple-mobile-web-app-title" content="Finance">
   <link rel="manifest" href="{{ url_for('manifest') }}">
+  <link rel="icon" href="{{ url_for('static', filename='icon.svg') }}" type="image/svg+xml">
   <link rel="icon" href="{{ url_for('static', filename='icon-192.png') }}" type="image/png">
   <link rel="apple-touch-icon" href="{{ url_for('static', filename='apple-touch-icon.png') }}">
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
@@ -29,7 +30,7 @@
   <a class="skip" href="#main">Skip to content</a>
   {% if signed_in %}
   <aside class="sidebar" aria-label="Main navigation">
-    <a class="brand" href="{{ url_for('dashboard') }}"><span class="mark" aria-hidden="true">H</span><span>Household<br><small>Finance</small></span></a>
+    <a class="brand" href="{{ url_for('dashboard') }}">{{ brand_mark() }}<span>Household<br><small>Finance</small></span></a>
     <a class="side-cta" href="{{ url_for('receipt_capture') }}">{{ icon('camera') }} Snap receipt</a>
     <nav>
       {% for title, links in nav %}
@@ -46,10 +47,10 @@
     </div>
   </aside>
   <header class="mobile-top">
-    <a class="brand" href="{{ url_for('dashboard') }}"><span class="mark" aria-hidden="true">H</span> Household Finance</a>
+    <a class="brand" href="{{ url_for('dashboard') }}">{{ brand_mark() }} Household Finance</a>
   </header>
   {% else %}
-  <header class="public-top"><a class="brand" href="{{ url_for('login') }}"><span class="mark" aria-hidden="true">H</span> Household Finance</a></header>
+  <header class="public-top"><a class="brand" href="{{ url_for('login') }}">{{ brand_mark() }} Household Finance</a></header>
   {% endif %}
   <main id="main" class="content {% block layout %}{% endblock %}">
     {% for kind, message in get_flashed_messages(with_categories=true) %}
