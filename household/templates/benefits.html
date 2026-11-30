@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+{% from "forms.html" import csrf, owner, choices %}
+{% from "icons.html" import icon %}
+{% block title %}FSA & HRA{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div><p class="eyebrow">Health and dependent care reimbursement accounts</p><h1>FSA &amp; HRA</h1></div>
+</div>
+{% for a in accounts %}
+<a class="panel benefit-card" href="{{ url_for('benefit_account', account_id=a.id) }}">
+  <div class="section-head">
+    <div><strong class="benefit-name">{{ a.name }}</strong><small>{{ a.kind }} · {{ owners[a.owner] }} · {{ a.starts }} to {{ a.ends }}{% if a.provider %} · {{ a.provider }}{% endif %}</small></div>
+    {% if a.days_left is not none and a.days_left >= 0 and a.active %}<span class="tag {{ 'warn' if a.days_left <= 45 else '' }}">{{ icon('calendar') }} {{ a.days_left }} days to claim</span>
+    {% elif a.days_left is not none and a.days_left < 0 %}<span class="tag">Claim deadline passed</span>{% endif %}
+  </div>
+  <div class="benefit-stats">
+    <span><small>To submit</small><strong class="amount">{{ a.to_submit|money }}</strong></span>
+    <span><small>Submitted</small><strong class="amount">{{ a.submitted|money }}</strong></span>
+    <span><small>Reimbursed</small><strong class="amount inflow-text">{{ a.reimbursed|money }}</strong></span>
+    {% if a.election %}<span><small>Left of {{ a.election|money }}</small><strong class="amount {{ 'negative' if a.left < 0 }}">{{ a.left|money }}</strong></span>{% endif %}
+  </div>
+  {% if a.election %}<div class="bar s-ok"><span class="w{{ [[(a.used * 100 / a.election)|round|int, 100]|min, 0]|max }}"></span></div>{% endif %}
+  {% if a.missing %}<small><span class="tag warn">{{ icon('alert') }} {{ a.missing }} without a receipt</span></small>{% endif %}
+</a>
+{% else %}
+<section class="panel"><h2>No accounts yet</h2><p class="muted">Add an FSA or HRA below. Then tick eligible purchases from the plan year, or choose the account when you snap a pharmacy or doctor's receipt, and track each claim from <em>to submit</em> to <em>reimbursed</em>.</p></section>
+{% endfor %}
+<section class="panel">
+  <h2>Add an account</h2>
+  <p class="muted small-note">Use one account per plan year. The claim deadline (often called the run-out period) is the last day you can submit receipts for that year.</p>
+  <form class="form-grid" method="post">{{ csrf() }}
+    <label>Name<input name="name" maxlength="80" required placeholder="Health FSA {{ default_start[:4] }}"></label>
+    <label>Type{{ choices('kind', kinds) }}</label>
+    <label>Whose account{{ owner(owners, g.user.slot or 0) }}</label>
+    <label>Administrator (optional)<input name="provider" maxlength="80" placeholder="WEX, HealthEquity, Navia…"></label>
+    <label>Plan year starts<input type="date" name="starts" value="{{ default_start }}" required></label>
+    <label>Plan year ends<input type="date" name="ends" value="{{ default_end }}" required></label>
+    <label>Claim deadline<input type="date" name="deadline" value="{{ default_deadline }}"></label>
+    <label>Annual election ($, optional)<input name="election" inputmode="decimal" placeholder="3200.00"></label>
+    <div class="wide"><button class="primary">{{ icon('plus') }} Add account</button></div>
+  </form>
+</section>
+{% endblock %}

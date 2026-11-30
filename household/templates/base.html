@@ -1,0 +1,79 @@
+{% from "icons.html" import icon %}
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>{% block title %}Overview{% endblock %} · Household Finance</title>
+  <meta name="theme-color" content="#0f1b2d">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Finance">
+  <link rel="manifest" href="{{ url_for('manifest') }}">
+  <link rel="icon" href="{{ url_for('static', filename='icon-192.png') }}" type="image/png">
+  <link rel="apple-touch-icon" href="{{ url_for('static', filename='apple-touch-icon.png') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+  <script src="{{ url_for('static', filename='app.js') }}" defer></script>
+</head>
+{% set signed_in = g.user and session.verified %}
+{% set ep = request.endpoint %}
+{% set nav = [
+  ('', [('dashboard','Overview','home'),('ask','Ask','sparkle'),('inbox','Inbox','inbox'),('accounts_index','Accounts','wallet'),('credit_cards','Credit cards','card'),('assets','Assets','house'),('receipts','Receipts','receipt'),('reports','Reports','chart'),('cashflow','Cash flow','flow')]),
+  ('Planning', [('budgets','Budgets','target'),('savings','Savings','bank'),('savings_plan_page','Savings planner','scale'),('funds','Funds','gift'),('bills','Bills','calendar'),('recurring','Recurring charges','sync'),('expenses','Work expenses','briefcase'),('benefits','FSA & HRA','health'),('projects','Projects','hammer')]),
+  ('Data & settings', [('connections','Bank connections','bank'),('rules','Category rules','tag'),('shopping','Amazon orders','cart'),('activity','Activity log','activity'),('admin_users','Admin','users')]),
+] %}
+{% set scoped = ('dashboard','accounts_index','credit_cards','assets','bills','shopping','reports','budgets','cashflow','savings') %}
+{% set nav_active = {'admin_verify':'admin_users','admin_ai':'admin_users','admin_email':'admin_users','account_page':'accounts_index','receipt_page':'receipts','receipt_capture':'receipts','expense_report':'expenses','benefit_account':'benefits','fund_page':'funds','project_page':'projects'}.get(ep, ep) %}
+<body class="{{ 'app' if signed_in else 'public' }}">
+  <a class="skip" href="#main">Skip to content</a>
+  {% if signed_in %}
+  <aside class="sidebar" aria-label="Main navigation">
+    <a class="brand" href="{{ url_for('dashboard') }}"><span class="mark" aria-hidden="true">H</span><span>Household<br><small>Finance</small></span></a>
+    <a class="side-cta" href="{{ url_for('receipt_capture') }}">{{ icon('camera') }} Snap receipt</a>
+    <nav>
+      {% for title, links in nav %}
+      {% if title %}<p class="nav-title">{{ title }}</p>{% endif %}
+      {% for endpoint, label, ic in links %}{% if endpoint != 'admin_users' or g.user.role == 'admin' %}
+      <a href="{{ url_for(endpoint, view=scope) if endpoint in scoped and scope != 'all' else url_for(endpoint) }}" {% if nav_active == endpoint %}aria-current="page"{% endif %}>{{ icon(ic) }}<span>{{ label }}</span>{% if endpoint == 'inbox' and attention_count %}<span class="badge" aria-label="{{ attention_count }} need attention">{{ attention_count }}</span>{% elif endpoint == 'receipts' and review_count %}<span class="badge quiet-badge" aria-label="{{ review_count }} to review">{{ review_count }}</span>{% endif %}</a>
+      {% endif %}{% endfor %}
+      {% endfor %}
+    </nav>
+    <div class="side-foot">
+      <span class="avatar" aria-hidden="true">{{ g.user.name[:1] }}</span>
+      <a class="who" href="{{ url_for('my_account') }}">{{ g.user.name }}<small>{{ {'admin':'Admin','member':'Full access','viewer':'View only'}[g.user.role] }} · My account</small></a>
+      <form method="post" action="{{ url_for('logout') }}"><input type="hidden" name="csrf" value="{{ session.csrf }}"><button class="icon-button" type="submit" title="Sign out" aria-label="Sign out">{{ icon('logout') }}</button></form>
+    </div>
+  </aside>
+  <header class="mobile-top">
+    <a class="brand" href="{{ url_for('dashboard') }}"><span class="mark" aria-hidden="true">H</span> Household Finance</a>
+  </header>
+  {% else %}
+  <header class="public-top"><a class="brand" href="{{ url_for('login') }}"><span class="mark" aria-hidden="true">H</span> Household Finance</a></header>
+  {% endif %}
+  <main id="main" class="content {% block layout %}{% endblock %}">
+    {% for kind, message in get_flashed_messages(with_categories=true) %}
+    <p class="notice {{ kind }}" role="status">{{ icon('alert' if kind == 'error' else 'check') }}<span>{{ message }}</span></p>
+    {% endfor %}
+    {% block content %}{% endblock %}
+  </main>
+  {% if signed_in %}
+  <nav class="tabbar" aria-label="Quick navigation">
+    <a href="{{ url_for('dashboard') }}" {% if nav_active == 'dashboard' %}aria-current="page"{% endif %}>{{ icon('home') }}<span>Overview</span></a>
+    <a href="{{ url_for('inbox') }}" {% if nav_active == 'inbox' %}aria-current="page"{% endif %}>{{ icon('inbox') }}<span>Inbox</span>{% if attention_count %}<span class="count" aria-label="{{ attention_count }} need attention">{{ attention_count }}</span>{% endif %}</a>
+    <a class="tab-snap" href="{{ url_for('receipt_capture') }}" {% if ep == 'receipt_capture' %}aria-current="page"{% endif %}>{{ icon('camera') }}<span>Snap</span></a>
+    <a href="{{ url_for('budgets') }}" {% if nav_active == 'budgets' %}aria-current="page"{% endif %}>{{ icon('target') }}<span>Budgets</span></a>
+    <details class="more">
+      <summary>{{ icon('menu') }}<span>More</span></summary>
+      <div class="sheet">
+        {% for title, links in nav %}{% for endpoint, label, ic in links %}{% if endpoint not in ('dashboard','inbox','budgets') and (endpoint != 'admin_users' or g.user.role == 'admin') %}
+        <a href="{{ url_for(endpoint) }}">{{ icon(ic) }}{{ label }}</a>
+        {% endif %}{% endfor %}{% endfor %}
+        <a href="{{ url_for('my_account') }}">{{ icon('lock') }}My account</a>
+        <form method="post" action="{{ url_for('logout') }}"><input type="hidden" name="csrf" value="{{ session.csrf }}"><button class="sheet-button" type="submit">{{ icon('logout') }}Sign out</button></form>
+      </div>
+    </details>
+  </nav>
+  {% endif %}
+</body>
+</html>

@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<meta name="supported-color-schemes" content="light">
+<title>{{ title }}</title>
+</head>
+{#- Email clients ignore stylesheets, so every style is inline; layout uses tables so Outlook renders it too.
+    No images or remote resources: nothing loads from the internet when the email is opened. -#}
+<body style="margin:0;padding:0;background:#eef1f5;-webkit-text-size-adjust:100%;">
+<div style="display:none;max-height:0;overflow:hidden;opacity:0;">{% block preview %}{% endblock %}</div>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background:#eef1f5;">
+<tr><td align="center" style="padding:24px 12px;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:600px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#1c2430;">
+  <tr><td style="background:#0f1b2d;border-radius:14px 14px 0 0;padding:22px 26px;">
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr>
+      <td style="vertical-align:middle;width:40px;"><div style="width:34px;height:34px;line-height:34px;border-radius:9px;background:#2f6fd6;color:#ffffff;font-weight:800;font-size:18px;text-align:center;">H</div></td>
+      <td style="vertical-align:middle;padding-left:10px;">
+        <div style="color:#9fb3cf;font-size:12px;letter-spacing:.06em;text-transform:uppercase;font-weight:700;">Household Finance</div>
+        <div style="color:#ffffff;font-size:20px;font-weight:700;margin-top:2px;">{{ title }}</div>
+      </td>
+      {% block header_right %}{% endblock %}
+    </tr></table>
+  </td></tr>
+  <tr><td style="background:#ffffff;border-radius:0 0 14px 14px;padding:8px 26px 26px;">
+    {% block content %}{% endblock %}
+    {% block button %}<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin-top:24px;"><tr>
+      <td style="background:#2f6fd6;border-radius:9px;"><a href="{{ link('/') }}" style="display:inline-block;padding:12px 22px;color:#ffffff;font-weight:700;font-size:15px;text-decoration:none;">Open Household Finance</a></td>
+    </tr></table>{% endblock %}
+  </td></tr>
+  <tr><td style="padding:16px 8px;text-align:center;color:#6b7686;font-size:12px;line-height:1.5;">
+    Sent by your Household Finance app. <a href="{{ link('/account/settings') }}" style="color:#4a5a70;">Change what you receive</a>.
+  </td></tr>
+</table>
+</td></tr>
+</table>
+</body>
+</html>

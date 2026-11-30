@@ -1,0 +1,137 @@
+{% extends "base.html" %}
+{% from "charts.html" import catlink %}
+{% from "forms.html" import csrf %}
+{% from "icons.html" import icon %}
+{% from "charts.html" import bar %}
+{% block title %}Inbox{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div><p class="eyebrow">{{ 'Nothing needs you right now' if not total else total ~ (' items need' if total != 1 else ' item needs') ~ ' attention' }}</p><h1>Inbox</h1></div>
+</div>
+{% if not total and not items.suggestions %}
+<section class="panel empty-state">
+  <span class="big-check">{{ icon('check') }}</span>
+  <h2>All caught up</h2>
+  <p class="muted">Every transaction has a category, receipts are matched, and nothing is due this week.</p>
+</section>
+{% endif %}
+
+{% if items.connections %}
+<section class="panel inbox-group critical">
+  <div class="section-head"><h2>{{ icon('alert') }} Bank sync needs attention</h2><span class="tag bad">{{ items.connections|length }}</span></div>
+  {% for c in items.connections %}
+  <div class="list-row"><div><strong>{{ c.provider }} · {{ c.label }}</strong><small>{{ c.last_status or 'Has not synced recently' }}{% if c.last_sync %} · last synced {{ c.last_sync[:10] }}{% endif %}</small></div>
+    <a class="button-link" href="{{ url_for('connections') }}">Open</a></div>
+  {% endfor %}
+</section>
+{% endif %}
+
+{% if items.bills %}
+<section class="panel inbox-group">
+  <div class="section-head"><h2>{{ icon('calendar') }} Bills due this week</h2><span class="tag">{{ items.bills|length }}</span></div>
+  <p class="muted small-note">Bills are marked paid automatically when a matching payment shows up in the account. Use “Mark paid” if you paid another way.</p>
+  {% for b in items.bills %}
+  <div class="list-row"><div><strong>{{ b.name }}</strong><small>{{ b.account_name }} · {{ b.cadence }}</small></div>
+    <div class="inline">
+      <div class="end"><strong class="amount">{{ b.amount|money }}</strong><small>{% if b.due < today %}<span class="tag bad">{{ icon('alert') }} Overdue {{ b.due }}</span>{% elif b.due == today %}<span class="tag warn">Due today</span>{% else %}Due {{ b.due }}{% endif %}</small></div>
+      <form method="post" action="{{ url_for('update_bill', bill_id=b.id, action='advance') }}">{{ csrf() }}<input type="hidden" name="due" value="{{ b.due }}"><input type="hidden" name="next" value="inbox"><button>Mark paid</button></form>
+    </div></div>
+  {% endfor %}
+</section>
+{% endif %}
+
+{% if items.budgets %}
+<section class="panel inbox-group">
+  <div class="section-head"><h2>{{ icon('chart') }} Budgets near the limit</h2><a href="{{ url_for('budgets') }}">All budgets →</a></div>
+  {% for b in items.budgets %}
+  <div class="spend-row">
+    <div class="section-head">{{ catlink(b.category, month_start, today) }}
+      <span>{% if b.status == 'over' %}<span class="tag bad">{{ icon('alert') }} Over by {{ (-b.left)|money }}</span>{% else %}<span class="tag warn">{{ b.left|money }} left</span>{% endif %} <strong class="amount">{{ b.spent|money }}</strong> <small class="inline-small">of {{ b.amount|money }}</small></span></div>
+    {{ bar(b.spent, b.amount, 's-' ~ b.status) }}
+  </div>
+  {% endfor %}
+</section>
+{% endif %}
+
+{% if items.fsa %}
+<section class="panel inbox-group">
+  <div class="section-head"><h2>{{ icon('health') }} FSA / HRA claims to submit</h2><a href="{{ url_for('benefits') }}">All accounts →</a></div>
+  {% for b in items.fsa %}
+  <div class="list-row"><div><strong>{{ b.name }}</strong><small>{{ b.count }} expense{{ 's' if b.count != 1 }} waiting{% if b.missing %} · {{ b.missing }} without a receipt{% endif %}{% if b.deadline %} · claim by {{ b.deadline }}{% endif %}</small></div>
+    <div class="inline"><strong class="amount">{{ b.total|money }}</strong>{% if b.urgent %}<span class="tag warn">{{ b.days_left }} days left</span>{% endif %}
+      <a class="button-link" href="{{ url_for('benefit_account', account_id=b.id) }}">Open</a></div></div>
+  {% endfor %}
+</section>
+{% endif %}
+
+{% if items.uncategorized %}
+<section class="panel inbox-group">
+  <div class="section-head"><h2>{{ icon('tag') }} Transactions to categorize</h2><span class="tag">{{ items.uncategorized_groups }} merchant{{ 's' if items.uncategorized_groups != 1 }}</span></div>
+  <p class="muted small-note">Each row is one merchant, covering every month. Saving sets all of them; “Always” also saves a rule, so earlier and future transactions from that merchant are categorized automatically.{% if ai_name %} Suggestions marked <span class="tag ai">AI</span> come from {{ ai_name }}; check them before saving.{% endif %}</p>
+  {% if ai_name %}<div class="inline wrap ai-actions">
+    {% if unsuggested %}<form method="post" action="{{ url_for('inbox_suggest') }}">{{ csrf() }}<button data-busy="Asking {{ ai_name }}…">{{ icon('sparkle') }} Suggest categories ({{ unsuggested }})</button></form>{% endif %}
+    {% if items.uncategorized|selectattr('suggested')|list %}<form class="inline" method="post" action="{{ url_for('inbox_accept_all') }}" data-confirm="Apply every AI suggestion shown here, for all months? You can still change any transaction afterwards.">{{ csrf() }}<button>{{ icon('check') }} Accept all suggestions</button><label class="check"><input type="checkbox" name="remember" value="1" checked> and remember them</label></form>{% endif %}
+  </div>{% endif %}
+  {% for u in items.uncategorized %}
+  <form class="categorize-row" method="post" action="{{ url_for('inbox_categorize') }}">
+    {{ csrf() }}<input type="hidden" name="group" value="{{ u.key }}">
+    <div class="who-what"><strong>{{ u.label }}</strong><small class="raw-memo">{{ u.memo|truncate(70, true, '…') }}</small><small>{{ u.n }} transaction{{ 's' if u.n != 1 }}{% if u.memos|length > 1 %} across {{ u.memos|length }} descriptions{% endif %} · latest {{ u.latest }}{% if u.suggested %} · <span class="tag ai">{{ icon('sparkle') }} AI: {{ u.suggested }}</span>{% endif %}</small></div>
+    <strong class="amount {{ 'inflow-text' if u.total > 0 }}">{{ u.total|money }}</strong>
+    <label class="sr-only" for="c{{ loop.index }}">Category for {{ u.memo }}</label>
+    <select id="c{{ loop.index }}" name="category">{% if not u.suggested %}<option value="" disabled selected>Choose…</option>{% endif %}{% for c in categories %}<option {% if c == u.suggested %}selected{% endif %}>{{ c }}</option>{% endfor %}</select>
+    <label class="check" {% if u.rule %}title="Rule: description contains “{{ u.rule }}”"{% endif %}><input type="checkbox" name="remember" value="1" {% if u.rule %}checked{% else %}disabled{% endif %}> Always</label>
+    <button class="primary">Save</button>
+  </form>
+  {% endfor %}
+  {% if items.uncategorized_groups > items.uncategorized|length %}<p class="muted small-note">Showing the {{ items.uncategorized|length }} most recent of {{ items.uncategorized_groups }} merchants. Saving these brings in the rest.</p>{% endif %}
+</section>
+{% endif %}
+
+{% if items.review %}
+<section class="panel inbox-group">
+  <div class="section-head"><h2>{{ icon('receipt') }} Receipts to check</h2><span class="tag warn">{{ items.review|length }}</span></div>
+  {% for r in items.review %}
+  <div class="list-row"><div><strong>{{ r.merchant or 'Receipt from ' ~ r.uploaded[:10] }}</strong><small>The total or date could not be read</small></div>
+    <a class="button-link" href="{{ url_for('receipt_page', receipt_id=r.id) }}">Review</a></div>
+  {% endfor %}
+</section>
+{% endif %}
+
+{% if items.unmatched %}
+<section class="panel inbox-group">
+  <div class="section-head"><h2>{{ icon('card') }} Receipts with no bank charge</h2><span class="tag">{{ items.unmatched|length }}</span></div>
+  <p class="muted small-note">No charge for these amounts arrived within 10 days. Link one by hand, record it as a cash purchase, or ignore it.</p>
+  {% for r in items.unmatched %}
+  <div class="list-row"><div><strong>{{ r.merchant }}</strong><small>{{ r.purchased }} · {{ catlink(r.category) }}</small></div>
+    <div class="inline"><strong class="amount">{{ r.total|money }}</strong>
+      <a class="button-link" href="{{ url_for('receipt_page', receipt_id=r.id) }}">Match</a>
+      <form method="post" action="{{ url_for('inbox_dismiss') }}">{{ csrf() }}<input type="hidden" name="kind" value="receipt"><input type="hidden" name="key" value="{{ r.id }}"><button class="quiet">Ignore</button></form></div></div>
+  {% endfor %}
+</section>
+{% endif %}
+
+{% if items.increases %}
+<section class="panel inbox-group">
+  <div class="section-head"><h2>{{ icon('up') }} Price increases</h2><span class="tag warn">{{ items.increases|length }}</span></div>
+  {% for r in items.increases %}
+  <div class="list-row"><div><strong>{{ r.name }}</strong><small>{{ r.cadence }} · {{ r.account_name }} · charged {{ r.last_date }}</small></div>
+    <div class="inline"><span class="amount"><s class="muted">{{ r.increase[0]|money }}</s> → <strong>{{ r.increase[1]|money }}</strong></span>
+      <form method="post" action="{{ url_for('inbox_dismiss') }}">{{ csrf() }}<input type="hidden" name="kind" value="increase"><input type="hidden" name="key" value="{{ r.key }}:{{ r.last_date }}"><button class="quiet">Got it</button></form></div></div>
+  {% endfor %}
+</section>
+{% endif %}
+
+{% if items.suggestions %}
+<section class="panel inbox-group suggestion">
+  <div class="section-head"><h2>{{ icon('sync') }} Recurring charges found</h2><a href="{{ url_for('recurring') }}">See all →</a></div>
+  <p class="muted small-note">These repeat on a schedule. Track one as a bill to get due-date reminders and have it marked paid automatically.</p>
+  {% for r in items.suggestions %}
+  <div class="list-row"><div><strong>{{ r.name }}</strong><small>{{ r.cadence }} · about {{ r.typical|money }} · next around {{ r.next_date }}</small></div>
+    <div class="inline">
+      <form method="post" action="{{ url_for('recurring_action', action='track') }}">{{ csrf() }}<input type="hidden" name="key" value="{{ r.key }}"><input type="hidden" name="next" value="inbox"><button>Track as bill</button></form>
+      <form method="post" action="{{ url_for('recurring_action', action='dismiss') }}">{{ csrf() }}<input type="hidden" name="key" value="{{ r.key }}"><input type="hidden" name="next" value="inbox"><button class="quiet">Not a bill</button></form>
+    </div></div>
+  {% endfor %}
+</section>
+{% endif %}
+{% endblock %}

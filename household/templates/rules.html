@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% from "forms.html" import csrf, choices %}
+{% block title %}Category rules{% endblock %}
+{% block content %}
+<div class="page-head"><h1>Category rules</h1>
+  <form method="post" action="{{ url_for('apply_rules') }}">{{ csrf() }}<button>Apply rules to uncategorized</button></form></div>
+<section class="panel">
+  <h2>Add a rule</h2>
+  <p class="muted">Imported and synced transactions whose description contains the text get the category. Your rules run first, then built-in merchant keywords (for example Shell, Chevron and Costco Gas → Gas &amp; fuel).</p>
+  <form class="form-grid" method="post">{{ csrf() }}
+    <label>Description contains<input name="pattern" maxlength="80" required placeholder="kwik trip"></label>
+    <label>Category{{ choices('category', categories) }}</label>
+    <div><button class="primary">Save rule</button></div>
+  </form>
+</section>
+<section class="panel">
+  <h2>Your rules</h2>
+  {% for r in rules %}
+  <div class="list-row"><div><strong>{{ r.pattern }}</strong><small>→ {{ r.category }}</small></div>
+    <form method="post" action="{{ url_for('delete_rule', rule_id=r.id) }}">{{ csrf() }}<button class="quiet">Delete</button></form></div>
+  {% else %}<p class="muted">No rules yet. Checking “Always use this category” on a receipt also creates one.</p>{% endfor %}
+</section>
+{% if uncategorized %}
+<section class="panel">
+  <h2>Most common uncategorized descriptions</h2>
+  {% for u in uncategorized %}
+  <div class="list-row"><div><strong>{{ u.memo }}</strong><small>{{ u.n }} transaction{{ 's' if u.n != 1 }} · {{ u.total|money }}</small></div></div>
+  {% endfor %}
+</section>
+{% endif %}
+{% endblock %}

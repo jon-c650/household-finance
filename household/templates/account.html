@@ -1,0 +1,163 @@
+{% extends "base.html" %}
+{% from "cardart.html" import card_art %}
+{% from "forms.html" import csrf, choices, owner, csv_fields, pagination %}
+{% block title %}{{ account.name }}{% endblock %}
+{% block content %}
+<a class="back" href="{{ url_for('accounts_index') }}">← Accounts</a>
+<div class="page-head">
+  <div class="account-title">{% if account.kind == 'Credit card' %}{{ card_art(account, 'medium') }}{% endif %}<div><p class="period">{{ account.institution }} · {{ account.kind }} · {{ owners[account.owner] }}</p><h1>{{ account.name }}</h1></div></div>
+  <div class="balance"><strong>{{ current|money }}</strong><small>Recorded balance</small>
+    {% if bank and bank.show_available %}<small class="bank-line">Bank shows {{ bank.available|money }} available{% if bank.pending_count %}, including pending{% endif %}</small>
+    {% elif bank and bank.credit is not none %}<small class="bank-line">{{ bank.credit|money }} credit available{% if bank.credit_source == 'limit' %} of {{ bank.limit|money }}{% endif %}</small>
+    {% elif account.kind == 'Credit card' %}<small class="bank-line">Add the credit limit under “Edit account details” to see available credit.</small>{% endif %}</div>
+</div>
+{% if not in_use %}
+<div class="notice warn delete-offer">
+  <p>This account is empty and isn't synced with a bank. If it was created by mistake, you can delete it. Its activity-log entries are kept.</p>
+  <form method="post" action="{{ url_for('remove_account', account_id=account.id) }}" data-confirm="Delete {{ account.name }}? This can't be undone.">
+    {{ csrf() }}<button class="danger">Delete account</button></form>
+</div>
+{% endif %}
+<div class="panel tools">
+  <details><summary>Import an OFX or QFX file</summary>
+    <p class="muted">Most banks offer a “Quicken”, “QFX” or “OFX” download. It includes stable IDs, so repeated imports are skipped automatically. For automatic syncing, connect the bank on the <a href="{{ url_for('connections') }}">Banks</a> page.</p>
+    <form method="post" enctype="multipart/form-data" class="form-grid" action="{{ url_for('ofx_import', account_id=account.id) }}">
+      {{ csrf() }}<label class="wide">OFX / QFX file<input type="file" name="file" accept=".ofx,.qfx,.qbo,application/x-ofx" required></label>
+      <div class="wide"><button class="primary">Import OFX</button></div>
+    </form>
+  </details>
+  <details><summary>Import a CSV file</summary>
+    <p class="muted">Review your export first and include a stable transaction ID when available. Import dates after {{ account.opened }}.</p>
+    <form method="post" enctype="multipart/form-data" class="form-grid" action="{{ url_for('ledger_import', account_id=account.id) }}">
+      {{ csrf() }}{{ csv_fields() }}<div class="wide"><button class="primary">Import CSV</button></div>
+    </form>
+  </details>
+  <details><summary>Record a transaction</summary>
+    <form method="post" class="form-grid" action="{{ url_for('add_entry', account_id=account.id) }}">
+      {{ csrf() }}
+      <label>Date<input type="date" name="posted" value="{{ today }}" max="{{ today }}" required></label>
+      <label>Description<input name="memo" maxlength="500" required></label>
+      <label>Signed amount ($)<input name="amount" inputmode="decimal" placeholder="-15.00" required></label>
+      <label>Category{{ choices('category', categories) }}</label>
+      <div class="wide"><button class="primary">Add transaction</button></div>
+    </form>
+  </details>
+  <details><summary>Edit account details</summary>
+    <form method="post" class="form-grid" action="{{ url_for('edit_account', account_id=account.id) }}">
+      {{ csrf() }}
+      <label>Name<input name="name" maxlength="120" value="{{ account.name }}" required></label>
+      <label>Type{{ choices('kind', kinds, account.kind) }}</label>
+      <label>Owner{{ owner(owners, account.owner) }}</label>
+      {% if account.kind == 'Credit card' %}<label>Credit limit ($)<input name="credit_limit" inputmode="decimal" value="{{ '%.2f'|format(bank.limit / 100) if bank and bank.limit is not none else '' }}" placeholder="Leave blank if the bank reports it"></label>{% endif %}
+      <div class="wide"><button class="primary">Save account</button></div>
+    </form>
+  </details>
+  {% if account.kind == 'Credit card' %}<details><summary>Card picture</summary>
+    <p class="muted">Upload a picture of the card's front so it's easy to spot: a photo of the card, or the card image from the issuer's website. Don't include the full card number (cover it, or use the issuer's picture). Without a picture, a card face in the color you choose is shown.</p>
+    <form class="form-grid compact" method="post" enctype="multipart/form-data" action="{{ url_for('card_look', account_id=account.id) }}">
+      {{ csrf() }}<input type="hidden" name="action" value="picture">
+      <label class="wide">Card picture<input type="file" name="file" accept="image/*" required></label>
+      <div><button class="primary">Save picture</button></div>
+    </form>
+    {% if account.style.has_image %}<form method="post" action="{{ url_for('card_look', account_id=account.id) }}">{{ csrf() }}<input type="hidden" name="action" value="remove-picture"><button class="quiet">Remove the picture</button></form>{% endif %}
+    <form class="form-grid compact form-top" method="post" action="{{ url_for('card_look', account_id=account.id) }}">
+      {{ csrf() }}<input type="hidden" name="action" value="face">
+      <label>Card color<select name="color">{% for key, label in card_colors.items() %}<option value="{{ key }}" {% if account.style.color == key %}selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
+      <label>Network<select name="network">{% for n in card_networks %}<option value="{{ n }}" {% if account.style.network == n %}selected{% endif %}>{{ n or 'Not shown' }}</option>{% endfor %}</select></label>
+      <label>Last 4 digits<input name="last4" inputmode="numeric" maxlength="4" value="{{ account.style.last4 }}"></label>
+      <div><button>Save card face</button></div>
+    </form>
+  </details>{% endif %}
+  {% if in_use %}<details><summary>Delete this account</summary>
+    <p class="muted">This account can't be deleted because {{ in_use }}. Only empty accounts that aren't synced with a bank, such as one created by mistake, can be deleted. To stop syncing it, choose “Don't sync” for it on the <a href="{{ url_for('connections') }}">Banks</a> page.</p>
+  </details>{% endif %}
+</div>
+{% if pending %}
+<section class="panel" id="pending">
+  <div class="section-head"><h2>Pending at the bank</h2><span class="group-total {{ 'negative' if bank.pending_total < 0 }}">{{ bank.pending_total|money }}</span></div>
+  <p class="muted">These haven’t posted yet, so they aren’t in the recorded balance, reports or budgets. They move to Transactions once the bank posts them. Last checked {{ bank.as_of[:10] }}.</p>
+  <div class="table-scroll"><table class="pending-table"><thead><tr><th>Date</th><th>Description</th><th class="end">Amount</th></tr></thead>
+    <tbody>{% for item in pending %}<tr><td>{{ item.seen or '—' }}</td><td>{{ item.memo }}</td><td class="end amount">{{ item.amount|money }}</td></tr>{% endfor %}</tbody>
+  </table></div>
+</section>
+{% endif %}
+<section class="panel">
+  <h2>Transactions</h2>
+  {% if entries %}
+  <div class="table-scroll"><table><thead><tr><th>Date</th><th>Description</th><th class="end">Amount</th><th>Category</th><th>Ledger status</th></tr></thead>
+    <tbody>{% for entry in entries %}<tr>
+      <td>{{ entry.posted }}</td><td>{{ entry.memo }}</td><td class="end amount">{{ entry.amount|money }}</td>
+      <td><form class="inline" method="post" data-autosave action="{{ url_for('categorize', account_id=account.id, entry_id=entry.id, page=page) }}">
+        {{ csrf() }}<label class="sr-only" for="cat-{{ entry.id }}">Category for {{ entry.memo }}</label>
+        <span class="swatch c{{ entry.category|cat }}" aria-hidden="true"></span><select id="cat-{{ entry.id }}" name="category">{% for category in categories %}<option data-slot="{{ category|cat }}" {% if category == entry.category %}selected{% endif %}>{{ category }}</option>{% endfor %}</select>
+        <button class="quiet autosave-button">Save</button><span class="autosave-status" role="status"></span></form></td>
+      <td><form method="post" action="{{ url_for('entry_status', account_id=account.id, entry_id=entry.id, page=page) }}">
+        {{ csrf() }}
+        <button class="quiet" name="status" value="{{ 'include' if entry.excluded else 'exclude' }}">{{ 'Restore excluded entry' if entry.excluded else 'Exclude entry' }}</button>
+      </form></td>
+    </tr>{% endfor %}</tbody>
+  </table></div>
+  {{ pagination('account_page', page, more, {'account_id': account.id}) }}
+  {% else %}<p class="muted">Import a CSV or add a transaction to start the ledger.</p>{% endif %}
+</section>
+<section class="panel" id="reconcile">
+  <h2>Reconcile statements</h2>
+  <p class="muted">Opening balance {{ account.opening|money }} on {{ account.opened }}. Compare a statement's closing balance with the ledger on the same date.</p>
+  {% if review %}
+  <div class="statement-review">
+    <h3>Check the statement you uploaded</h3>
+    {% set too_early = review.ending and review.ending < account.opened %}
+    {% if too_early %}<div class="notice warn">This statement closed on {{ review.ending }}, before this account's records in the app begin ({{ account.opened }}), so there's nothing to compare it with. You can still keep the PDF{% if account.kind == 'Credit card' %} and use its credit limit{% endif %}.</div>{% endif %}
+    <p class="muted">Read from <strong>{{ review.filename }}</strong>. Compare each figure with the PDF before recording it{% if review.closing is none or review.ending is none %}, and fill in anything that couldn't be found{% endif %}.{% if account.kind in debts %} Enter the new balance as the statement prints what you owe; a credit balance is negative.{% endif %} <a href="{{ url_for('statement_file_pdf', file_id=review.id) }}">Download the PDF</a></p>
+    <form class="form-grid compact" method="post" action="{{ url_for('statement_record', file_id=review.id) }}">
+      {{ csrf() }}
+      <label>Closing date<input type="date" name="ending" value="{{ review.ending or '' }}" max="{{ today }}" required></label>
+      <label>New balance, as printed ($)<input name="closing" inputmode="decimal" value="{{ '%.2f'|format(review.closing / 100) if review.closing is not none else '' }}" required></label>
+      {% if account.kind == 'Credit card' %}
+      <label>Credit limit ($)<input name="credit_limit" inputmode="decimal" value="{{ '%.2f'|format(review.credit_limit / 100) if review.credit_limit is not none else '' }}"></label>
+      <label class="check"><input type="checkbox" name="save_limit" value="1" {% if review.credit_limit is not none %}checked{% endif %}> Use this as the card's credit limit</label>
+      {% endif %}
+      <div class="wide inline wrap">
+        {% if too_early %}<button class="primary" name="keep_only" value="1">Keep the PDF without comparing</button>
+        {% else %}<button class="primary">Record statement</button>
+        <button class="quiet" name="keep_only" value="1">Keep the PDF without comparing</button>{% endif %}</div>
+    </form>
+    <form method="post" action="{{ url_for('statement_discard', file_id=review.id) }}">{{ csrf() }}<button class="quiet">Discard this upload</button></form>
+  </div>
+  {% else %}
+  <form class="form-grid compact" method="post" enctype="multipart/form-data" action="{{ url_for('statement_upload', account_id=account.id) }}">
+    {{ csrf() }}
+    <label class="wide">Upload a statement PDF<input type="file" name="file" accept=".pdf,application/pdf" required>
+      <small>The app reads the closing date, new balance{% if account.kind == 'Credit card' %} and credit limit{% endif %} for you to check. The PDF is kept with the statement.</small></label>
+    <div><button class="primary" data-busy="Reading…">Read statement</button></div>
+  </form>
+  {% endif %}
+  <details class="manual-statement"><summary>Or type the figures in</summary>
+  <p class="muted">Use negative amounts for balances owed.</p>
+  <form class="form-grid compact" method="post" action="{{ url_for('statement', account_id=account.id) }}">
+    {{ csrf() }}
+    <label>Statement end date<input type="date" name="ending" min="{{ account.opened }}" max="{{ today }}" required></label>
+    <label>Closing balance ($)<input name="observed" inputmode="decimal" required></label>
+    <div><button class="primary">Compare balance</button></div>
+  </form>
+  </details>
+  {% if statements %}
+  <p class="muted">Each bank sync also records the bank's balance for that day, so those rows appear here too.</p>
+  <div class="table-scroll"><table><thead><tr><th>Date</th><th>Statement</th><th>Ledger</th><th>Difference</th><th><span class="sr-only">Remove</span></th></tr></thead>
+    <tbody>{% for row in statements %}<tr><td>{{ row.ending }}{% if pdfs.get(row.ending) %} <a href="{{ url_for('statement_file_pdf', file_id=pdfs[row.ending]) }}">PDF</a>{% endif %}</td><td>{{ row.observed|money }}</td><td>{{ row.expected|money }}</td><td>{{ (row.observed-row.expected)|money if row.observed != row.expected else 'Matched' }}</td>
+      <td class="end"><form method="post" action="{{ url_for('statement_remove', account_id=account.id, ending=row.ending) }}" data-confirm="Remove the {{ row.ending }} statement?">{{ csrf() }}<button class="quiet">Remove</button></form></td></tr>{% endfor %}</tbody>
+  </table></div>
+  {% endif %}
+  {% if kept %}
+  <h3 class="kept-title">Statement PDFs</h3>
+  {% for f in kept %}<div class="list-row"><div><strong>{{ f.ending or 'No date' }}</strong><small>{{ f.filename }}{% if f.closing is not none %} · new balance {{ f.closing|money }}{% endif %} · {{ 'compared with the ledger' if f.compared else 'kept for reference, not compared' }}</small></div>
+    <div class="inline"><a href="{{ url_for('statement_file_pdf', file_id=f.id) }}">Download</a>
+      <form method="post" action="{{ url_for('statement_file_delete', file_id=f.id) }}" data-confirm="Delete {{ f.filename }}? This can't be undone.">{{ csrf() }}<button class="quiet">Delete</button></form></div></div>{% endfor %}
+  {% endif %}
+</section>
+<section class="panel">
+  <h2>Account activity</h2>
+  {% for log in logs %}<div class="list-row"><div><strong>{{ log.action }}</strong><small>{{ log.detail }}</small></div><small>{{ log.happened[:10] }} · {{ log.actor }}</small></div>
+  {% else %}<p class="muted">No activity yet.</p>{% endfor %}
+</section>
+{% endblock %}

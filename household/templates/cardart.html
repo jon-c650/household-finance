@@ -1,0 +1,24 @@
+{# Simple drawn network marks (not official artwork), so a card without a picture is still easy to recognise. #}
+{% macro network_mark(network) %}
+{%- if network == 'Mastercard' %}<span class="face-network net-mastercard" title="Mastercard"><i></i><i></i><span class="sr-only">Mastercard</span></span>
+{%- elif network == 'Visa' %}<span class="face-network net-visa" title="Visa">VISA</span>
+{%- elif network == 'American Express' %}<span class="face-network net-amex" title="American Express">AMEX</span>
+{%- elif network == 'Discover' %}<span class="face-network net-discover" title="Discover">DISC<i></i>VER</span>
+{%- else %}<span class="face-network net-store">{{ network }}</span>{% endif %}
+{%- endmacro %}
+
+{# A credit card's look: the uploaded picture, or a colored card face with its name, last 4 digits and network. #}
+{% macro card_art(account, size='') %}{% set st = account.style %}
+{%- if st and st.has_image -%}
+<img class="card-art {{ size }}" src="{{ url_for('card_picture', account_id=account.id, v=st.version) }}" alt="{{ account.name }} card">
+{%- else -%}
+<span class="card-art face art-{{ st.color if st else 'navy' }} {{ size }}" role="img" aria-label="{{ account.name }} card">
+  <span class="face-chip" aria-hidden="true"></span>
+  <span class="face-name">{{ account.name|replace('(' ~ (st.last4 if st else '') ~ ')', '')|trim|truncate(28, true, '…') }}</span>
+  {% if st and st.last4 %}<span class="face-number">•••• {{ st.last4 }}</span>{% endif %}
+  {% if st and st.network %}{{ network_mark(st.network) }}{% endif %}
+</span>
+{%- endif %}{% endmacro %}
+
+{# The small version used in account lists, in place of the institution initials. #}
+{% macro account_mark(account) %}{% if account.kind == 'Credit card' %}{{ card_art(account, 'mini') }}{% else %}<span class="avatar-mark k-{{ 'loan' if account.kind in ('Mortgage','Auto loan','Financing','Other debt') else 'asset' if account.kind in ('Property','Vehicle','Other asset') else 'bank' }}" aria-hidden="true">{{ account.institution[:2] }}</span>{% endif %}{% endmacro %}

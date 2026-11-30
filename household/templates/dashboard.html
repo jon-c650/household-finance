@@ -1,0 +1,96 @@
+{% extends "base.html" %}
+{% from "cardart.html" import account_mark %}
+{% from "charts.html" import catlink %}
+{% from "forms.html" import scope_picker, csrf, bank_line %}
+{% from "icons.html" import icon %}
+{% from "charts.html" import donut_chart, bar %}
+{% from "ask_box.html" import ask_box %}
+{% block content %}
+<div class="page-head overview-head">
+  <div><p class="eyebrow">{{ month_label }}</p><h1>Hello, {{ g.user.name }}</h1></div>
+  {{ scope_picker('dashboard', scope) }}
+</div>
+{% if ai_ready %}{{ ask_box() }}{% endif %}
+<section class="summary-card">
+  <div class="summary-head"><span class="summary-icon">{{ icon('sparkle') if summary.ai else icon('chart') }}</span><h2>{{ summary.month }} so far</h2></div>
+  <p class="summary-text">{{ summary.text }}</p>
+  <div class="summary-foot">
+    <small>{% if summary.ai %}Written by {{ summary.source }} from your numbers · {{ summary.created[11:16] }}{% elif summary.stale %}New transactions since the last write-up, so this is the plain version{% else %}Plain summary from your numbers{% endif %}</small>
+    <span class="inline wrap">
+      <details class="summary-facts"><summary>The figures</summary><ul>{% for l in summary.lines %}<li>{{ l }}</li>{% endfor %}</ul></details>
+      {% if summary.can_write %}<form method="post" action="{{ url_for('summary_refresh', view=scope if scope != 'all' else None) }}">{{ csrf() }}<button class="quiet small-button" data-busy="Writing…">{{ icon('sparkle') }} {{ 'Rewrite' if summary.ai else 'Write it up' }}</button></form>{% endif %}
+    </span>
+  </div>
+</section>
+{% if attention_count %}<p class="notice warn">{{ icon('inbox') }}<span><a href="{{ url_for('inbox') }}">{{ attention_count }} item{{ 's' if attention_count != 1 }} need{{ '' if attention_count != 1 else 's' }} attention</a>: categories, receipts, bills or budgets. Most take one tap.</span></p>{% endif %}
+{% if scope != 'all' %}<p class="muted">This view shows individually owned accounts. Joint accounts appear in Combined.</p>{% endif %}
+<div class="metrics four">
+  <section class="tile featured"><span class="tile-icon">{{ icon('scale') }}</span><h2>Net worth</h2><p class="figure">{{ net|money }}</p><small>{{ assets|money }} assets · {{ debt|money }} owed</small></section>
+  <section class="tile"><span class="tile-icon orange">{{ icon('up') }}</span><h2>Spent this month</h2><p class="figure">{{ spent|money }}</p><small>Excludes transfers between accounts</small></section>
+  <section class="tile"><span class="tile-icon good">{{ icon('down') }}</span><h2>Income this month</h2><p class="figure">{{ income|money }}</p><small>Cash flow <span class="{{ 'inflow-text' if cashflow >= 0 else 'negative' }}">{{ cashflow|money }}</span></small></section>
+  <section class="tile"><span class="tile-icon critical">{{ icon('card') }}</span><h2>Outstanding debt</h2><p class="figure">{{ debt|money }}</p><small>Cards, financing and loans</small></section>
+</div>
+<div class="dashboard-grid">
+  <div class="stack">
+    <section class="panel">
+      <div class="section-head"><h2>Spending by category</h2><a href="{{ url_for('reports', view=scope) }}">Full report →</a></div>
+      {% if chart %}{{ donut_chart(chart, spent, 'this month', month_start, today) }}
+      {% else %}<p class="muted empty">No spending recorded this month yet.</p>{% endif %}
+    </section>
+    <section class="panel">
+      <div class="section-head"><h2>Money in vs money out</h2><a href="{{ url_for('cashflow', view=scope if scope != 'all' else None) }}">Cash flow →</a></div>
+      <div class="flow-summary">
+        <span>This month: spent <strong>{{ '%.0f'|format(this_flow.ratio * 100) ~ '%' if this_flow.ratio is not none else '—' }}</strong> of income</span>
+        <span>Last 6 months: savings rate <strong class="{{ 'negative' if flow_totals.savings_rate is not none and flow_totals.savings_rate < 0 }}">{{ '%.0f'|format(flow_totals.savings_rate * 100) ~ '%' if flow_totals.savings_rate is not none else '—' }}</strong></span>
+        <span class="chart-legend"><span><span class="swatch flow-in"></span> In</span><span><span class="swatch flow-out"></span> Out</span></span>
+      </div>
+      {% if flow_chart %}
+      <svg class="chart" viewBox="0 0 {{ flow_chart.width }} {{ flow_chart.height }}" role="img" aria-label="Money in and out over the last six months">
+        {% for t in flow_chart.ticks %}<line class="{{ 'axis' if loop.first else 'grid' }}" x1="{{ flow_chart.left }}" x2="{{ flow_chart.width }}" y1="{{ t.y }}" y2="{{ t.y }}"></line><text class="tick" x="{{ flow_chart.left - 8 }}" y="{{ t.y + 4 }}">{{ t.value|short_money }}</text>{% endfor %}
+        {% for grp in flow_chart.groups %}<g class="flow-group"><title>{{ grp.label }}: in {{ grp.income|money }}, out {{ grp.spending|money }}</title><rect class="hit" x="{{ grp.x0 }}" y="0" width="{{ grp.band }}" height="{{ flow_chart.base }}"></rect>
+          {% for b in grp.bars %}{% if b.h > 0 %}<path class="flow-{{ b.kind }}" d="M{{ b.x }},{{ flow_chart.base }} V{{ b.y + b.r }} q0,-{{ b.r }} {{ b.r }},-{{ b.r }} h{{ b.w - 2 * b.r }} q{{ b.r }},0 {{ b.r }},{{ b.r }} V{{ flow_chart.base }} Z"></path>{% endif %}{% endfor %}
+          <text class="xlabel" x="{{ grp.cx }}" y="{{ flow_chart.label_y }}">{{ grp.label }}</text></g>{% endfor %}
+      </svg>
+      {% else %}<p class="muted empty">Income and spending will chart here once transactions are imported.</p>{% endif %}
+    </section>
+    <section class="panel">
+      <div class="section-head"><h2>Recent transactions</h2><a href="{{ url_for('reports', view=scope) }}">See all →</a></div>
+      {% for entry in recent %}
+      <div class="transaction-row">
+        <span class="flow-mark {{ 'inflow' if entry.amount > 0 else 'outflow' }}">{{ icon('down' if entry.amount > 0 else 'up') }}</span>
+        <div class="transaction-description"><a href="{{ url_for('account_page', account_id=entry.account) }}">{{ entry.memo }}</a><small>{{ catlink(entry.category) }} · {{ entry.account_name }}</small></div>
+        <div class="end"><strong class="amount {{ 'inflow-text' if entry.amount > 0 else '' }}">{{ entry.amount|money }}</strong><small><time datetime="{{ entry.posted }}">{{ entry.posted }}</time></small></div>
+      </div>
+      {% else %}<p class="muted empty">Transactions appear here after you <a href="{{ url_for('connections') }}">connect a bank</a>, import a file, or record a transaction.</p>{% endfor %}
+    </section>
+  </div>
+  <div class="stack">
+    <section class="panel" id="dashboard-accounts">
+      <div class="section-head"><h2>Accounts</h2><a href="{{ url_for('accounts_index', view=scope) }}">Manage →</a></div>
+      {% for account in accounts %}
+      <div class="account-row">
+        {{ account_mark(account) }}
+        <div><a class="strong" href="{{ url_for('account_page', account_id=account.id) }}">{{ account.name }}</a>
+          <small>{{ account.kind }} · {{ (account.last_import.action|replace(' import', '')|replace('Bank sync', 'Synced') ~ ' ' ~ account.last_import.happened[:10]) if account.last_import else 'No imports yet' }}</small></div>
+        <div class="end"><strong class="amount {{ 'negative' if account.balance < 0 }}">{{ account.balance|money }}</strong>{{ bank_line(account) }}</div>
+      </div>
+      {% else %}<p class="muted empty">No accounts in this view yet. <a href="{{ url_for('accounts_index') }}#new-account">Add an account</a> or <a href="{{ url_for('connections') }}">connect a bank</a>.</p>{% endfor %}
+    </section>
+    <section class="panel">
+      <div class="section-head"><h2>Budgets</h2><a href="{{ url_for('budgets', view=scope) }}">{{ 'Manage →' if budgets else 'Set up →' }}</a></div>
+      {% for b in budgets[:6] %}
+      <div class="spend-row">
+        <div class="section-head">{{ catlink(b.category, month_start, today) }}<span><strong class="amount">{{ b.spent|money }}</strong> <small class="inline-small">of {{ b.amount|money }}</small>{% if b.status == 'over' %} <span class="tag bad">Over</span>{% elif b.status == 'close' %} <span class="tag warn">Close</span>{% endif %}</span></div>
+        {{ bar(b.spent, b.amount, 's-' ~ b.status) }}
+      </div>
+      {% else %}<p class="muted empty">Set monthly limits per category and see progress here. <a href="{{ url_for('budgets') }}">Get suggested budgets</a> from your recent spending.</p>{% endfor %}
+    </section>
+    <section class="panel">
+      <div class="section-head"><h2>Upcoming bills</h2><a href="{{ url_for('bills', view=scope) }}">All bills →</a></div>
+      {% for bill in bills %}
+      <div class="list-row"><div><strong>{{ bill.name }}</strong><small>{{ bill.account_name }}</small></div><div class="end"><strong class="amount">{{ bill.amount|money }}</strong><small>Due {{ bill.due }}</small></div></div>
+      {% else %}<p class="muted empty">No bills due in the next 30 days.</p>{% endfor %}
+    </section>
+  </div>
+</div>
+{% endblock %}

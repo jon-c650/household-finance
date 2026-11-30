@@ -1,0 +1,1560 @@
+import io
+import os
+import sqlite3
+import time
+import json
+import re
+import unittest
+import urllib.error
+from datetime import date, timedelta
+from types import SimpleNamespace
+from unittest import mock
+
+import pyotp
+from PIL import Image
+
+from household import ai as ai_helpers
+from household import receipts as receipt_ocr
+from household import simplefin
+from household import mailer
+from household import websearch
+from household.statements import read_statement
+from household.finance import (allocate, budget_status, detect_recurring, flow_ratio, goal_progress,
+                               guess_category, parse_ofx, savings_plan,
+                               parse_receipt_text, preset_range)
+
+from test_mvp import HouseholdCase
+
+TODAY = date.today()
+D = lambda days: (TODAY - timedelta(days=days)).isoformat()
+
+
+def jpeg():
+    out = io.BytesIO()
+    Image.new("RGB", (60, 90), "white").save(out, "JPEG")
+    return out.getvalue()
+
+
+OFX = f"""OFXHEADER:100
+DATA:OFXSGML
+<OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS><BANKTRANLIST>
+<STMTTRN><TRNTYPE>DEBIT<DTPOSTED>{D(3).replace('-', '')}120000[-8:PST]<TRNAMT>-42.17<FITID>A1<NAME>SHELL OIL 1234<MEMO>SHELL OIL 1234
+<STMTTRN><TRNTYPE>CREDIT<DTPOSTED>{D(2).replace('-', '')}<TRNAMT>1500.00<FITID>A2<NAME>ACME PAYROLL<MEMO>DIRECT DEP
+</BANKTRANLIST></STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>""".encode()
+
+
+def statement_pdf(lines, binary=b""):
+    """A minimal one-page PDF with real text, like an issuer's statement. ``binary`` is embedded as an
+    extra data stream (like a statement's images) so the file stays valid at any size."""
+    body = "BT /F1 11 Tf 50 750 Td 14 TL " + " ".join(f"({line}) '" for line in lines) + " ET"
+    objects = ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+               "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> "
+               "/Contents 5 0 R >>", "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+               f"<< /Length {len(body)} >>\nstream\n{body}\nendstream"]
+    if binary:
+        objects.append(b"<< /Length %d >>\nstream\n" % len(binary) + binary + b"\nendstream")
+    out, offsets = b"%PDF-1.4\n", []
+    for number, obj in enumerate(objects, 1):
+        offsets.append(len(out))
+        out += f"{number} 0 obj\n".encode() + (obj if isinstance(obj, bytes) else obj.encode()) + b"\nendobj\n"
+    xref = len(out)
+    out += f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode()
+    out += b"".join(f"{offset:010d} 00000 n \n".encode() for offset in offsets)
+    return out + f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF".encode()
+
+
+class ParsingTest(unittest.TestCase):
+    def test_statement_figures_are_read_from_pdf_text(self):
+        read = lambda *lines: read_statement(statement_pdf(lines))
+        self.assertEqual(read("Statement Closing Date 11/04/2026", "Previous Balance $490.21", "New Balance $378.36",
+                              "Credit Limit $2,500.00", "Available Credit $2,121.64"),
+                         dict(ending="2026-11-04", closing=37836, credit_limit=250000, has_text=True))
+        found = read("Billing Period: 10/05/2026 - 11/04/2026", "New Balance:", "$544.26", "Total Credit Line $1,800.00")
+        self.assertEqual((found["ending"], found["closing"], found["credit_limit"]), ("2026-11-04", 54426, 180000))
+        found = read("Statement Date Nov 4, 2026", "New Balance -$12.50")
+        self.assertEqual((found["ending"], found["closing"], found["credit_limit"]), ("2026-11-04", -1250, None))
+        self.assertEqual(read("Statement Closing Date 11/04/26", "New Balance $0.00")["closing"], 0)
+        # Synchrony's Amazon statements: whole-dollar limit, "from ... to ..." cycle and "as of" dates.
+        found = read("New Balance: $38.09", "Total Minimum Payment Due: $38.09", "Payment Due Date: 02/08/2026",
+                     "Previous Balance as of 12/17/2025 $3,120.13", "New Balance as of 01/16/2026 $38.09",
+                     "31 Day Billing Cycle from 12/17/2025 to 01/16/2026", "Credit Limit $6,000",
+                     "Available Credit $5,961")
+        self.assertEqual((found["ending"], found["closing"], found["credit_limit"]), ("2026-01-16", 3809, 600000))
+        found = read("Billing Cycle from 12/17/2025 to 01/16/2026", "New Balance $1.00", "Credit Limit 2,500.00")
+        self.assertEqual((found["ending"], found["credit_limit"]), ("2026-01-16", 250000))
+        self.assertEqual(read("Hello")["closing"], None)
+        future = (TODAY + timedelta(days=40)).strftime("%m/%d/%Y")
+        self.assertIsNone(read(f"Statement Closing Date {future}", "New Balance $1.00")["ending"])
+        with self.assertRaises(ValueError):
+            read_statement(b"not a pdf")
+
+    def test_categories(self):
+        self.assertEqual(guess_category("CHEVRON 0091234 SAN JOSE"), "Gas & fuel")
+        self.assertEqual(guess_category("COSTCO GAS #123"), "Gas & fuel")
+        self.assertEqual(guess_category("COSTCO WHSE #123"), "Shopping")
+        self.assertEqual(guess_category("costco whse", [("costco whse", "Groceries")]), "Groceries")
+        self.assertIsNone(guess_category("ZZQ LLC"))
+
+    def test_receipt_text(self):
+        text = "WHOLE FOODS MARKET\n123 Main\n03/14/2025 10:31\nBANANAS 1.29\nSUBTOTAL 41.00\nTAX 3.12\nTOTAL $44.12\nCHANGE 5.88"
+        fields = parse_receipt_text(text)
+        self.assertEqual(fields["merchant"], "WHOLE FOODS MARKET")
+        self.assertEqual(fields["purchased"], "2025-03-14")
+        self.assertEqual(fields["total"], 4412)
+        self.assertEqual(fields["tax"], 312)
+
+    def test_ofx(self):
+        rows = parse_ofx(OFX)
+        self.assertEqual(rows[0], (D(3), "SHELL OIL 1234", -4217, "A1"))
+        self.assertEqual(rows[1][2], 150000)
+        with self.assertRaises(ValueError):
+            parse_ofx(b"Date,Amount\n")
+
+    def test_simplefin_splits_pending_and_reads_available(self):
+        stamp = lambda days: int(time.mktime((TODAY - timedelta(days=days)).timetuple())) + 43200
+        payload = {"errors": [], "accounts": [{
+            "id": "ACT-1", "name": "Checking", "org": {"name": "Wells Fargo"}, "currency": "USD",
+            "balance": "1019.51", "available-balance": "3409.35", "balance-date": stamp(1),
+            "transactions": [
+                {"id": "p1", "posted": stamp(2), "amount": "-47.11", "description": "WINCO FOODS"},
+                {"id": "q1", "posted": 0, "pending": True, "amount": "2938.78", "description": "PAYROLL"},
+                {"id": "q2", "posted": 0, "transacted_at": stamp(0), "pending": True, "amount": "-86.52",
+                 "description": "TRADER JOE S"}]}]}
+        with mock.patch.object(simplefin, "_get", return_value=payload) as get:
+            (account,), errors = simplefin.fetch("https://u:p@bridge.example/simplefin", TODAY - timedelta(days=5))
+        self.assertEqual(get.call_args[0][1]["pending"], 1)
+        self.assertEqual((account["balance"], account["available"]), (101951, 340935))
+        self.assertEqual(account["transactions"], [("p1", D(2), "WINCO FOODS", -4711)])
+        self.assertEqual(account["pending"], [("q2", D(0), "TRADER JOE S", -8652), ("q1", None, "PAYROLL", 293878)])
+        payload["accounts"][0].pop("available-balance")
+        with mock.patch.object(simplefin, "_get", return_value=payload):
+            (account,), _ = simplefin.fetch("https://u:p@bridge.example/simplefin", TODAY - timedelta(days=5))
+        self.assertIsNone(account["available"])
+
+    def test_presets(self):
+        start, end = preset_range("last-year", date(2026, 3, 5))
+        self.assertEqual((start, end), ("2025-01-01", "2025-12-31"))
+        self.assertEqual(preset_range("last-month", date(2026, 3, 5)), ("2026-02-01", "2026-02-28"))
+
+    def test_normalize_strips_and_rejects(self):
+        content, mime = receipt_ocr.normalize(jpeg())
+        self.assertEqual(mime, "image/jpeg")
+        with self.assertRaises(ValueError):
+            receipt_ocr.normalize(b"<html>not an image</html>")
+
+    def test_claude_extraction(self):
+        payload = {"is_receipt": True, "merchant": "Arco #42", "purchased": D(1), "total": 51.3, "tax": None,
+                   "category": "Gas & fuel", "payment": "VISA 1234",
+                   "items": [{"description": "Regular 11.2 gal", "amount": 51.3}], "text": "ARCO"}
+        response = SimpleNamespace(stop_reason="end_turn", content=[SimpleNamespace(type="text", text=json.dumps(payload))])
+        client = mock.Mock()
+        client.beta.messages.create.return_value = response
+        with mock.patch("anthropic.Anthropic", return_value=client):
+            fields = receipt_ocr.ocr_claude(b"jpeg", "image/jpeg")
+        self.assertEqual(fields["total"], 5130)
+        self.assertEqual(fields["category"], "Gas & fuel")
+        kwargs = client.beta.messages.create.call_args.kwargs
+        self.assertEqual(kwargs["model"], "claude-opus-5-5")
+        self.assertEqual(kwargs["output_config"]["format"]["type"], "json_schema")
+
+
+class FeatureTest(HouseholdCase):
+    def setUp(self):
+        super().setUp()
+        self.enroll(self.alex, "alex")
+
+    def account(self, name="Visa", kind="Credit card"):
+        response = self.post(self.alex, "/accounts", name=name, owner="0", kind=kind,
+                             institution="Citi", opened=D(60), opening="0")
+        self.assertEqual(response.status_code, 302)
+        page = self.get(self.alex, "/").data
+        return re.search(rb'href="(/accounts/[a-f0-9]+)">' + name.encode(), page).group(1).decode()
+
+    def upload_receipt(self, fields, engine="Claude"):
+        result = dict(is_receipt=True, payment=None, items=[], text="", tax=None, **fields)
+        with mock.patch.object(receipt_ocr, "read_receipt", return_value=(result, engine, None)):
+            response = self.alex.post("/receipts", base_url="https://localhost", data={
+                "csrf": self.csrf(), "owner": "1", "file": (io.BytesIO(jpeg()), "gas.jpg")})
+        self.assertEqual(response.status_code, 302)
+        return response.location
+
+    def csrf(self):
+        with self.alex.session_transaction(base_url="https://localhost") as state:
+            return state["csrf"]
+
+    def test_receipt_counts_once_and_matches_import(self):
+        location = self.upload_receipt(dict(merchant="Chevron", purchased=D(5), total=4810, category="Gas & fuel"))
+        page = self.get(self.alex, location).data
+        self.assertIn(b"$48.10", page)
+        self.assertIn(b"Not matched yet", page)
+        self.assertEqual(self.get(self.alex, location + "/file").mimetype, "image/jpeg")
+        report = self.get(self.alex, f"/reports?start={D(30)}&end={D(0)}&category=Gas+%26+fuel").data
+        self.assertIn(b"$48.10", report)
+        self.assertIn(b"Receipt \xc2\xb7 not yet matched", report)
+
+        account = self.account()
+        payload = f"Date,Description,Amount,ID\n{D(4)},CHEVRON 0042 SAN JOSE,-48.10,t1\n{D(4)},Lunch spot,-12.00,t2\n".encode()
+        self.upload(self.alex, account + "/import", payload, reference="ID")
+        self.assertIn(b"1 receipt matched", self.get(self.alex, account).data)
+        self.assertIn(b"Unlink", self.get(self.alex, location).data)
+        report = self.get(self.alex, f"/reports?start={D(30)}&end={D(0)}&category=Gas+%26+fuel").data
+        self.assertNotIn(b"not yet matched", report)
+        self.assertEqual(report.count(b"-$48.10"), 1)  # one transaction row, not two
+        csv = self.get(self.alex, f"/reports?start={D(30)}&end={D(0)}&format=csv").data.decode()
+        self.assertIn("CHEVRON 0042 SAN JOSE,Gas & fuel", csv)
+        self.assertIn(",-48.10,Ledger,yes", csv)
+        self.assertIn("Lunch spot", csv)
+
+    def test_unreadable_receipt_needs_review(self):
+        location = self.upload_receipt(dict(merchant=None, purchased=None, total=None, category="Uncategorized"),
+                                       engine="Manual")
+        self.assertIn(b"1 item needs attention", self.get(self.alex, "/").data)
+        self.assertIn(b"Receipts to check", self.get(self.alex, "/inbox").data)
+        self.post(self.alex, location, merchant="Kwik Trip #881", purchased=D(2), total="30.00", tax="",
+                  category="Gas & fuel", owner="1", notes="", remember="1")
+        self.assertNotIn(b"need attention", self.get(self.alex, "/").data)
+        self.assertIn(b"kwik trip", self.get(self.alex, "/rules").data)
+        cash = self.account("Wallet", "Cash")
+        self.post(self.alex, location + "/record", account=cash.split("/")[-1])
+        self.assertIn(b"Kwik Trip #881", self.get(self.alex, cash).data)
+        self.post(self.alex, location + "/delete")
+        self.assertEqual(self.get(self.alex, location).status_code, 404)
+
+    def test_ofx_import_and_rules(self):
+        account = self.account("Checking", "Checking")
+        for _ in range(2):
+            self.post(self.alex, account + "/import-ofx", file=(io.BytesIO(OFX), "bank.qfx"))
+        page = self.get(self.alex, account).data
+        self.assertIn(b"2 already present", page)
+        self.assertRegex(page.decode(), r'<option[^>]*\bselected\b[^>]*>Gas\ \&amp;\ fuel')
+        self.post(self.alex, "/rules", pattern="ACME PAYROLL", category="Income")
+        self.post(self.alex, "/rules/apply")
+        self.assertRegex(self.get(self.alex, account).data.decode(), r'<option[^>]*\bselected\b[^>]*>Income')
+
+    def test_simplefin_connect_link_and_sync(self):
+        remote = {"id": "ACT-1", "name": "Everyday Checking", "org": "Wells Fargo", "currency": "USD",
+                  "balance": 100000, "balance_date": D(0),
+                  "transactions": [("t1", D(10), "SAFEWAY #12", -5000), ("t2", D(3), "PAYROLL", 25000)]}
+        with mock.patch.object(simplefin, "claim", return_value="https://u:p@bridge.example/simplefin"), \
+                mock.patch.object(simplefin, "fetch", return_value=([remote], [])):
+            self.post(self.alex, "/connections", token="dG9rZW4=")
+            page = self.get(self.alex, "/connections").data
+            self.assertIn(b"Everyday Checking", page)
+            connection = re.search(rb'/connections/([a-f0-9]+)/link', page).group(1).decode()
+            self.post(self.alex, f"/connections/{connection}/link", form="links-3", **{
+                "account-ACT-1": "new", "kind-ACT-1": "Checking", "owner-ACT-1": "0", "history": "90"})
+            self.post(self.alex, f"/connections/{connection}/sync")
+            page = self.get(self.alex, "/connections").data
+            self.assertIn(b"Ledger matches", page)
+            self.assertIn(b"0 new transactions", page)
+            dashboard = self.get(self.alex, "/").data
+            self.assertIn(b"$1,000.00", dashboard)
+            self.assertIn(b"Synced", dashboard)
+            self.assertIn(b"SAFEWAY", dashboard)
+            self.assertNotIn(b"available at bank", dashboard)  # nothing pending and no available figure
+            self.cli("sync")
+
+        # The bank reports a pending paycheck and charge: shown, but never counted.
+        remote.update(available=128000, pending=[("q1", None, "ACME PAYROLL PENDING", 30000),
+                                                 ("q2", D(0), "TRADER JOE S PENDING", -2000)])
+        with mock.patch.object(simplefin, "fetch", return_value=([remote], [])):
+            self.post(self.alex, f"/connections/{connection}/sync")
+        dashboard = self.get(self.alex, "/").data.decode()
+        self.assertIn("$1,000.00", dashboard)
+        self.assertIn("$1,280.00 available at bank", dashboard)
+        self.assertIn("$1,280.00 available at bank", self.get(self.alex, "/accounts").data.decode())
+        account_id = re.search(r'/accounts/([a-f0-9-]+)"', dashboard).group(1)
+        page = self.get(self.alex, f"/accounts/{account_id}").data.decode()
+        self.assertIn("Pending at the bank", page)
+        self.assertIn("Bank shows $1,280.00 available, including pending", page)
+        self.assertIn("ACME PAYROLL PENDING", page)
+        self.assertIn("$280.00", page)  # pending total
+        self.assertNotIn("PENDING", self.get(self.alex, f"/reports?start={D(30)}&end={D(0)}").data.decode())
+
+        # Once they post (or drop), the pending list is replaced on the next sync.
+        remote.update(available=100000, pending=[])
+        with mock.patch.object(simplefin, "fetch", return_value=([remote], [])):
+            self.cli("sync")
+        page = self.get(self.alex, f"/accounts/{account_id}").data.decode()
+        self.assertNotIn("Pending at the bank", page)
+        self.assertNotIn("available at bank", self.get(self.alex, "/").data.decode())
+
+        # Disconnecting forgets what the bank last said.
+        remote.update(available=128000, pending=[("q3", D(0), "LATE CHARGE", -500)])
+        with mock.patch.object(simplefin, "fetch", return_value=([remote], [])):
+            self.cli("sync")
+        self.assertIn("Pending at the bank", self.get(self.alex, f"/accounts/{account_id}").data.decode())
+        self.post(self.alex, f"/connections/{connection}/delete")
+        page = self.get(self.alex, f"/accounts/{account_id}").data.decode()
+        self.assertNotIn("Pending at the bank", page)
+        self.assertNotIn("Bank shows", page)
+
+    def test_credit_card_shows_available_credit(self):
+        remote = {"id": "CARD-1", "name": "Reflect Visa", "org": "Wells Fargo", "currency": "USD",
+                  "balance": -320068, "available": -1279900, "balance_date": D(0),
+                  "transactions": [("c1", D(5), "SHELL OIL", -320068)],
+                  "pending": [("p1", D(0), "NETFLIX.COM", -1549)]}
+        with mock.patch.object(simplefin, "claim", return_value="https://u:p@bridge.example/simplefin"), \
+                mock.patch.object(simplefin, "fetch", return_value=([remote], [])):
+            self.post(self.alex, "/connections", token="dG9rZW4=")
+            connection = re.search(rb'/connections/([a-f0-9]+)/link', self.get(self.alex, "/connections").data).group(1).decode()
+            self.post(self.alex, f"/connections/{connection}/link", form="links-3", **{
+                "account-CARD-1": "new", "kind-CARD-1": "Credit card", "owner-CARD-1": "0", "history": "90"})
+        accounts = self.get(self.alex, "/accounts").data.decode()
+        self.assertIn("$12,799.00 credit available · 1 pending", accounts)
+        self.assertNotIn("available at bank", accounts)
+        account_id = re.search(r'/accounts/([a-f0-9-]+)"', accounts).group(1)
+        page = self.get(self.alex, f"/accounts/{account_id}").data.decode()
+        self.assertIn("$12,799.00 credit available", page)
+        self.assertNotIn("Bank shows", page)
+        self.assertIn("NETFLIX.COM", page)
+
+    def test_card_picture_and_face(self):
+        remote = {"id": "VISA-1", "name": "WELLS FARGO REFLECT VISA CARD ...4821 (4821)", "org": "Wells Fargo",
+                  "currency": "USD", "balance": -1000, "balance_date": D(0), "transactions": []}
+        with mock.patch.object(simplefin, "claim", return_value="https://u:p@bridge.example/simplefin"), \
+                mock.patch.object(simplefin, "fetch", return_value=([remote], [])):
+            self.post(self.alex, "/connections", token="dG9rZW4=")
+            connection = re.search(rb'/connections/([a-f0-9]+)/link', self.get(self.alex, "/connections").data).group(1).decode()
+            self.post(self.alex, f"/connections/{connection}/link", form="links-3", **{
+                "account-VISA-1": "new", "kind-VISA-1": "Credit card", "owner-VISA-1": "1", "name-VISA-1": "Reflect",
+                "history": "90"})
+        cards = self.get(self.alex, "/credit-cards").data.decode()
+        account_id = re.search(r'/accounts/([a-f0-9-]+)"', cards).group(1)
+        # Without a picture: a card face with the last 4 digits and the network found in the bank's name.
+        self.assertIn("•••• 4821", cards)
+        self.assertIn('class="face-network net-visa"', cards)
+        self.assertRegex(self.get(self.alex, "/accounts").data.decode(), r'class="card-art[^"]* mini"')
+        page = f"/accounts/{account_id}"
+        self.post(self.alex, page + "/card", action="face", color="maroon", network="Mastercard", last4="9876")
+        cards = self.get(self.alex, "/credit-cards").data.decode()
+        self.assertIn("art-maroon", cards)
+        self.assertIn("net-mastercard", cards)
+        self.assertIn("•••• 9876", cards)
+        self.post(self.alex, page + "/card", action="face", color="neon", network="Visa", last4="12")
+        self.assertIn("Choose a color", self.get(self.alex, page).data.decode())
+
+        # A picture replaces the face; PNG transparency is kept.
+        image = io.BytesIO()
+        Image.new("RGBA", (1200, 760), (10, 80, 40, 0)).save(image, "PNG")
+        self.post(self.alex, page + "/card", action="picture", file=(io.BytesIO(image.getvalue()), "cabelas.png"))
+        cards = self.get(self.alex, "/credit-cards").data.decode()
+        self.assertIn(f'src="/accounts/{account_id}/card.img', cards)
+        served = self.get(self.alex, f"/accounts/{account_id}/card.img")
+        self.assertEqual((served.mimetype, Image.open(io.BytesIO(served.data)).size), ("image/png", (900, 570)))
+        self.post(self.alex, page + "/card", action="picture", file=(io.BytesIO(b"not an image"), "x.png"))
+        self.assertIn("JPEG, PNG, HEIC or WebP", self.get(self.alex, page).data.decode())
+        self.post(self.alex, page + "/card", action="remove-picture")
+        self.assertEqual(self.get(self.alex, f"/accounts/{account_id}/card.img").status_code, 404)
+        self.assertIn("art-maroon", self.get(self.alex, "/credit-cards").data.decode())
+
+        # Only credit cards have a card look.
+        self.post(self.alex, "/accounts", name="Checking", institution="Wells Fargo", kind="Checking", owner="0",
+                  opening="0", opened=D(10))
+        checking = re.search(r'/accounts/([a-f0-9-]+)">Checking', self.get(self.alex, "/accounts").data.decode()).group(1)
+        self.post(self.alex, f"/accounts/{checking}/card", action="face", color="red", network="", last4="")
+        self.assertIn("for credit card accounts", self.get(self.alex, f"/accounts/{checking}").data.decode())
+
+    def test_card_without_bank_credit_uses_entered_limit(self):
+        # Synchrony reports available credit as 0.00, meaning "not reported".
+        remote = {"id": "SYF-1", "name": "CARECREDIT / SYNCHRONY BANK (7302)", "org": "Synchrony - Credit Cards",
+                  "currency": "USD", "balance": -37836, "available": 0, "balance_date": D(0),
+                  "transactions": [("s1", D(5), "DENTIST", -37836)],
+                  "pending": [("p1", D(0), "PHARMACY", -1000)]}
+        with mock.patch.object(simplefin, "claim", return_value="https://u:p@bridge.example/simplefin"), \
+                mock.patch.object(simplefin, "fetch", return_value=([remote], [])):
+            self.post(self.alex, "/connections", token="dG9rZW4=")
+            connection = re.search(rb'/connections/([a-f0-9]+)/link', self.get(self.alex, "/connections").data).group(1).decode()
+            self.post(self.alex, f"/connections/{connection}/link", form="links-3", **{
+                "account-SYF-1": "new", "kind-SYF-1": "Credit card", "owner-SYF-1": "1", "history": "90"})
+        accounts = self.get(self.alex, "/accounts").data.decode()
+        self.assertNotIn("$0.00 credit available", accounts)
+        self.assertIn("1 pending", accounts)
+        account_id = re.search(r'/accounts/([a-f0-9-]+)"', accounts).group(1)
+        page = self.get(self.alex, f"/accounts/{account_id}").data.decode()
+        self.assertIn("Add the credit limit", page)
+        self.post(self.alex, f"/accounts/{account_id}/edit", name="CareCredit", owner="1", kind="Credit card",
+                  credit_limit="2,500.00")
+        page = self.get(self.alex, f"/accounts/{account_id}").data.decode()
+        # 2,500.00 limit - 378.36 owed - 10.00 pending
+        self.assertIn("$2,111.64 credit available of $2,500.00", page)
+        self.assertIn('value="2500.00"', page)
+        self.assertIn("$2,111.64 credit available · 1 pending", self.get(self.alex, "/accounts").data.decode())
+        # The Credit cards page totals the cards and flags ones without a limit.
+        self.post(self.alex, "/accounts", name="Store card", institution="Other", kind="Credit card", owner="2",
+                  opening="-100.00", opened=D(40))
+        cards = self.get(self.alex, "/credit-cards").data.decode()
+        self.assertIn("$478.36", cards)  # owed on both cards
+        self.assertIn("15% of the limit used", cards)  # 378.36 of 2,500.00
+        self.assertIn("$2,111.64 available of $2,500.00", cards)
+        self.assertIn("1 card doesn’t report a credit limit", cards)
+        self.assertIn("Store card", cards)
+        self.assertNotIn("Store card", self.get(self.alex, "/credit-cards?view=mine").data.decode())
+        self.post(self.alex, f"/accounts/{account_id}/edit", name="CareCredit", owner="1", kind="Credit card",
+                  credit_limit="")
+        self.assertIn("Add the credit limit", self.get(self.alex, f"/accounts/{account_id}").data.decode())
+
+    def test_linked_accounts_keep_owner_and_type_and_duplicates_can_be_removed(self):
+        card = lambda org: {"id": f"PRIME-{org}", "name": "Prime Store Card (5517)", "org": org, "currency": "USD",
+                            "balance": 0, "balance_date": D(0), "transactions": []}
+        checking = {"id": "CHK", "name": "Everyday Checking", "org": "Wells Fargo", "currency": "USD",
+                    "balance": 50000, "balance_date": D(0), "transactions": [("t1", D(3), "SAFEWAY", -1000)]}
+        remotes = [card("Amazon Store Card"), card("Synchrony"), checking]
+        with mock.patch.object(simplefin, "claim", return_value="https://u:p@bridge.example/simplefin"), \
+                mock.patch.object(simplefin, "fetch", return_value=(remotes, [])):
+            self.post(self.alex, "/connections", token="dG9rZW4=")
+            page = self.get(self.alex, "/connections").data.decode()
+            connection = re.search(r'/connections/([a-f0-9]+)/link', page).group(1)
+            # A $0 card is recognised as a card from its name, not guessed as checking.
+            self.assertRegex(page, r'name="kind-PRIME-Synchrony"[^>]*>(?:<option[^>]*>[^<]*</option>)*?<option selected>Credit card')
+            link = lambda **extra: self.post(self.alex, f"/connections/{connection}/link", form="links-3", history="90", **extra)
+            link(**{"account-PRIME-Amazon Store Card": "new", "kind-PRIME-Amazon Store Card": "Credit card",
+                    "owner-PRIME-Amazon Store Card": "1",
+                    "account-PRIME-Synchrony": "new", "kind-PRIME-Synchrony": "Checking", "owner-PRIME-Synchrony": "0",
+                    "account-CHK": "new", "kind-CHK": "Checking", "owner-CHK": "0", "name-CHK": "Everyday Checking"})
+            by_remote = {r["remote"]: r["id"] for r in
+                         self.app_rows("SELECT a.id, l.remote FROM account a JOIN bank_link l ON l.account=a.id")}
+            page = self.get(self.alex, "/connections").data.decode()
+            self.assertIn("Also linked through another institution", page)
+            self.assertIn('name="form" value="links-3"', page)
+            # A save from an outdated copy of the page (no form marker) changes nothing.
+            self.post(self.alex, f"/connections/{connection}/link", history="90", **{
+                "account-CHK": by_remote["CHK"], "kind-CHK": "Credit card", "owner-CHK": "2"})
+            self.assertIn("This page was out of date", self.get(self.alex, "/connections").data.decode())
+            self.assertEqual(self.app_rows("SELECT kind FROM account WHERE id=?", (by_remote["CHK"],)), [{"kind": "Checking"}])
+            # Changing owner and type of an already linked account is saved, and shown afterwards.
+            link(**{"account-PRIME-Amazon Store Card": by_remote["PRIME-Amazon Store Card"],
+                    "kind-PRIME-Amazon Store Card": "Credit card", "owner-PRIME-Amazon Store Card": "2",
+                    "name-PRIME-Amazon Store Card": "Amazon card",
+                    "account-PRIME-Synchrony": "", "kind-PRIME-Synchrony": "Checking", "owner-PRIME-Synchrony": "0",
+                    "account-CHK": by_remote["CHK"], "kind-CHK": "Savings", "owner-CHK": "1"})
+            rows = {r["id"]: r for r in self.app_rows("SELECT id, name, kind, owner FROM account")}
+            self.assertEqual((rows[by_remote["PRIME-Amazon Store Card"]]["owner"]), 2)
+            self.assertEqual((rows[by_remote["PRIME-Amazon Store Card"]]["name"]), "Amazon card")
+            self.assertEqual((rows[by_remote["CHK"]]["name"]), "Everyday Checking")  # blank name keeps the old one
+            self.assertEqual((rows[by_remote["CHK"]]["kind"], rows[by_remote["CHK"]]["owner"]), ("Savings", 1))
+            page = self.get(self.alex, "/connections").data.decode()
+            self.assertNotIn("Also linked through another institution", page)
+            self.assertRegex(page, r'name="owner-CHK"[^>]*>(?:<option[^>]*>[^<]*</option>)*?<option value="1" selected>')
+
+        # The unlinked, empty duplicate can be removed; an account with transactions can't.
+        duplicate, used = by_remote["PRIME-Synchrony"], by_remote["CHK"]
+        self.assertIn("Delete account", self.get(self.alex, f"/accounts/{duplicate}").data.decode())
+        self.assertNotIn("Delete account", self.get(self.alex, f"/accounts/{used}").data.decode())
+        self.post(self.alex, f"/accounts/{used}/remove")
+        self.assertEqual(len(self.app_rows("SELECT id FROM account WHERE id=?", (used,))), 1)
+        self.post(self.alex, f"/accounts/{duplicate}/remove")
+        self.assertEqual(self.app_rows("SELECT id FROM account WHERE id=?", (duplicate,)), [])
+        self.assertIn("Account deleted", self.get(self.alex, "/activity").data.decode())
+        self.assertIn("Amazon card", self.get(self.alex, "/accounts").data.decode())  # the real one stays
+
+        # The unlinked copy was removed on SimpleFIN: it drops off the Banks page on the next sync. An empty
+        # answer (an outage) forgets nothing, and linked accounts are never dropped.
+        links = lambda: {r["remote"] for r in self.app_rows("SELECT remote FROM bank_link")}
+        with mock.patch.object(simplefin, "fetch", return_value=([], [])):
+            self.cli("sync")
+        self.assertIn("PRIME-Synchrony", links())
+        with mock.patch.object(simplefin, "fetch", return_value=([checking], [])):
+            self.cli("sync")
+        self.assertEqual(links(), {"PRIME-Amazon Store Card", "CHK"})
+
+    def test_statement_pdf_upload_review_and_record(self):
+        self.post(self.alex, "/accounts", name="Store card", institution="Other", kind="Credit card", owner="1",
+                  opening="0.00", opened=D(40))
+        account_id = re.search(r'/accounts/([a-f0-9-]+)"', self.get(self.alex, "/accounts").data.decode()).group(1)
+        page = f"/accounts/{account_id}"
+        self.post(self.alex, page + "/entry", posted=D(10), memo="DENTIST", amount="-100.00", category="Health")
+        closing = (TODAY - timedelta(days=2)).strftime("%m/%d/%Y")
+        pdf = statement_pdf([f"Statement Closing Date {closing}", "New Balance $100.00", "Credit Limit $1,000.00"])
+
+        # Real PDFs are binary; a 900 KB one used to be refused as too large.
+        binary = statement_pdf(["Statement Closing Date 11/04/2026", "New Balance $1.00"], binary=os.urandom(900_000))
+        self.post(self.alex, page + "/statement/upload", file=(io.BytesIO(binary), "real.pdf"))
+        html = self.get(self.alex, page).data.decode()
+        self.assertNotIn("too large", html)
+        self.assertIn("Check the statement you uploaded", html)
+        # Statements may be far larger than receipt photos (the app reads only the first pages).
+        big = statement_pdf(["Statement Closing Date 11/04/2026", "New Balance $1.00"]) + b"\n%" + b"x" * 20_000_000
+        self.assertEqual(self.post(self.alex, page + "/statement/upload", file=(io.BytesIO(big), "big.pdf")).status_code, 302)
+        self.assertIn("Check the statement you uploaded", self.get(self.alex, page).data.decode())
+        too_big = big + b"x" * 31_000_000
+        response = self.post(self.alex, page + "/statement/upload", file=(io.BytesIO(too_big), "huge.pdf"))
+        self.assertEqual(response.status_code, 302)
+        self.assertIn("too large to upload (the limit is 50 MB)", self.get(self.alex, page).data.decode())
+        # Other uploads keep the smaller limit.
+        response = self.post(self.alex, page + "/import", file=(io.BytesIO(b"x" * 16_000_000), "big.csv"))
+        self.assertEqual(response.status_code, 302)
+        self.assertIn("the limit is 15 MB", self.get(self.alex, page).data.decode())
+
+        self.post(self.alex, page + "/statement/upload", file=(io.BytesIO(b"hello"), "notes.txt"))
+        self.assertIn("Upload the statement as a PDF", self.get(self.alex, page).data.decode())
+
+        self.post(self.alex, page + "/statement/upload", file=(io.BytesIO(pdf), "nov.pdf"))
+        html = self.get(self.alex, page).data.decode()
+        self.assertIn("Check the statement you uploaded", html)
+        self.assertIn(f'value="{D(2)}"', html)
+        self.assertIn('value="100.00"', html)
+        self.assertIn('value="1000.00"', html)
+        file_id = re.search(r'/statements/([a-f0-9]+)/record', html).group(1)
+        self.assertEqual(self.get(self.alex, f"/statements/{file_id}/pdf").data[:5], b"%PDF-")
+        # Nothing is recorded until it's checked.
+        self.assertEqual(self.app_rows("SELECT * FROM statement WHERE account=?", (account_id,)), [])
+
+        # A statement from before the account's records begin is refused.
+        self.post(self.alex, f"/statements/{file_id}/record", ending=D(60), closing="100.00")
+        self.assertIn("nothing to compare it with", self.get(self.alex, page).data.decode())
+
+        self.post(self.alex, f"/statements/{file_id}/record", ending=D(2), closing="100.00",
+                  credit_limit="1000.00", save_limit="1")
+        html = self.get(self.alex, page).data.decode()
+        self.assertIn("matches the ledger", html)
+        self.assertEqual(self.app_rows("SELECT observed FROM statement WHERE account=?", (account_id,)),
+                         [{"observed": -10000}])  # owed on a card is negative in the ledger
+        self.assertIn("$900.00 credit available of $1,000.00", html)
+        self.assertIn(f"/statements/{file_id}/pdf", html)  # kept with the statement
+        self.assertIn("Read statement", html)  # ready for the next one
+
+        # A recorded statement can be removed; its PDF stays listed.
+        self.post(self.alex, f"/accounts/{account_id}/statements/{D(2)}/remove")
+        self.assertEqual(self.app_rows("SELECT * FROM statement WHERE account=?", (account_id,)), [])
+        html = self.get(self.alex, page).data.decode()
+        self.assertIn("Statement PDFs", html)
+        self.assertIn("kept for reference, not compared", html)
+
+        # A statement from before the account's records begin is kept without comparing, with its limit.
+        old = statement_pdf(["New Balance: $38.09", "New Balance as of 01/16/2026 $38.09",
+                             "31 Day Billing Cycle from 12/17/2025 to 01/16/2026", "Credit Limit $6,000"])
+        self.post(self.alex, page + "/statement/upload", file=(io.BytesIO(old), "AmazonStatement.pdf"))
+        html = self.get(self.alex, page).data.decode()
+        self.assertIn("before this account's records in the app begin", html)
+        self.assertIn("Keep the PDF without comparing", html)
+        old_id = re.search(r'/statements/([a-f0-9]+)/record', html).group(1)
+        self.post(self.alex, f"/statements/{old_id}/record", ending="2026-01-16", closing="38.09",
+                  credit_limit="6000.00", save_limit="1", keep_only="1")
+        self.assertEqual(self.app_rows("SELECT * FROM statement WHERE account=?", (account_id,)), [])
+        self.assertEqual(self.app_rows("SELECT amount FROM credit_limit WHERE account=?", (account_id,)),
+                         [{"amount": 600000}])
+        html = self.get(self.alex, page).data.decode()
+        self.assertIn("2026-01-16", html)
+        self.assertIn("AmazonStatement.pdf", html)
+        # A kept PDF can be deleted.
+        self.post(self.alex, f"/statements/{old_id}/delete")
+        self.assertNotIn(f"/statements/{old_id}/pdf", self.get(self.alex, page).data.decode())
+
+        # A second upload can be discarded.
+        self.post(self.alex, page + "/statement/upload", file=(io.BytesIO(statement_pdf(["Hello"])), "scan.pdf"))
+        html = self.get(self.alex, page).data.decode()
+        self.assertIn("Fill in the blanks", html)
+        second = re.search(r'/statements/([a-f0-9]+)/discard', html).group(1)
+        self.post(self.alex, f"/statements/{second}/discard")
+        self.assertEqual(len(self.app_rows("SELECT id FROM statement_file WHERE account=?", (account_id,))), 1)
+
+
+def months_ago(n, day_of_month):
+    year, month = divmod(TODAY.year * 12 + TODAY.month - 1 - n, 12)
+    return date(year, month + 1, day_of_month).isoformat()
+
+
+class RecurringTest(unittest.TestCase):
+    def entries(self):
+        rows = []
+        for n in range(5, -1, -1):
+            when = TODAY - timedelta(days=30 * n + 2)
+            rows.append(dict(posted=when.isoformat(), memo=f"NETFLIX.COM {n}", amount=-1549 if n else -1799,
+                             category="Subscriptions", account="a"))
+            rows.append(dict(posted=(when - timedelta(days=5)).isoformat(), memo="PG&E WEB ONLINE",
+                             amount=-(9000 + n * 1700), category="Utilities", account="a"))
+        for w in range(20):
+            rows.append(dict(posted=(TODAY - timedelta(days=7 * w + 2)).isoformat(), memo="SAFEWAY 1201",
+                             amount=-(3000 + (w % 4) * 2500), category="Groceries", account="a"))
+        for n in range(10, 6, -1):
+            rows.append(dict(posted=months_ago(n, 20), memo="OLD GYM", amount=-4500, category="Health", account="a"))
+        return rows
+
+    def test_detects_subscriptions_increases_and_cancellations(self):
+        found = {r["name"]: r for r in detect_recurring(self.entries(), TODAY)}
+        self.assertNotIn("Safeway", found)  # weekly groceries vary too much to be a bill
+        netflix = found["Netflix.Com"]
+        self.assertEqual((netflix["cadence"], netflix["typical"], netflix["active"]), ("Monthly", 1549, True))
+        self.assertEqual(netflix["increase"], (1549, 1799))
+        self.assertTrue(found["Pg&E"]["active"])
+        self.assertIsNone(found["Pg&E"]["increase"])  # utilities vary; no price-increase alert
+        self.assertFalse(found["Old Gym"]["active"])
+
+    def test_budget_status(self):
+        first, last = date(2026, 3, 1), date(2026, 3, 31)
+        self.assertEqual(budget_status(20000, 50000, date(2026, 3, 10), first, last)["status"], "ok")
+        self.assertTrue(budget_status(30000, 50000, date(2026, 3, 10), first, last)["ahead"])
+        self.assertEqual(budget_status(45000, 50000, date(2026, 3, 30), first, last)["status"], "close")
+        over = budget_status(60000, 50000, date(2026, 3, 30), first, last)
+        self.assertEqual((over["status"], over["left"]), ("over", -10000))
+
+
+class PlanningBase(HouseholdCase):
+    def setUp(self):
+        super().setUp()
+        self.enroll(self.alex, "alex")
+        self.post(self.alex, "/accounts", name="Card", owner="0", kind="Credit card",
+                  institution="Citi", opened=months_ago(8, 1), opening="0")
+        page = self.get(self.alex, "/accounts").data
+        self.card = re.search(rb'href="(/accounts/[a-f0-9]+)">Card', page).group(1).decode()
+
+    def importing(self, lines):
+        payload = ("Date,Description,Amount,ID\n" + "".join(
+            f"{d},{memo},{amount},{i}-{d}\n" for i, (d, memo, amount) in enumerate(lines))).encode()
+        self.upload(self.alex, self.card + "/import", payload, reference="ID")
+
+
+class PlanningTest(PlanningBase):
+    def test_inbox_categorizes_and_remembers(self):
+        self.importing([(D(3), "BLUE HERON 881", "-30.00"), (D(2), "BLUE HERON 881", "-41.00"),
+                        (D(1), "ZZQ LLC", "-9.00")])
+        inbox = self.get(self.alex, "/inbox").data
+        self.assertIn(b"Transactions to categorize", inbox)
+        self.assertIn(b"2 transactions", inbox)
+        self.post(self.alex, "/inbox/categorize", memo="BLUE HERON 881", category="Gas & fuel", remember="1")
+        inbox = self.get(self.alex, "/inbox").data
+        self.assertIn(b"2 transactions set to Gas &amp; fuel", inbox)
+        self.assertNotIn(b"BLUE HERON", inbox)
+        self.importing([(D(0), "BLUE HERON 990", "-25.00")])
+        self.assertRegex(self.get(self.alex, self.card).data.decode(), r'<option[^>]*\bselected\b[^>]*>Gas\ \&amp;\ fuel')
+
+    def test_budgets_suggest_and_flag_overspending(self):
+        self.importing([(months_ago(1, 5), "SAFEWAY 1", "-300.00"), (months_ago(2, 5), "SAFEWAY 2", "-240.00"),
+                        (months_ago(3, 5), "SAFEWAY 3", "-270.00"), (D(0), "SAFEWAY 4", "-120.00")])
+        page = self.get(self.alex, "/budgets").data
+        self.assertIn(b"Suggested budgets", page)
+        self.assertIn(b"$270.00", page)  # three-month average
+        self.post(self.alex, "/budgets", category="Groceries", amount="100")
+        page = self.get(self.alex, "/budgets").data
+        self.assertIn(b"Over by $20.00", page)
+        self.assertIn(b"Budgets near the limit", self.get(self.alex, "/inbox").data)
+        self.assertIn(b"Over", self.get(self.alex, "/").data)
+        self.post(self.alex, "/budgets/delete", category="Groceries")
+        self.assertNotIn(b"Over by", self.get(self.alex, "/budgets").data)
+
+    def test_recurring_tracked_as_bill(self):
+        self.importing([(D(30 * n + 2), "SPOTIFY USA", "-11.99") for n in range(3, -1, -1)])
+        self.assertIn(b"Spotify Usa", self.get(self.alex, "/recurring").data)
+        self.assertIn(b"Recurring charges found", self.get(self.alex, "/inbox").data)
+        self.post(self.alex, "/recurring/track", key="spotify usa")
+        self.assertIn(b"Spotify Usa", self.get(self.alex, "/bills").data)
+        self.assertIn(b"Tracked as bill", self.get(self.alex, "/recurring").data)
+        self.assertNotIn(b"Recurring charges found", self.get(self.alex, "/inbox").data)
+
+    def test_bill_marked_paid_when_payment_arrives(self):
+        self.post(self.alex, "/bills", account=self.card.split("/")[-1], name="Gym", due=D(2),
+                  cadence="Monthly", amount="45")
+        self.assertIn(b"Bills due this week", self.get(self.alex, "/inbox").data)
+        self.importing([(D(1), "CITY GYM", "-45.00")])
+        self.assertNotIn(f"Due {D(2)}".encode(), self.get(self.alex, "/bills").data)
+        self.assertNotIn(b"Bills due this week", self.get(self.alex, "/inbox").data)
+        self.assertIn(b"Bill paid", self.get(self.alex, "/activity").data)
+
+class ExpenseReportTest(PlanningBase):
+    def test_category_drilldown_shows_all_time(self):
+        self.importing([(months_ago(6, 4), "HILTON CHICAGO", "-410.00"), (D(1), "MARRIOTT DENVER", "-220.00"),
+                        (D(1), "SAFEWAY 9", "-50.00")])
+        page = self.get(self.alex, "/").data
+        self.assertIn(b'href="/reports?category=Travel&amp;preset=all"', page)
+        page = self.get(self.alex, "/reports?category=Travel&preset=all").data
+        self.assertIn(b'class="category-title"', page)
+        self.assertIn(b"HILTON CHICAGO", page)
+        self.assertIn(b"MARRIOTT DENVER", page)
+        self.assertNotIn(b"SAFEWAY 9", page)
+
+    def test_trip_report_receipts_export_and_reimbursement(self):
+        trip_start, trip_end = D(5), D(2)
+        self.importing([(D(4), "UNITED AIRLINES", "-389.00"), (D(4), "HILTON CHICAGO", "-612.40"),
+                        (D(3), "SAFEWAY 9", "-48.00"), (D(8), "STARBUCKS", "-6.00")])
+        response = self.post(self.alex, "/expenses", name="Chicago client visit", starts=trip_start,
+                             ends=trip_end, purpose="Acme quarterly review")
+        report = response.location
+        page = self.get(self.alex, report).data.decode()
+        self.assertIn("Charges during the trip", page)
+        self.assertNotIn("STARBUCKS", page)  # outside the trip dates
+        self.assertRegex(page, r'value="(entry:[a-f0-9]+)" id="i\d+" checked aria-label="Include UNITED AIRLINES"')
+        self.assertRegex(page, r'value="entry:[a-f0-9]+" id="i\d+"  aria-label="Include SAFEWAY 9"')
+        items = re.findall(r'value="(entry:[a-f0-9]+)" id="i\d+" checked', page)
+        with self.alex.session_transaction(base_url="https://localhost") as state:
+            token = state["csrf"]
+        self.alex.post(report + "/add", base_url="https://localhost", data={"csrf": token, "item": items})
+        # Snap a cash taxi receipt while on the trip.
+        result = dict(is_receipt=True, payment=None, items=[], text="", tax=None, merchant="Yellow Cab",
+                      purchased=D(3), total=4200, category="Transport")
+        with mock.patch.object(receipt_ocr, "read_receipt", return_value=(result, "Claude", None)):
+            self.alex.post("/receipts", base_url="https://localhost", data={
+                "csrf": token, "owner": "1", "report": report.rsplit("/", 1)[1], "file": (io.BytesIO(jpeg()), "cab.jpg")})
+        page = self.get(self.alex, report).data
+        self.assertIn(b"$1,043.40", page)  # 389 + 612.40 + 42
+        self.assertIn(b"Yellow Cab", page)
+        csv = self.get(self.alex, report + "/export").data.decode()
+        self.assertIn("UNITED AIRLINES", csv)
+        self.assertIn("Yellow Cab,Transport,Cash / not yet in a bank,42.00,yes", csv)
+        self.assertNotIn("SAFEWAY", csv)
+        printable = self.get(self.alex, report + "/print").data
+        self.assertIn(b"Acme quarterly review", printable)
+        self.assertIn(b"Print or save as PDF", printable)
+        spending = f"/reports?start={D(10)}&end={D(0)}"
+        self.assertIn(b"$1,097.40", self.get(self.alex, spending).data)  # includes trip, safeway, coffee, cab
+        self.post(self.alex, report + "/status", status="reimbursed")
+        self.assertIn(b"$54.00", self.get(self.alex, spending).data)  # only the personal charges remain
+        self.assertIn(b"Reimbursed", self.get(self.alex, "/expenses").data)
+
+
+class CashFlowTest(PlanningBase):
+    def test_ratio_math(self):
+        self.assertEqual(flow_ratio(100000, 70000)["status"], "healthy")
+        self.assertAlmostEqual(flow_ratio(100000, 70000)["savings_rate"], 0.3)
+        self.assertEqual(flow_ratio(100000, 95000)["status"], "tight")
+        self.assertEqual(flow_ratio(100000, 120000)["status"], "negative")
+        self.assertIsNone(flow_ratio(0, 5000)["ratio"])
+
+    def test_cashflow_page(self):
+        first = TODAY.replace(day=1)
+        self.importing([(first.isoformat(), "ACME CORP PAYROLL", "5000.00"),
+                        (first.isoformat(), "SAFEWAY 1", "-2500.00"),
+                        (first.isoformat(), "PAYMENT THANK YOU", "900.00"),   # transfer: ignored
+                        (first.isoformat(), "VENMO CASHOUT", "250.00")])      # uncategorized deposit
+        page = self.get(self.alex, "/cashflow?preset=month").data
+        self.assertIn(b"Money in vs money out", page)
+        self.assertIn(b"$5,000.00", page)
+        self.assertIn(b"$2,500.00", page)
+        self.assertIn(b"50%", page)  # savings rate
+        self.assertIn(b"kept 50\xc2\xa2 of every $1", page)
+        self.assertIn(b"1 deposit ($250.00) is uncategorized", page)
+        self.assertIn(b"Healthy", page)
+        self.assertIn(b"Money in vs money out", self.get(self.alex, "/").data)
+
+
+class SavingsMathTest(unittest.TestCase):
+    def test_plan_and_allocation(self):
+        plan = savings_plan(800000, 250000, 300000, buffer_pct=5, cut_pct=10)
+        self.assertEqual(plan["variable"], 270000)
+        self.assertEqual(plan["buffer"], 40000)
+        self.assertEqual(plan["safe"], 240000)
+        self.assertEqual(savings_plan(300000, 250000, 100000)["safe"], 0)
+        goals = goal_progress([
+            dict(id="a", name="Emergency", target=1000000, target_date=None, account="s", saved=0, priority=1, created="1"),
+            dict(id="b", name="Trip", target=300000, target_date="2027-06-15", account="s", saved=0, priority=2, created="2"),
+            dict(id="c", name="Car", target=600000, target_date="2027-12-15", account=None, saved=120000, priority=3, created="3"),
+        ], {"s": 1100000}, date(2026, 12, 1))
+        emergency, trip, car = goals
+        self.assertTrue(emergency["done"])
+        self.assertEqual((trip["progress"], trip["left"], trip["months"], trip["monthly"]), (100000, 200000, 7, 28572))
+        self.assertEqual((car["progress"], car["months"], car["monthly"]), (120000, 13, 36924))
+        split, left = allocate(goals, 50000)
+        self.assertEqual([(a["name"], a["give"], a["short"]) for a in split], [("Trip", 28572, 0), ("Car", 21428, 15496)])
+        self.assertEqual(left, 0)
+
+
+class SavingsPageTest(PlanningBase):
+    def test_savings_accounts_goals_and_plan(self):
+        self.post(self.alex, "/accounts", name="Ally Savings", owner="0", kind="Savings",
+                  institution="Other", opened=months_ago(8, 1), opening="5000")
+        page = self.get(self.alex, "/accounts").data
+        self.assertIn(b"Savings &amp; investments", page)
+        savings_acct = re.search(rb'href="/accounts/([a-f0-9]+)">Ally Savings', page).group(1).decode()
+        for n in range(3, 0, -1):
+            self.importing([(months_ago(n, 1), "ACME PAYROLL", "6000.00"), (months_ago(n, 2), "SAFEWAY 1", "-900.00"),
+                            (months_ago(n, 3), "PG&E WEB", "-200.00")])
+        page = self.get(self.alex, "/savings").data
+        self.assertIn(b"Ally Savings", page)
+        self.assertIn(b"$5,000.00", page)
+        self.assertIn(b"Emergency fund guide", page)
+        self.post(self.alex, "/savings", name="Vacation", target="3000", target_date=months_ago(-10, 1),
+                  account="", saved="500", priority="1")
+        self.assertIn(b"Vacation", self.get(self.alex, "/savings").data)
+        plan = self.get(self.alex, "/savings/plan?months=3").data
+        self.assertIn(b"How much can we save each month?", plan)
+        self.assertIn(b"$6,000.00", plan)  # average income
+        self.assertIn(b"Putting it toward your goals", plan)
+        self.assertIn(b"Vacation", plan)
+        trimmed = self.get(self.alex, "/savings/plan?months=3&cut=10&buffer=0").data
+        self.assertIn(b"trimmed 10%", trimmed)
+        self.assertIn(b"$5,010.00", trimmed)  # 6000 - (1100 * 0.9)
+
+
+class AdminBase(HouseholdCase):
+    def next_code(self, username):
+        return pyotp.TOTP(self.seeds[username]).at(int(time.time()) + 30)
+
+    def unlock_admin(self, client, username):
+        self.assertEqual(self.get(client, "/admin").location, "/admin/verify")
+        self.assertEqual(self.post(client, "/admin/verify", code=self.next_code(username)).location, "/admin")
+
+
+class UserAdminTest(AdminBase):
+    def test_admin_creates_users_with_roles(self):
+        self.enroll(self.alex, "alex")
+        self.unlock_admin(self.alex, "alex")
+        page = self.get(self.alex, "/admin").data
+        self.assertIn(b'aria-current="true">People</a>', page)
+        self.assertIn(b"Household member 1", page)
+        created = self.post(self.alex, "/admin/users", name="Jordan", username="jordan", role="viewer", slot="").data
+        temp = re.search(rb'<code class="secret">([^<]+)</code>', created).group(1).decode()
+        self.assertIn(b"shown only once", created)
+
+        jordan = self.app.test_client()
+        self.get(jordan, "/login")
+        self.assertEqual(self.post(jordan, "/login", username="jordan", password=temp).location, "/mfa")
+        seed = re.search(rb"<code>([A-Z2-7]+)</code>", self.get(jordan, "/mfa").data).group(1).decode()
+        self.post(jordan, "/mfa", code=pyotp.TOTP(seed).now())
+        self.assertEqual(self.get(jordan, "/").location, "/account/settings")  # must choose a password first
+        self.post(jordan, "/account/settings", action="password", current=temp,
+                  new="jordans-own-passphrase", confirm="jordans-own-passphrase")
+        page = self.get(jordan, "/").data
+        self.assertIn(b"Hello, Jordan", page)
+        self.assertNotIn(b"My accounts", page)  # not a household member
+        self.assertNotIn(b'href="/admin"', page)
+        self.assertEqual(self.post(jordan, "/accounts", name="X", owner="0", kind="Cash", institution="Other",
+                                   opened=D(1), opening="0").status_code, 403)  # view only
+        self.assertEqual(self.get(jordan, "/admin").status_code, 403)
+
+        users = self.get(self.alex, "/admin").data.decode()
+        jordan_id = re.search(r'/admin/users/([a-f0-9]+)/active', users.split("<strong>Jordan</strong>", 1)[1]).group(1)
+        self.post(self.alex, f"/admin/users/{jordan_id}/active")
+        self.assertEqual(self.get(jordan, "/").location, "/login")  # deactivation signs them out
+        self.assertIn(b"User deactivated", self.get(self.alex, "/admin").data)
+
+    def test_admin_guards(self):
+        self.enroll(self.alex, "alex")
+        self.unlock_admin(self.alex, "alex")
+        users = self.get(self.alex, "/admin").data.decode()
+        alex_id = re.search(r'/admin/users/([a-f0-9-]+)/edit', users).group(1)
+        self.post(self.alex, f"/admin/users/{alex_id}/edit", name="Alex", role="viewer", slot="1")
+        self.assertIn(b"can&#39;t change your own role", self.get(self.alex, "/admin").data)
+        sam_id = re.findall(r'/admin/users/([a-f0-9-]+)/edit', users)[1]
+        self.post(self.alex, f"/admin/users/{sam_id}/edit", name="Sam", role="member", slot="1")
+        self.assertIn(b"already household member 1", self.get(self.alex, "/admin").data)
+        self.post(self.alex, f"/admin/users/{sam_id}/edit", name="Sam", role="member", slot="2")
+        self.post(self.alex, f"/admin/users/{alex_id}/active")
+        self.assertIn(b"can&#39;t deactivate yourself", self.get(self.alex, "/admin").data)
+
+    def test_existing_spouse_logins_are_migrated(self):
+        if not self.app.config.get("SQLITE_PATH"):
+            self.skipTest("SQLite only")
+        db = sqlite3.connect(self.app.config["SQLITE_PATH"])
+        db.execute("DELETE FROM app_user")
+        db.execute("INSERT INTO spouse (slot, username, name, password) VALUES (1, 'old', 'Old Login', 'x')")
+        db.commit()
+        self.cli("init-db")
+        self.cli("init-db")
+        row = db.execute("SELECT username, role, slot FROM app_user").fetchall()
+        self.assertEqual(row, [("old", "admin", 1)])
+
+
+class EmailTest(AdminBase):
+    def test_email_settings_reminders_and_weekly_status(self):
+        self.enroll(self.alex, "alex")
+        self.enroll(self.sam, "sam")
+        # Addresses can be saved before email is set up.
+        self.post(self.alex, "/account/settings", action="email", email="alex@example.com", reminders="1", weekly="1")
+        self.post(self.sam, "/account/settings", action="email", email="not-an-address")
+        self.assertIn("look like an email address", self.get(self.sam, "/account/settings").data.decode())
+        self.assertIn("isn't set up for this app yet", self.get(self.alex, "/account/settings").data.decode().replace("&#39;", "'"))
+        self.assertEqual(self.cli_output("notify"), "Email isn't set up; nothing sent.")
+
+        self.unlock_admin(self.alex, "alex")
+        self.post(self.alex, "/admin/email", host="smtp.example.com", port="587", security="starttls",
+                  sender="finance@example.com", username="finance@example.com", password="app-pass-123456")
+        stored = self.app_rows("SELECT * FROM mail_settings")[0]
+        self.assertNotIn("app-pass", stored["secret"])  # encrypted
+        with mock.patch.object(mailer, "send") as send:
+            self.post(self.alex, "/admin/email", action="test")
+        settings, password, to, subject, body = send.call_args[0]
+        self.assertEqual((settings["host"], settings["port"], password, to), ("smtp.example.com", 587, "app-pass-123456", "alex@example.com"))
+        page = self.get(self.alex, "/admin/email").data.decode()
+        self.assertIn("Test email sent to alex@example.com", page)
+        self.assertIn("✓ Sent", page)
+        # Saving again with a blank password keeps it.
+        self.post(self.alex, "/admin/email", host="smtp.example.com", port="465", security="ssl",
+                  sender="finance@example.com", username="finance@example.com", password="")
+        self.assertEqual(self.app_rows("SELECT secret FROM mail_settings")[0]["secret"], stored["secret"])
+
+        # An over-budget category becomes a reminder, sent once.
+        self.post(self.alex, "/accounts", name="Checking", institution="Wells Fargo", kind="Checking", owner="0",
+                  opening="1000.00", opened=D(40))
+        account = re.search(r'/accounts/([a-f0-9-]+)"', self.get(self.alex, "/accounts").data.decode()).group(1)
+        self.post(self.alex, "/budgets", category="Groceries", amount="10.00")
+        self.post(self.alex, f"/accounts/{account}/entry", posted=TODAY.isoformat(), memo="SAFEWAY", amount="-50.00",
+                  category="Groceries")
+        with mock.patch.object(mailer, "send") as send:
+            self.assertEqual(self.cli_output("notify", "--no-weekly"), "alex@example.com: 1 reminder(s)")
+            self.assertIn("Budget over: Groceries, $50.00 of $10.00", send.call_args[0][4])
+            html = send.call_args.kwargs["html"]
+            self.assertIn("Over budget", html)
+            self.assertIn("$50.00 spent of a $10.00 budget, $40.00 over", html)
+            self.assertIn("Open the Inbox", html)
+            self.assertEqual(self.cli_output("notify", "--no-weekly"), "Nothing new to send.")
+            self.assertEqual(send.call_count, 1)
+
+            # The weekly status goes to everyone who wants it, once a week.
+            self.post(self.alex, "/accounts", name="Mom & Dad <joint>", institution="Other", kind="Cash", owner="0",
+                      opening="0", opened=D(5))
+            self.post(self.sam, "/account/settings", action="email", email="sam@example.com", weekly="1")
+            self.assertEqual(self.cli_output("notify", "--weekly"),
+                             "alex@example.com: weekly status\nsam@example.com: weekly status")
+            body = send.call_args[0][4]
+            html = send.call_args.kwargs["html"]
+            self.assertTrue(html.startswith("<!doctype html>"))
+            self.assertIn("$950.00", html)
+            self.assertIn("OVER</span>", html)
+            self.assertIn("Mom &amp; Dad &lt;joint&gt;", html)  # names are shown, never treated as markup
+            self.assertNotIn("<joint>", html)
+            self.assertIn("Net worth: $950.00", body)
+            self.assertIn("Checking: $950.00", body)
+            self.assertIn("Groceries: $50.00 of $10.00 (over)", body)
+            self.assertEqual(self.cli_output("notify", "--weekly"), "Nothing new to send.")
+
+            # Anyone can email themselves the status now.
+            self.post(self.sam, "/account/settings", action="email-now")
+            self.assertEqual(send.call_args[0][2], "sam@example.com")
+        self.assertIn(f"budget:Groceries:{TODAY.strftime('%Y-%m')}", {r["item"] for r in self.app_rows("SELECT item FROM mail_log")})
+
+        # A failure is reported and shown to the admin.
+        with mock.patch.object(mailer, "send", side_effect=mailer.MailError("The mail server rejected the username or password.")):
+            self.post(self.alex, "/admin/email", action="test")
+        self.assertIn("rejected the username or password", self.get(self.alex, "/admin/email").data.decode())
+
+        # Turning email off for a person.
+        self.post(self.sam, "/account/settings", action="email", email="")
+        self.assertEqual(self.app_rows("SELECT * FROM mail_preference WHERE email='sam@example.com'"), [])
+
+    def cli_output(self, *args):
+        result = self.runner.invoke(args=list(args))
+        self.assertEqual(result.exit_code, 0, result.output)
+        return result.output.strip()
+
+
+class AssetTest(AdminBase):
+    def test_web_reading_helpers(self):
+        self.assertEqual(websearch.money_mentions("Zestimate: $412,300. Redfin $405K, rent $2,100/mo, $1.2M nearby"),
+                         [41230000, 40500000, 210000, 120000000])
+        results = [{"title": f"r{i}", "url": f"https://r{i}.example/", "snippet": "$1"} for i in range(8)]
+        with mock.patch.object(websearch, "search", return_value=results), \
+                mock.patch.object(websearch, "fetch_text", return_value="Value $100,000. " + "x" * 9000):
+            gathered = websearch.gather("http://searx.lan", ["q"])
+        self.assertLessEqual(sum(len(g["text"]) for g in gathered), websearch.TOTAL_CHARS)
+        blocked = [{"title": "2021 Honda Civic Value: $16,150-$38,100 | Honest Car Value", "url": "https://h.example/",
+                    "snippet": "Prices for a used 2021 Civic"}]
+        with mock.patch.object(websearch, "search", return_value=blocked), \
+                mock.patch.object(websearch, "fetch_text", return_value=""):
+            text = websearch.gather("http://searx.lan", ["q"])[0]["text"]
+        self.assertEqual(websearch.money_mentions(text), [1615000, 3810000])  # figures in a blocked site's title count
+        self.assertIn("$100,000", gathered[0]["text"])
+        self.assertEqual(websearch.fetch_text("http://example.com/"), "")  # HTTPS only
+        self.assertEqual(websearch.fetch_text("https://192.168.1.20/"), "")  # never the home network
+        self.assertEqual(websearch.fetch_text("https://localhost/"), "")
+        payload = json.dumps({"results": [{"url": "https://www.zillow.com/x", "title": "Zillow", "content": "Zestimate $412,300"},
+                                          {"url": "http://insecure.example/", "title": "No", "content": "x"}]}).encode()
+        response = mock.MagicMock()
+        response.__enter__.return_value.read.return_value = payload
+        with mock.patch("urllib.request.urlopen", return_value=response):
+            self.assertEqual(websearch.search("http://searx.lan:8080", "home value"),
+                             [{"title": "Zillow", "url": "https://www.zillow.com/x", "snippet": "Zestimate $412,300"}])
+        with mock.patch("urllib.request.urlopen", return_value=response) as opened:
+            websearch.search("http://searx.lan:8095", "q", auth=("finance", "pw"))
+        self.assertEqual(opened.call_args[0][0].get_header("Authorization"), "Basic ZmluYW5jZTpwdw==")
+        # A "Private Search" front end has no /search; the app falls back to POST /api/search in web mode.
+        missing = urllib.error.HTTPError("http://searx.lan/search", 404, "Not Found", {}, None)
+        with mock.patch("urllib.request.urlopen", side_effect=[missing, response]) as opened:
+            found = websearch.search("http://searx.lan:8095", "home value", auth=("finance", "pw"))
+        second = opened.call_args_list[1][0][0]
+        self.assertEqual((second.full_url, second.get_method()), ("http://searx.lan:8095/api/search", "POST"))
+        self.assertEqual(json.loads(second.data), {"query": "home value", "mode": "web", "messages": []})
+        self.assertEqual(second.get_header("Authorization"), "Basic ZmluYW5jZTpwdw==")
+        self.assertEqual(found[0]["url"], "https://www.zillow.com/x")
+        with mock.patch("urllib.request.urlopen", side_effect=[missing, missing]):
+            with self.assertRaisesRegex(websearch.SearchError, "no search address"):
+                websearch.search("http://searx.lan:8095", "q")
+        refused = urllib.error.HTTPError("http://searx.lan", 401, "Unauthorized", {}, None)
+        with mock.patch("urllib.request.urlopen", side_effect=refused):
+            with self.assertRaisesRegex(websearch.SearchError, "asked for a login"):
+                websearch.search("http://searx.lan:8095", "q")
+
+    def test_estimate_only_uses_figures_on_the_cited_pages(self):
+        sources = [dict(n=1, title="Zillow", url="https://www.zillow.com/a", text="Zestimate $412,300 for 1 Elm St"),
+                   dict(n=2, title="Redfin", url="https://www.redfin.com/a", text="Redfin Estimate $405K. Nearby sold $389,000")]
+        answer = lambda **kw: dict(dict(found=True, value=410000, low=405000, high=412300, summary="Two estimates.",
+                                        sources=[{"n": 1, "value": 412300}, {"n": 2, "value": 405000}]), **kw)
+        with mock.patch.object(ai_helpers, "call_json", return_value=answer()):
+            found = ai_helpers.estimate_asset({"kind": "ollama"}, "Property", "1 Elm St, Springfield, IL", sources)
+        self.assertEqual((found["value"], found["low"], found["high"]), (41000000, 40500000, 41230000))
+        self.assertEqual([c["n"] for c in found["sources"]], [1, 2])
+        # A figure that isn't on the cited page is dropped; with nothing left the answer is rejected.
+        with mock.patch.object(ai_helpers, "call_json", return_value=answer(sources=[{"n": 1, "value": 500000}])):
+            with self.assertRaises(RuntimeError):
+                ai_helpers.estimate_asset({"kind": "ollama"}, "Property", "1 Elm St", sources)
+        # An estimate outside the cited figures is replaced by the middle cited figure.
+        with mock.patch.object(ai_helpers, "call_json", return_value=answer(value=600000)):
+            self.assertEqual(ai_helpers.estimate_asset({"kind": "ollama"}, "Property", "1 Elm St", sources)["value"], 41230000)
+        with mock.patch.object(ai_helpers, "call_json", return_value=answer(found=False, summary="No value listed.")):
+            with self.assertRaisesRegex(RuntimeError, "No value listed"):
+                ai_helpers.estimate_asset({"kind": "ollama"}, "Property", "1 Elm St", sources)
+
+    def test_assets_value_equity_and_lookup(self):
+        self.enroll(self.alex, "alex")
+        self.post(self.alex, "/accounts", name="Mortgage", institution="Other lender", kind="Mortgage", owner="0",
+                  opening="-300000.00", opened=D(60))
+        self.post(self.alex, "/accounts", name="Old truck", institution="Other", kind="Vehicle", owner="1",
+                  opening="9000.00", opened=D(60))
+        mortgage = re.search(r'/accounts/([a-f0-9-]+)">Mortgage', self.get(self.alex, "/accounts").data.decode()).group(1)
+        self.post(self.alex, "/assets", name="Our house", kind="Property", owner="0", value="400,000.00",
+                  description="1 Elm St, Springfield, IL 62701", loan=mortgage, purchase_price="390000", purchase_date=D(30))
+        page = self.get(self.alex, "/assets").data.decode()
+        self.assertIn("$409,000.00", page)  # house + truck
+        self.assertIn("$109,000.00", page)  # equity: 409,000 - 300,000
+        self.assertIn("up $10,000.00 since", page)
+        self.assertIn("$400,000.00", self.get(self.alex, "/").data.decode())
+        house = re.search(r'id="asset-([a-f0-9]+)"[^>]*>\s*<div class="section-head">\s*<div><a class="strong" href="/accounts/[a-f0-9]+">Our house',
+                          page).group(1)
+        truck = re.search(r'/accounts/([a-f0-9-]+)">Old truck', page).group(1)
+
+        # A value update moves net worth without counting as income or spending.
+        self.post(self.alex, f"/assets/{truck}/value", value="8000", note="Kelley Blue Book")
+        rows = self.app_rows("SELECT memo, amount, category FROM entry WHERE account=?", (truck,))
+        self.assertEqual(rows, [{"memo": "Value update: Kelley Blue Book", "amount": -100000, "category": "Transfer"}])
+        self.post(self.alex, f"/assets/{house}/value", value="401000")  # added today: the starting value changes
+        self.assertEqual(self.app_rows("SELECT opening FROM account WHERE id=?", (house,)), [{"opening": 40100000}])
+
+        # Looking up needs web search set up first.
+        self.post(self.alex, f"/assets/{house}/lookup")
+        self.assertNotIn("Estimate to check", self.get(self.alex, "/assets").data.decode())
+        self.unlock_admin(self.alex, "alex")
+        with mock.patch.object(websearch, "search", return_value=[{"title": "t", "url": "https://a.example/", "snippet": ""}]) as search:
+            self.post(self.alex, "/admin/search", url="http://searx.lan:8095/", username="finance", password="search-pass-123")
+            self.assertEqual(search.call_args.kwargs["auth"], ("finance", "search-pass-123"))
+            # Saving again with a blank password keeps it.
+            self.post(self.alex, "/admin/search", url="http://searx.lan:8095/", username="finance", password="")
+            self.assertEqual(search.call_args.kwargs["auth"], ("finance", "search-pass-123"))
+        self.assertNotIn("search-pass", self.app_rows("SELECT secret FROM search_credential")[0]["secret"])  # encrypted
+        page = self.get(self.alex, "/admin/ai").data.decode()
+        self.assertIn("✓ Connected", page)
+        self.assertIn('value="finance"', page)
+        self.assertNotIn("search-pass-123", page)
+        sources = [dict(n=1, title="Zillow: 1 Elm St", url="https://www.zillow.com/a", text="Zestimate $415,000")]
+        answer = dict(found=True, value=415000, low=415000, high=415000, summary="Zillow estimate.",
+                      sources=[{"n": 1, "value": 415000}])
+        with mock.patch.dict(os.environ, {"OLLAMA_URL": "http://ollama.lan:11434"}), \
+                mock.patch.object(websearch, "gather", return_value=sources) as gather, \
+                mock.patch.object(ai_helpers, "call_json", return_value=answer):
+            self.post(self.alex, f"/assets/{house}/lookup")
+            self.assertIn("1 Elm St, Springfield, IL 62701 home value estimate", gather.call_args[0][1])
+            self.assertEqual(gather.call_args.kwargs["auth"], ("finance", "search-pass-123"))
+            page = self.get(self.alex, "/assets").data.decode()
+        self.assertIn("Estimate to check: $415,000.00", page)
+        self.assertIn("https://www.zillow.com/a", page)
+        estimate = re.search(r'/estimates/([a-f0-9]+)/accept', page).group(1)
+        self.assertEqual(self.app_rows("SELECT opening FROM account WHERE id=?", (house,)), [{"opening": 40100000}])
+        self.post(self.alex, f"/estimates/{estimate}/accept")
+        self.assertEqual(self.app_rows("SELECT opening FROM account WHERE id=?", (house,)), [{"opening": 41500000}])
+        self.assertNotIn("Estimate to check", self.get(self.alex, "/assets").data.decode())
+        self.assertIn("Asset value updated", self.get(self.alex, "/activity").data.decode())
+
+
+class ProjectTest(AdminBase):
+    def test_project_advice_only_uses_figures_on_the_cited_pages(self):
+        sources = [dict(n=1, title="Cost vs Value 2026: Pacific", url="https://www.remodeling.example/cvv",
+                        text="Minor kitchen remodel: job cost $27,492, resale value $26,406, cost recouped 96.1%"),
+                   dict(n=2, title="Kitchen ROI", url="https://www.realestate.example/roi", text="Kitchens recoup 71.5% on average.")]
+        answer = {"found": True, "summary": "Minor kitchen remodels recoup most of their cost.",
+                  "figures": [{"n": 1, "kind": "cost", "amount": 27492}, {"n": 1, "kind": "value", "amount": 26406},
+                              {"n": 1, "kind": "recoup", "amount": 96.1}, {"n": 2, "kind": "recoup", "amount": 71.5},
+                              {"n": 2, "kind": "value", "amount": 50000}]}  # not on page 2: dropped
+        with mock.patch.object(ai_helpers, "call_json", return_value=answer) as call:
+            found = ai_helpers.project_advice({"kind": "ollama"}, "Kitchen remodel", "Springfield, IL 62701", sources)
+        self.assertIn("Location: Springfield, IL 62701", call.call_args[0][1])
+        self.assertEqual((found["cost_low"], found["value_low"], found["value_high"], found["recoup"]),
+                         (2749200, 2640600, 2640600, 96))
+        self.assertEqual([s["n"] for s in found["sources"]], [1, 2])
+        made_up = dict(answer, figures=[{"n": 2, "kind": "value", "amount": 50000}, {"n": 1, "kind": "recoup", "amount": 80}])
+        with mock.patch.object(ai_helpers, "call_json", return_value=made_up):
+            with self.assertRaises(RuntimeError):
+                ai_helpers.project_advice({"kind": "ollama"}, "Kitchen remodel", "", sources)
+
+    def test_projects_costs_advice_and_value_added(self):
+        self.enroll(self.alex, "alex")
+        self.post(self.alex, "/accounts", name="Card", institution="Citi", kind="Credit card", owner="0",
+                  opening="0", opened=D(60))
+        card = re.search(r'/accounts/([a-f0-9-]+)">Card', self.get(self.alex, "/accounts").data.decode()).group(1)
+        self.post(self.alex, f"/accounts/{card}/entry", posted=D(20), memo="HOME DEPOT #4410", amount="-1200.00",
+                  category="Home improvement")
+        self.post(self.alex, f"/accounts/{card}/entry", posted=D(10), memo="SAFEWAY", amount="-80.00", category="Groceries")
+        self.post(self.alex, "/assets", name="Our house", kind="Property", owner="0", value="400000",
+                  description="1 Elm St, Springfield, IL 62701")
+        house = re.search(r'/accounts/([a-f0-9-]+)">Our house', self.get(self.alex, "/assets").data.decode()).group(1)
+        self.assertIn('href="/projects"', self.get(self.alex, "/").data.decode())
+
+        response = self.post(self.alex, "/projects", name="Kitchen remodel", kind="improvement", status="planned",
+                             asset=house, budget="5000", notes="New counters and cabinets")
+        page_url = response.location
+        page = self.get(self.alex, page_url).data.decode()
+        self.assertLess(page.index("HOME DEPOT"), page.index("SAFEWAY"))  # home improvement first
+        home_depot = re.search(r'name="entry" value="([a-f0-9]+)"[^>]*aria-label="For this project: HOME DEPOT', page).group(1)
+        self.post(self.alex, page_url + "/add", entry=home_depot)
+        page = self.get(self.alex, page_url).data.decode()
+        self.assertIn("$1,200.00", page)
+        self.assertIn("$3,800.00 left", page)
+        self.assertIn("$1,200.00", self.get(self.alex, "/projects").data.decode())
+
+        # Advice: only the city and state go into the search, never the street address.
+        self.unlock_admin(self.alex, "alex")
+        with mock.patch.object(websearch, "search", return_value=[{"title": "t", "url": "https://a.example/", "snippet": ""}]):
+            self.post(self.alex, "/admin/search", url="http://searx.lan:8095/")
+        sources = [dict(n=1, title="Cost vs Value", url="https://www.remodeling.example/cvv",
+                        text="Minor kitchen remodel: cost $27,492, resale value $26,406, 96.1% recouped")]
+        answer = {"found": True, "summary": "Recoups most of its cost.",
+                  "figures": [{"n": 1, "kind": "value", "amount": 26406}, {"n": 1, "kind": "recoup", "amount": 96.1}]}
+        with mock.patch.dict(os.environ, {"OLLAMA_URL": "http://ollama.lan:11434"}), \
+                mock.patch.object(websearch, "gather", return_value=sources) as gather, \
+                mock.patch.object(ai_helpers, "call_json", return_value=answer):
+            self.post(self.alex, page_url + "/advise")
+        queries = " ".join(gather.call_args[0][1])
+        self.assertIn("Springfield", queries)
+        self.assertNotIn("Elm", queries)
+        page = self.get(self.alex, page_url).data.decode()
+        self.assertIn("$26,406.00", page)
+        self.assertIn("96%", page)
+        self.post(self.alex, page_url + "/accept-advice")
+        self.assertEqual(self.app_rows("SELECT value_added FROM project")[0]["value_added"], 2640600)
+
+        # Done: add the value to the house, once.
+        self.post(self.alex, page_url + "/edit", name="Kitchen remodel", kind="improvement", status="done", asset=house,
+                  budget="5000", notes="New counters and cabinets", value_added="26406")
+        self.assertIn("Add $26,406.00 to Our house", self.get(self.alex, page_url).data.decode())
+        self.post(self.alex, page_url + "/apply-value")
+        self.assertEqual(self.app_rows("SELECT opening FROM account WHERE id=?", (house,)), [{"opening": 42640600}])
+        self.post(self.alex, page_url + "/apply-value")
+        self.assertEqual(self.app_rows("SELECT opening FROM account WHERE id=?", (house,)), [{"opening": 42640600}])
+        self.assertIn("$26,406.00", self.get(self.alex, "/projects").data.decode())
+        self.post(self.alex, page_url + "/delete")
+        self.assertEqual(self.app_rows("SELECT * FROM project_item"), [])
+
+
+class AIServicesTest(AdminBase):
+    def test_ai_services_configure_order_and_use(self):
+        self.enroll(self.alex, "alex")
+        self.unlock_admin(self.alex, "alex")
+        with mock.patch.object(receipt_ocr, "test_ollama", return_value="Connected · qwen2.5vl:7b is installed"), \
+                mock.patch.object(receipt_ocr, "test_claude", return_value="Connected · Claude"):
+            self.post(self.alex, "/admin/ai", kind="ollama", name="Home AI server", url="http://10.0.0.9:11434/",
+                      model="qwen2.5vl:7b", key="")
+            self.post(self.alex, "/admin/ai", kind="claude", name="Claude", model="claude-opus-5-5", key="")
+            self.post(self.alex, "/admin/ai", kind="claude", name="Claude", model="claude-opus-5-5",
+                      key="sk-ant-test-1234567890abcd")
+        page = self.get(self.alex, "/admin/ai").data
+        self.assertIn(b"Home AI server", page)
+        self.assertIn(b"http://10.0.0.9:11434", page)
+        self.assertIn(b"key \xe2\x80\xa6abcd", page)
+        self.assertNotIn(b"sk-ant-test", page)
+        # Upload uses the first service; when it fails the next one is tried.
+        seen = []
+
+        def fake_ollama(payload, mime, url, model, token=None):
+            seen.append(("ollama", url, model))
+            raise RuntimeError("down")
+
+        def fake_claude(payload, mime, api_key=None, model=None):
+            seen.append(("claude", api_key, model))
+            return dict(is_receipt=True, merchant="Arco", purchased=D(1), total=4000, tax=None,
+                        category="Gas & fuel", payment=None, items=[], text="")
+
+        with mock.patch.object(receipt_ocr, "ocr_ollama", side_effect=fake_ollama), \
+                mock.patch.object(receipt_ocr, "ocr_claude", side_effect=fake_claude), \
+                mock.patch.object(receipt_ocr, "tesseract_enabled", return_value=False):
+            response = self.post(self.alex, "/receipts", owner="1", file=(io.BytesIO(jpeg()), "a.jpg"))
+        self.assertEqual(seen[0], ("ollama", "http://10.0.0.9:11434", "qwen2.5vl:7b"))
+        self.assertEqual(seen[1], ("claude", "sk-ant-test-1234567890abcd", "claude-opus-5-5"))
+        self.assertIn(b"Claude", self.get(self.alex, response.location).data)
+        self.assertIn(b"Receipts are read by Home AI server", self.get(self.alex, "/receipts").data)
+        # Claude can be moved first, and the Ollama server paused.
+        page = self.get(self.alex, "/admin/ai").data.decode()
+        ids = re.findall(r"/admin/ai/([a-f0-9]+)/test", page)
+        self.post(self.alex, f"/admin/ai/{ids[1]}/up")
+        self.post(self.alex, f"/admin/ai/{ids[1]}/toggle")
+        page = self.get(self.alex, "/admin/ai").data.decode()
+        self.assertLess(page.index("Claude (Anthropic cloud) \u00b7"), page.index("Your own AI server (Ollama) \u00b7"))
+        self.assertIn("Paused", page)
+
+    def test_ollama_engine_request(self):
+        captured = {}
+
+        def fake_request(url, path, body=None, token=None, timeout=150):
+            captured.update(url=url, path=path, body=body, token=token)
+            return {"message": {"content": json.dumps({
+                "is_receipt": True, "merchant": "Shell", "purchased": D(2), "total": 52.4, "tax": 0,
+                "category": "Gas & fuel", "payment": "", "items": [], "text": "SHELL"})}}
+
+        with mock.patch.object(receipt_ocr, "_ollama_request", side_effect=fake_request):
+            fields = receipt_ocr.ocr_ollama(jpeg(), "image/jpeg", "http://10.0.0.9:11434", "qwen2.5vl:7b")
+        self.assertEqual((fields["merchant"], fields["total"], fields["tax"], fields["category"]),
+                         ("Shell", 5240, None, "Gas & fuel"))
+        self.assertEqual(captured["path"], "/api/chat")
+        self.assertEqual(captured["body"]["format"]["type"], "object")
+        self.assertEqual(captured["body"]["options"]["num_predict"], 3000)
+        self.assertIs(captured["body"]["think"], False)
+        self.assertEqual(len(captured["body"]["messages"][0]["images"]), 1)
+        with mock.patch.object(receipt_ocr, "_ollama_request", return_value={"models": [{"name": "llava:latest"}]}):
+            with self.assertRaisesRegex(RuntimeError, "ollama pull qwen2.5vl:7b"):
+                receipt_ocr.test_ollama("http://10.0.0.9:11434", "qwen2.5vl:7b")
+            self.assertIn("installed", receipt_ocr.test_ollama("http://10.0.0.9:11434", "llava"))
+
+
+class BenefitTest(PlanningBase):
+    def test_fsa_claims_from_purchase_to_reimbursement(self):
+        year = TODAY.year
+        response = self.post(self.alex, "/benefits", name="Sam's Health FSA", kind="Health FSA", owner="2",
+                             provider="WEX", starts=f"{year}-01-01", ends=f"{year}-12-31",
+                             deadline=f"{year + 1}-03-31", election="3000")
+        account = response.location
+        self.assertTrue(account.startswith("/benefits/"))
+        self.importing([(D(3), "CVS PHARMACY 112", "-40.00"), (D(3), "SAFEWAY 9", "-60.00"),
+                        (D(2), "DR SMITH FAMILY MED", "-120.00")])
+        page = self.get(self.alex, account).data.decode()
+        self.assertRegex(page, r'value="entry:[a-f0-9]+" id="b\d+" checked aria-label="Include CVS PHARMACY 112"')
+        self.assertRegex(page, r'value="entry:[a-f0-9]+" id="b\d+"  aria-label="Include DR SMITH FAMILY MED"')
+        self.assertNotIn("SAFEWAY", page)  # groceries aren't offered
+        items = re.findall(r'value="(entry:[a-f0-9]+)" id="b\d+"', page)
+        with self.alex.session_transaction(base_url="https://localhost") as state:
+            token = state["csrf"]
+        self.alex.post(account + "/add", base_url="https://localhost", data={"csrf": token, "item": items})
+        # A doctor's copay snapped on the phone with the FSA chosen.
+        result = dict(is_receipt=True, payment=None, items=[], text="", tax=None, merchant="Bright Smile Dental",
+                      purchased=D(1), total=3500, category="Health")
+        with mock.patch.object(receipt_ocr, "read_receipt", return_value=(result, "Claude", None)):
+            self.alex.post("/receipts", base_url="https://localhost", data={
+                "csrf": token, "owner": "2", "benefit": account.rsplit("/", 1)[1], "file": (io.BytesIO(jpeg()), "d.jpg")})
+        page = self.get(self.alex, account).data.decode()
+        self.assertIn("$195.00", page)  # 40 + 120 + 35 to submit
+        self.assertIn("Bright Smile Dental", page)
+        self.assertIn("FSA / HRA claims to submit", self.get(self.alex, "/inbox").data.decode())
+        packet = self.get(self.alex, account + "/print").data.decode()
+        self.assertIn("Expenses to submit", packet)
+        self.assertIn("$195.00", packet)
+        lines = dict(re.findall(r'name="line" value="([a-f0-9]+)" form="claims" aria-label="Select ([^"]+)"', page))
+        by_name = {v: k for k, v in lines.items()}
+        # Only $25 of the pharmacy run was eligible.
+        self.post(self.alex, f"{account}/line/{by_name['CVS PHARMACY 112']}", amount="25", claim_ref="")
+        self.alex.post(account + "/status", base_url="https://localhost", data={
+            "csrf": token, "status": "submitted", "claim_ref": "C-1001", "line": list(lines)})
+        self.assertIn("claim C-1001", self.get(self.alex, account).data.decode())
+        before = self.get(self.alex, f"/reports?start={D(10)}&end={D(0)}").data
+        self.assertIn(b"$255.00", before)  # all spending still counts: 40 + 60 + 120 + 35
+        self.alex.post(account + "/status", base_url="https://localhost", data={
+            "csrf": token, "status": "reimbursed", "line": list(lines)})
+        after = self.get(self.alex, f"/reports?start={D(10)}&end={D(0)}").data
+        self.assertIn(b"$75.00", after)  # groceries 60 + the 15 of the pharmacy run that wasn't eligible
+        csv = self.get(self.alex, account + "/export").data.decode()
+        self.assertIn("CVS PHARMACY 112,Health,25.00,40.00,Reimbursed,C-1001,", csv)
+        self.assertIn("Bright Smile Dental", csv)
+        listing = self.get(self.alex, "/benefits").data.decode()
+        self.assertIn("$180.00", listing)  # reimbursed
+        self.assertIn("$2,820.00", listing)  # left of the 3,000 election
+
+
+class AIHelpersTest(unittest.TestCase):
+    service = dict(kind="ollama", name="Qwen", url="http://10.0.0.9:11434", model="qwen2.5vl:7b", secret=None)
+
+    def test_retirement_deposits_are_never_income(self):
+        answer = {"results": [{"i": 1, "category": "Income", "merchant": "401(k)"},
+                              {"i": 2, "category": "Income", "merchant": "Acme"}]}
+        with mock.patch.object(ai_helpers, "call_json", return_value=answer) as call:
+            found = ai_helpers.suggest_categories(self.service, [("Employee Contribution BlackRock", 25999, "Retirement"),
+                                                                 ("ACME PAYROLL", 250000, "Checking")])
+        self.assertIn("[Retirement account]", call.call_args[0][1])
+        self.assertEqual(found["Employee Contribution BlackRock"][0], "Transfer")
+        self.assertEqual(found["ACME PAYROLL"][0], "Income")
+
+    def test_category_suggestions_parse(self):
+        answer = {"results": [{"i": 1, "category": "Dining", "merchant": "Blue Bottle Coffee"},
+                              {"i": 2, "category": "Not a category", "merchant": "x"},
+                              {"i": 9, "category": "Dining", "merchant": "out of range"}]}
+        with mock.patch.object(ai_helpers, "call_json", return_value=answer) as call:
+            found = ai_helpers.suggest_categories(self.service, [("SQ *BLUE BOTTLE COF", -650, "Checking"), ("ZZQ", -100, "Credit card")])
+        self.assertEqual(found, {"SQ *BLUE BOTTLE COF": ("Dining", "Blue Bottle Coffee")})
+        self.assertIn("1. SQ *BLUE BOTTLE COF (-$6.50)", call.call_args.args[1])
+
+    def test_every_ollama_answer_is_capped(self):
+        bodies = []
+
+        def fake(url, path, body=None, token=None, timeout=150):
+            bodies.append(body)
+            return {"message": {"content": json.dumps({"results": [], "items": [], "understood": True,
+                    "intent": "total", "measure": "spending", "start": "", "end": "", "compare_start": "",
+                    "compare_end": "", "categories": [], "merchant": "", "account": "", "owner": "all",
+                    "group_by": "category", "limit": 10})}}
+
+        with mock.patch.object(receipt_ocr, "_ollama_request", side_effect=fake):
+            ai_helpers.suggest_categories(self.service, [("A", -100, "Checking")] * 10)
+            ai_helpers.check_eligibility(self.service, "Health FSA", "CVS", [{"description": "x", "amount": 1}] * 10)
+            ai_helpers.interpret_question(self.service, "dining", TODAY, [], "Alex", "Sam")
+        self.assertEqual([b["options"]["num_predict"] for b in bodies], [600, 700, 400])
+        self.assertTrue(all(b["think"] is False for b in bodies))
+
+    def test_runaway_answer_is_treated_as_no_answer(self):
+        cut_off = {"message": {"content": '{"results": [{"i": 1, "category": "Dining", "merchant": "Blue Bottle Coffee Blue Bottle'}}
+        with mock.patch.object(receipt_ocr, "_ollama_request", return_value=cut_off):
+            with self.assertRaisesRegex(RuntimeError, "cut off"):
+                ai_helpers.suggest_categories(self.service, [("SQ *BLUE BOTTLE", -650, "Checking")])
+            with self.assertRaisesRegex(RuntimeError, "cut off"):  # Ask shows its friendly message, not a parse error
+                ai_helpers.interpret_question(self.service, "dining", TODAY, [], "Alex", "Sam")
+
+    def test_eligibility_and_amount(self):
+        items = [{"description": "Ibuprofen 200mg", "amount": 899}, {"description": "Shampoo", "amount": 701},
+                 {"description": "Bandages", "amount": 400}]
+        answer = {"items": [{"i": 1, "eligible": True, "reason": "OTC medicine"},
+                            {"i": 2, "eligible": False, "reason": "Toiletry"},
+                            {"i": 3, "eligible": True, "reason": "First aid"}]}
+        with mock.patch.object(ai_helpers, "call_json", return_value=answer):
+            checked = ai_helpers.check_eligibility(self.service, "Health FSA", "CVS", items)
+        self.assertEqual([c["eligible"] for c in checked], [True, False, True])
+        self.assertEqual(ai_helpers.eligible_amount(checked, 2160, 160), 1299 + round(160 * 1299 / 2000))
+        self.assertIsNone(ai_helpers.eligible_amount(checked + [{"description": "?", "amount": None,
+                                                                 "eligible": True}], 2160, 0))
+
+
+class AIBase(PlanningBase):
+    def setUp(self):
+        super().setUp()
+        with mock.patch.object(receipt_ocr, "test_ollama", return_value="Connected"):
+            self.post(self.alex, "/admin/verify", code=pyotp.TOTP(self.seeds["alex"]).at(int(time.time()) + 30))
+            self.post(self.alex, "/admin/ai", kind="ollama", name="Qwen", url="http://10.0.0.9:11434",
+                      model="qwen2.5vl:7b", key="")
+
+
+class AISuggestionTest(AIBase):
+    def test_inbox_suggestions_and_accept_all(self):
+        found = {"SQ *BLUE BOTTLE COF 41": ("Dining", "Blue Bottle Coffee"), "TST* PAPA DELS": ("Dining", "Papa Del's")}
+        with mock.patch.object(ai_helpers, "suggest_categories", return_value=found) as ask:
+            self.importing([(D(2), "SQ *BLUE BOTTLE COF 41", "-6.50"), (D(1), "TST* PAPA DELS", "-31.00")])
+        self.assertEqual(ask.call_args.args[0]["name"], "Qwen")
+        inbox = self.get(self.alex, "/inbox").data.decode()
+        self.assertIn("<strong>Blue Bottle Coffee</strong>", inbox)
+        self.assertIn("AI: Dining", inbox)
+        self.assertRegex(inbox, r'<option[^>]*\bselected\b[^>]*>Dining</option>')
+        self.post(self.alex, "/inbox/accept-all", remember="1")
+        self.assertIn("2 transactions from 2 merchants categorized. 2 rules saved", self.get(self.alex, "/inbox").data.decode())
+        self.assertRegex(self.get(self.alex, self.card).data.decode(), r'<option[^>]*\bselected\b[^>]*>Dining')
+
+    def test_same_merchant_across_months_is_one_row_and_always_is_retroactive(self):
+        wf = "PURCHASE AUTHORIZED ON {d} WONDER WASH 541-6835040 OR S38627783948{n} CARD 1190"
+        with mock.patch.object(ai_helpers, "suggest_categories", return_value={}):
+            self.importing([(months_ago(2, 4), wf.format(d="08/04", n="1111"), "-12.00"),
+                            (months_ago(1, 4), wf.format(d="09/04", n="2222"), "-12.00"),
+                            (D(1), wf.format(d="10/04", n="3333"), "-14.00"),
+                            (D(1), "PayPal Transfer PAYPAL TRANSFER 261012 1053696688374 SAM RIVERA", "-50.00"),
+                            (D(2), "PayPal Transfer PAYPAL TRANSFER 261006 1053577118979 SAM RIVERA", "-25.00")])
+        inbox = self.get(self.alex, "/inbox").data.decode()
+        self.assertEqual(inbox.count("<strong>Wonder Wash</strong>"), 1)
+        self.assertIn("3 transactions across 3 descriptions", inbox)
+        self.assertIn("2 merchants", inbox)
+        self.post(self.alex, "/inbox/categorize", group="wonder wash", category="Auto & maintenance", remember="1")
+        inbox = self.get(self.alex, "/inbox").data.decode()
+        self.assertIn("3 transactions set to Auto &amp; maintenance. Future and past transactions containing", inbox)
+        self.assertNotIn("Wonder Wash", inbox)
+        # A new month's charge is categorized on import by the saved rule.
+        with mock.patch.object(ai_helpers, "suggest_categories", return_value={}):
+            self.importing([(D(0), wf.format(d="11/04", n="4444"), "-12.00")])
+        self.assertNotIn("Wonder Wash", self.get(self.alex, "/inbox").data.decode())
+        self.assertIn("wonder wash", self.get(self.alex, "/rules").data.decode())
+
+    def test_ai_failure_never_breaks_import(self):
+        with mock.patch.object(ai_helpers, "suggest_categories", side_effect=RuntimeError("down")):
+            self.importing([(D(1), "MYSTERY SHOP 7", "-12.00")])
+        self.assertIn(b"MYSTERY SHOP 7", self.get(self.alex, self.card).data)
+        self.assertIn(b"Suggest categories (1)", self.get(self.alex, "/inbox").data)
+
+    def test_fsa_receipt_eligible_amount(self):
+        year = TODAY.year
+        account = self.post(self.alex, "/benefits", name="FSA", kind="Health FSA", owner="2", provider="",
+                            starts=f"{year}-01-01", ends=f"{year}-12-31", deadline=f"{year + 1}-03-31",
+                            election="").location
+        result = dict(is_receipt=True, payment=None, text="", tax=0, merchant="CVS", purchased=D(1), total=1600,
+                      category="Health", items=[{"description": "Ibuprofen", "amount": 900},
+                                                {"description": "Shampoo", "amount": 700}])
+        checked = [dict(result["items"][0], eligible=True, reason="OTC medicine"),
+                   dict(result["items"][1], eligible=False, reason="Toiletry")]
+        with mock.patch.object(receipt_ocr, "read_receipt", return_value=(result, "Qwen", None)), \
+                mock.patch.object(ai_helpers, "check_eligibility", return_value=checked):
+            self.post(self.alex, "/receipts", owner="2", benefit=account.rsplit("/", 1)[1],
+                      file=(io.BytesIO(jpeg()), "cvs.jpg"))
+        page = self.get(self.alex, account).data.decode()
+        self.assertIn("1 of 2 items eligible", page)
+        self.assertIn("$9.00", page)
+        self.assertIn("of $16.00", page)
+
+
+class AskTest(AIBase):
+    def spec(self, **values):
+        base = dict(understood=True, intent="total", measure="spending", start=D(40), end=D(0), compare_start="",
+                    compare_end="", categories=[], merchant="", account="", owner="all", group_by="category", limit=10)
+        base.update(values)
+        return base
+
+    def ask(self, **values):
+        with mock.patch.object(ai_helpers, "call_json", return_value=self.spec(**values)):
+            return self.get(self.alex, "/ask?q=test+question").data.decode()
+
+    def load(self):
+        with mock.patch.object(ai_helpers, "suggest_categories", return_value={"AMZN Mktp US*2K45": ("Shopping", "Amazon")}):
+            self.importing([(D(35), "CHIPOTLE 22", "-20.00"), (D(5), "CHIPOTLE 22", "-30.00"), (D(4), "SAFEWAY 1", "-80.00"),
+                            (D(3), "AMZN Mktp US*2K45", "-45.00"), (D(2), "ACME CORP PAYROLL", "3000.00"),
+                            (D(1), "PAYMENT THANK YOU", "500.00")])
+
+    def test_total_breakdown_largest_and_list(self):
+        self.load()
+        page = self.ask(categories=["Dining"])
+        self.assertIn("You spent $50.00 on Dining from", page)
+        self.assertIn("across 2 transactions", page)
+        self.assertIn("category=Dining", page)  # Open in Reports carries the filters
+        page = self.ask(intent="breakdown")
+        self.assertIn("You spent $175.00 from", page)  # transfer and income left out
+        self.assertIn("By category", page)
+        page = self.ask(intent="largest", limit=2)
+        self.assertIn("The 2 largest purchases", page)
+        largest = page[page.index("<h2>Largest</h2>"):]
+        self.assertLess(largest.index("Safeway"), largest.index("Amazon"))
+        self.assertNotIn("Chipotle", largest)
+        page = self.ask(intent="transactions", merchant="Amazon")
+        self.assertIn("at Amazon", page)  # matched through the AI's clean merchant name
+        self.assertIn("$45.00", page)
+        page = self.ask(measure="income")
+        self.assertIn("You received $3,000.00 in income", page)
+        report = self.get(self.alex, f"/reports?start={D(40)}&end={D(0)}&q=amazon").data.decode()
+        self.assertIn("“amazon”", report)
+        self.assertIn("$45.00", report)
+        self.assertNotIn("SAFEWAY", report)
+
+    def test_compare_and_errors(self):
+        self.load()
+        page = self.ask(intent="compare", categories=["Dining"], start=D(10), end=D(0), compare_start=D(40),
+                        compare_end=D(30))
+        self.assertIn("You spent $30.00 on Dining in", page)
+        self.assertIn("up $10.00 (50%) from $20.00", page)
+        self.assertIn("What changed", page)
+        with mock.patch.object(ai_helpers, "call_json", return_value=self.spec(understood=False)):
+            page = self.get(self.alex, "/ask?q=what+is+the+capital+of+france").data.decode()
+        self.assertIn("doesn&#39;t look like a question about your household", page)
+        with mock.patch.object(ai_helpers, "call_json", side_effect=RuntimeError("down")):
+            page = self.get(self.alex, "/ask?q=dining").data.decode()
+        self.assertIn("Qwen couldn&#39;t answer just now", page)
+        self.assertIn("Recent questions", page)
+        self.assertIn("Ask about your money", self.get(self.alex, "/").data.decode())
+
+
+class SummaryTest(AIBase):
+    def load(self):
+        first = TODAY.replace(day=1)
+        prev = (first - timedelta(days=1)).replace(day=1)
+        with mock.patch.object(ai_helpers, "suggest_categories", return_value={}):
+            self.importing([(prev.isoformat(), "SAFEWAY 1", "-100.00"), (first.isoformat(), "SAFEWAY 2", "-150.00"),
+                            (first.isoformat(), "CHIPOTLE 9", "-40.00"), (first.isoformat(), "ACME PAYROLL", "1000.00")])
+
+    def test_plain_summary_is_always_there(self):
+        self.load()
+        page = self.get(self.alex, "/").data.decode()
+        month = TODAY.strftime("%B")
+        self.assertIn(f"{month} so far", page)
+        self.assertIn(f"You&#39;ve spent $190.00 so far in {month}, 90% more than the same days last month.", page)
+        self.assertIn("Groceries is the biggest category at $150.00.", page)
+        self.assertIn("81% of this month&#39;s income is left after spending.", page)
+        self.assertIn("Plain summary from your numbers", page)
+
+    def test_ai_summary_checked_cached_and_replaced_when_stale(self):
+        self.load()
+        good = {"summary": "You've spent $190.00 so far, up 90% on last month, with Groceries at $150.00 the biggest part."}
+        with mock.patch.object(ai_helpers, "call_json", return_value=good):
+            self.post(self.alex, "/summary/refresh")
+        page = self.get(self.alex, "/").data.decode()
+        self.assertIn("with Groceries at $150.00 the biggest part.", page)
+        self.assertIn("Written by Qwen from your numbers", page)
+        invented = {"summary": "You've spent about $200, roughly 95% more than last month."}
+        with mock.patch.object(ai_helpers, "call_json", return_value=invented):
+            self.post(self.alex, "/summary/refresh")
+        page = self.get(self.alex, "/").data.decode()
+        self.assertIn("Kept the plain summary: The AI&#39;s summary used numbers that aren&#39;t in your data", page)
+        self.assertNotIn("about $200", page)
+        self.assertIn("with Groceries at $150.00 the biggest part.", page)  # the earlier checked version stays
+        with mock.patch.object(ai_helpers, "suggest_categories", return_value={}):
+            self.importing([(TODAY.isoformat(), "SHELL OIL 4", "-30.00")])
+        page = self.get(self.alex, "/").data.decode()
+        self.assertNotIn("the biggest part.", page)  # numbers changed, so the old write-up is withdrawn
+        self.assertIn("New transactions since the last write-up", page)
+
+    def test_nightly_command(self):
+        self.load()
+        with mock.patch.object(ai_helpers, "call_json", return_value={"summary": "You've spent $190.00 so far."}):
+            result = self.runner.invoke(args=["summarize"])
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn("You've spent $190.00 so far.", result.output)
+
+
+class FundTest(PlanningBase):
+    def test_gift_fund_keeps_regular_cash_flow_honest(self):
+        self.post(self.alex, "/accounts", name="Sam Checking", owner="2", kind="Checking", institution="Wells Fargo",
+                  opened=months_ago(3, 1), opening="1000")
+        self.post(self.alex, "/accounts", name="Way2Save", owner="0", kind="Savings", institution="Wells Fargo",
+                  opened=months_ago(3, 1), opening="0")
+        page = self.get(self.alex, "/accounts").data.decode()
+        checking = re.search(r'href="(/accounts/[a-f0-9]+)">Sam Checking', page).group(1)
+        savings = re.search(r'href="(/accounts/[a-f0-9]+)">Way2Save', page).group(1)
+        day = TODAY.replace(day=1).isoformat()
+
+        def load(account, lines):
+            payload = ("Date,Description,Amount,ID\n" + "".join(f"{d},{m},{a},{i}\n" for i, (d, m, a) in enumerate(lines))).encode()
+            with mock.patch.object(ai_helpers, "suggest_categories", return_value={}):
+                self.upload(self.alex, account + "/import", payload, reference="ID")
+        load(checking, [(day, "eDeposit in Branch 1601 W PARMER LN AUSTIN TX", "25000.00"),
+                        (day, "Online Transfer to Rivera S WAY2SAVE SAVINGS", "-25000.00"),
+                        (day, "ONLINE TRANSFER FROM RIVERA S WAY2SAVE SAVINGS", "4500.00"),
+                        (day, "Check #1725 CHECK", "-4499.00"), (day, "ACME PAYROLL", "3000.00"),
+                        (day, "SAFEWAY 1", "-200.00")])
+        load(savings, [(day, "ONLINE TRANSFER FROM RIVERA S EVERYDAY CHECKING", "25000.00"),
+                       (day, "Online Transfer to Rivera S EVERYDAY CHECKING", "-4500.00")])
+        check = self.get(self.alex, checking).data.decode()
+        flow = f"/cashflow?preset=month"
+        self.assertIn("$4,699.00", self.get(self.alex, flow).data.decode())  # the check makes the month look bad
+        funds = self.get(self.alex, "/funds").data.decode()
+        deposit = re.search(r'<option value="([a-f0-9]+)">[^<]*\$25,000.00 · Sam Checking', funds).group(1)
+        self.assertNotIn("$25,000.00 · Way2Save", funds)  # the savings side of the move isn't new money
+        fund = self.post(self.alex, "/funds", name="Gift from Mom and Dad", source=deposit, extra="", notes="",
+                         label_gift="1").location
+        page = self.get(self.alex, fund).data.decode()
+        entry = re.search(r'name="entry" value="([a-f0-9]+)" id="f\d+" aria-label="Paid from fund: Check #1725', page).group(1)
+        self.post(self.alex, fund + "/add", entry=entry)
+        page = self.get(self.alex, fund).data.decode()
+        self.assertIn("$20,501.00", page)  # 25,000 received - 4,499 spent
+        flow = self.get(self.alex, flow).data.decode()
+        self.assertIn("$200.00", flow)  # only regular spending remains
+        self.assertNotIn("$4,699.00", flow)
+        self.assertIn("$4,499.00 was paid from", flow)
+        self.assertIn("$4,499.00 was paid from funds and isn&#39;t counted.", self.get(self.alex, "/").data.decode())
+        report = self.get(self.alex, f"/reports?start={day}&end={TODAY.isoformat()}").data.decode()
+        self.assertIn("$4,499.00 paid from funds not included", report)
+        self.assertNotIn("Check #1725", report)
+        report = self.get(self.alex, f"/reports?start={day}&end={TODAY.isoformat()}&funds=1").data.decode()
+        self.assertIn("From Gift from Mom and Dad", report)
+        self.assertRegex(self.get(self.alex, checking).data.decode(), r'<option[^>]*\bselected\b[^>]*>Gift\ received</option>')
+
+
+class PublicHostTest(unittest.TestCase):
+    def test_public_name_is_trusted_only_when_configured(self):
+        import tempfile
+        from cryptography.fernet import Fernet
+        from household import create_app
+
+        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(
+                os.environ, {"APP_HOST": "finance.home.arpa", "BIND_IP": "10.0.0.5",
+                             "PUBLIC_HOST": "finance.example.com"}):
+            app = create_app(dict(TESTING=True, SECRET_KEY="x" * 40, MFA_KEY=Fernet.generate_key().decode(),
+                                  SQLITE_PATH=os.path.join(folder, "t.sqlite3")))
+            app.test_cli_runner().invoke(args=["init-db"])
+            client = app.test_client()
+            for host in ("finance.example.com", "finance.home.arpa", "10.0.0.5"):
+                self.assertEqual(client.get("/login", base_url=f"https://{host}").status_code, 200, host)
+            self.assertEqual(client.get("/login", base_url="https://evil.example").status_code, 400)
+
+
+if __name__ == "__main__":
+    unittest.main()

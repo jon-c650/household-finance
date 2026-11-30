@@ -1,0 +1,21 @@
+{% extends "email/base.html" %}
+{% set title = heading[:1]|upper ~ heading[1:] %}
+{% set styles = {
+  'overdue': ('#fde8e8', '#b42318', 'Overdue bill'), 'bill': ('#e8f0fd', '#1d4ed8', 'Bill due'),
+  'budget': ('#fde8e8', '#b42318', 'Over budget'), 'sync': ('#fdf3dc', '#8a5a00', 'Bank sync'),
+  'card': ('#fdf3dc', '#8a5a00', 'Credit card'), 'fsa': ('#eaf6ee', '#1f6b3a', 'FSA / HRA') } %}
+{% block preview %}{{ items|map(attribute='text')|join(' · ')|truncate(140) }}{% endblock %}
+{% block content %}
+  <p style="font-size:15px;line-height:1.5;color:#4a5a70;margin:18px 0 6px;">Hi {{ name }}, {{ 'this needs' if items|length == 1 else 'these need' }} a look:</p>
+  {% for item in items %}{% set st = styles.get(item.kind, ('#eef1f5', '#4a5a70', 'Reminder')) %}
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top:10px;border:1px solid #e3e8ef;border-left:5px solid {{ st[1] }};border-radius:10px;"><tr><td style="padding:12px 16px;">
+    <span style="background:{{ st[0] }};color:{{ st[1] }};font-size:11px;font-weight:800;letter-spacing:.04em;text-transform:uppercase;padding:2px 8px;border-radius:9px;">{{ st[2] }}</span>
+    <div style="font-size:16px;font-weight:700;margin-top:6px;">{{ item.title }}</div>
+    <div style="font-size:14px;color:#4a5a70;margin-top:2px;">{{ item.detail }}</div>
+  </td></tr></table>
+  {% endfor %}
+  <p style="font-size:13px;color:#6b7686;margin:14px 0 0;">Each reminder is sent once.</p>
+{% endblock %}
+{% block button %}<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin-top:22px;"><tr>
+  <td style="background:#2f6fd6;border-radius:9px;"><a href="{{ link('/inbox') }}" style="display:inline-block;padding:12px 22px;color:#ffffff;font-weight:700;font-size:15px;text-decoration:none;">Open the Inbox</a></td>
+</tr></table>{% endblock %}

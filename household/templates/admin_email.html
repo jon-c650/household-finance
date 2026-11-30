@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+{% from "forms.html" import csrf %}
+{% from "icons.html" import icon %}
+{% block title %}Email{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div><p class="eyebrow">Admin · unlocked until {{ unlocked_until }}</p><h1>Email</h1></div>
+  <nav class="segmented" aria-label="Admin sections"><a href="{{ url_for('admin_users') }}">People</a><a href="{{ url_for('admin_ai') }}">AI services</a><a href="{{ url_for('admin_email') }}" aria-current="true">Email</a></nav>
+</div>
+<div class="columns">
+  <section class="panel">
+    <div class="section-head"><h2>Mail server</h2>
+      {% if config %}<small>{% if not config.enabled %}<span class="tag">Paused</span>{% endif %}
+        {% if config.last_status %}<span class="tag {{ 'ok' if config.last_status.startswith('✓') else 'bad' }}">{{ config.last_status }}</span>{% if config.last_checked %} <span class="muted">{{ config.last_checked[:16]|replace('T', ' ') }} UTC</span>{% endif %}{% endif %}</small>{% endif %}
+    </div>
+    <p class="muted">Reminders and the weekly status are sent through your own email provider. For Gmail or iCloud, use an app password, not your normal password. The connection is always encrypted.</p>
+    <form class="form-grid compact" method="post">{{ csrf() }}
+      <label>Server<input name="host" maxlength="253" required value="{{ config.host if config else '' }}" placeholder="smtp.gmail.com" autocomplete="off" spellcheck="false"></label>
+      <label>Port<input name="port" inputmode="numeric" required value="{{ config.port if config else '587' }}"></label>
+      <label>Security<select name="security">{% for key, text in security.items() %}<option value="{{ key }}" {% if config and config.security == key %}selected{% endif %}>{{ text }}</option>{% endfor %}</select></label>
+      <label>Send from<input type="email" name="sender" maxlength="254" required value="{{ config.sender if config else '' }}" placeholder="finance@example.com"></label>
+      <label>Username<input name="username" maxlength="254" value="{{ config.username if config else '' }}" autocomplete="off" spellcheck="false"><small>Usually the full email address.</small></label>
+      <label>Password<input type="password" name="password" autocomplete="new-password" placeholder="{{ 'Leave blank to keep the current one' if config and config.secret else '' }}"><small>Stored encrypted.</small></label>
+      <div class="wide"><button class="primary">Save settings</button></div>
+    </form>
+    {% if config %}
+    <div class="inline wrap form-top">
+      <form method="post">{{ csrf() }}<input type="hidden" name="action" value="test"><button data-busy="Sending…">Send me a test email</button></form>
+      <form method="post">{{ csrf() }}<input type="hidden" name="action" value="toggle"><button class="quiet">{{ 'Pause all email' if config.enabled else 'Resume email' }}</button></form>
+    </div>
+    {% endif %}
+  </section>
+  <section class="panel">
+    <h2>Who receives what</h2>
+    <p class="muted">Each person chooses under My account.</p>
+    {% for p in people %}
+    <div class="list-row"><div><strong>{{ p.name }}</strong><small>{{ p.email or 'No email address' }}</small></div>
+      <small>{% if p.email %}{{ ['Reminders' if p.reminders else None, 'Weekly status' if p.weekly else None]|select|join(' · ') or 'Nothing' }}{% else %}—{% endif %}</small></div>
+    {% endfor %}
+    <p class="muted small-note">Emails go out once a day when the scheduled job runs on the server (reminders daily, the weekly status on Mondays).</p>
+  </section>
+</div>
+{% endblock %}

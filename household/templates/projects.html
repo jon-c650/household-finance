@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% from "forms.html" import csrf %}
+{% from "icons.html" import icon %}
+{% from "charts.html" import bar %}
+{% block title %}Projects{% endblock %}
+{% block content %}
+<div class="page-head"><div><p class="eyebrow">Home improvements, repairs and other household projects</p><h1>Projects</h1></div></div>
+<div class="metrics">
+  <section class="tile featured"><span class="tile-icon">{{ icon('hammer') }}</span><h2>Budgeted, not finished</h2><p class="figure">{{ open_budget|money }}</p><small>Planned and in-progress projects</small></section>
+  <section class="tile"><span class="tile-icon orange">{{ icon('up') }}</span><h2>Spent this year</h2><p class="figure">{{ spent_year|money }}</p><small>Purchases linked to projects</small></section>
+  <section class="tile"><span class="tile-icon good">{{ icon('house') }}</span><h2>Value added</h2><p class="figure">{{ value_added|money }}</p><small>From finished projects, added to your assets</small></section>
+</div>
+{% for p in projects %}
+<section class="panel project-card">
+  <div class="section-head">
+    <div><a class="strong" href="{{ url_for('project_page', project_id=p.id) }}">{{ p.name }}</a>
+      <small><span class="tag {{ 'ok' if p.status == 'done' else 'info' if p.status == 'active' else '' }}">{{ statuses[p.status] }}</span> {{ kinds[p.kind] }}{% if p.asset_row %} · {{ p.asset_row.name }}{% endif %}</small></div>
+    <strong class="amount">{{ p.spent|money }}{% if p.budget %} <small class="muted">of {{ p.budget|money }}</small>{% endif %}</strong>
+  </div>
+  {% if p.budget %}{{ bar(p.spent, p.budget, 's-over' if p.spent > p.budget else 's-close' if p.spent > p.budget * 0.9 else 's-ok') }}{% endif %}
+  {% if p.value_added %}<p class="muted small-note">{{ 'Added' if p.value_applied else 'Expected to add' }} {{ p.value_added|money }} in value{% if p.asset_row %} to {{ p.asset_row.name }}{% endif %}.</p>{% endif %}
+</section>
+{% else %}
+<section class="panel"><h2>No projects yet</h2><p class="muted">Track a project's budget and what it really cost, and check whether it's likely to add value to your home before you start.</p></section>
+{% endfor %}
+<section class="panel" id="new-project">
+  <h2>Add a project</h2>
+  <form class="form-grid" method="post">{{ csrf() }}
+    <label>Name<input name="name" maxlength="120" required placeholder="Kitchen remodel"></label>
+    <label>Kind<select name="kind">{% for k, t in kinds.items() %}<option value="{{ k }}">{{ t }}</option>{% endfor %}</select></label>
+    <label>Status<select name="status">{% for k, t in statuses.items() %}<option value="{{ k }}" {% if k == 'idea' %}selected{% endif %}>{{ t }}</option>{% endfor %}</select></label>
+    <label>For<select name="asset"><option value="">Nothing in particular</option>{% for a in assets %}<option value="{{ a.id }}">{{ a.name }}</option>{% endfor %}</select></label>
+    <label>Budget ($)<input name="budget" inputmode="decimal"></label>
+    <label class="wide">What it involves<input name="notes" maxlength="600" placeholder="Replace cabinets and counters, new appliances, keep the layout"><small>Used when checking whether it adds value.</small></label>
+    <div class="wide"><button class="primary">Add project</button></div>
+  </form>
+</section>
+{% endblock %}

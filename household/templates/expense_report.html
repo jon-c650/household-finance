@@ -1,0 +1,75 @@
+{% extends "base.html" %}
+{% from "forms.html" import csrf %}
+{% from "icons.html" import icon %}
+{% from "charts.html" import catlink %}
+{% block title %}{{ report.name }}{% endblock %}
+{% block content %}
+<a class="back" href="{{ url_for('expenses') }}">← Expense reports</a>
+<div class="page-head">
+  <div><p class="eyebrow">{{ report.starts }} to {{ report.ends }}{% if report.purpose %} · {{ report.purpose }}{% endif %}</p><h1>{{ report.name }}</h1></div>
+  <div class="inline wrap">
+    <a class="button-link" href="{{ url_for('expense_print', report_id=report.id) }}">{{ icon('receipt') }} Printable report</a>
+    <a class="button-link" href="{{ url_for('expense_export', report_id=report.id) }}">{{ icon('upload') }} CSV</a>
+  </div>
+</div>
+<div class="status-steps" role="group" aria-label="Report status">
+  {% for key, text in [('open','Open'),('submitted','Submitted'),('reimbursed','Reimbursed')] %}
+  <form method="post" action="{{ url_for('expense_status', report_id=report.id) }}">{{ csrf() }}<input type="hidden" name="status" value="{{ key }}">
+    <button class="step {{ 'current' if report.status == key }}" {% if report.status == key %}aria-pressed="true" disabled{% endif %}>{% if report.status == key %}{{ icon('check') }}{% endif %}{{ text }}</button></form>
+  {% endfor %}
+</div>
+{% if report.status == 'reimbursed' %}<p class="notice">{{ icon('check') }}<span>Reimbursed. These expenses are left out of household spending, reports and budgets. Categorize the reimbursement deposit as <strong>Transfer</strong> so it isn't counted as income.</span></p>{% endif %}
+<div class="metrics">
+  <section class="tile featured"><span class="tile-icon">{{ icon('briefcase') }}</span><h2>Total to claim</h2><p class="figure">{{ summary.total|money }}</p><small>{{ summary.count }} item{{ 's' if summary.count != 1 }}</small></section>
+  <section class="tile"><span class="tile-icon {{ 'orange' if summary.missing else 'good' }}">{{ icon('receipt') }}</span><h2>Receipts</h2><p class="figure">{{ summary.count - summary.missing }} of {{ summary.count }}</p><small>{% if not summary.count %}Nothing added yet{% elif summary.missing %}{{ summary.missing }} item{{ 's' if summary.missing != 1 }} without a receipt{% else %}Every item has a receipt{% endif %}</small></section>
+  <section class="tile"><span class="tile-icon violet">{{ icon('tag') }}</span><h2>Largest category</h2><p class="figure">{{ summary.categories[0][0] if summary.categories else '—' }}</p><small>{{ summary.categories[0][1]|money if summary.categories else 'Nothing added yet' }}</small></section>
+</div>
+<section class="panel">
+  <div class="section-head"><h2>Expenses</h2>
+    <span class="inline wrap">{% for name, total in summary.categories %}<span class="cat-total">{{ catlink(name, report.starts, report.ends) }} <strong class="amount">{{ total|money }}</strong></span>{% endfor %}</span></div>
+  {% if lines %}
+  <div class="table-scroll"><table><thead><tr><th>Date</th><th>Merchant</th><th>Category</th><th>Paid with</th><th class="end">Amount</th><th>Receipt</th><th></th></tr></thead>
+  <tbody>{% for l in lines %}<tr>
+    <td>{{ l.posted }}</td>
+    <td>{{ l.merchant }}{% if l.memo and l.memo != l.merchant %}<small>{{ l.memo }}</small>{% endif %}</td>
+    <td>{{ catlink(l.category, report.starts, report.ends) }}</td>
+    <td>{{ l.account }}</td>
+    <td class="end amount">{{ l.amount|money }}</td>
+    <td>{% if l.receipt %}<a href="{{ url_for('receipt_page', receipt_id=l.receipt) }}" class="tag ok">{{ icon('check') }} View</a>{% else %}<a class="tag warn" href="{{ url_for('receipt_capture', report=report.id) }}">{{ icon('alert') }} Missing</a>{% endif %}</td>
+    <td>{% if report.status == 'open' %}<form method="post" action="{{ url_for('expense_remove', report_id=report.id) }}">{{ csrf() }}<input type="hidden" name="item" value="{{ l.key }}"><button class="quiet">Remove</button></form>{% endif %}</td>
+  </tr>{% endfor %}</tbody></table></div>
+  {% else %}<p class="muted">Nothing on this report yet. Tick charges below, or snap receipts with this trip selected.</p>{% endif %}
+</section>
+{% if report.status == 'open' %}
+<section class="panel">
+  <div class="section-head"><h2>Charges during the trip</h2><small>{{ candidates|length }} not on any report</small></div>
+  {% if candidates %}
+  <p class="muted small-note">Travel, dining, fuel and transport are ticked for you. Untick anything personal, then add.</p>
+  <form method="post" action="{{ url_for('expense_add', report_id=report.id) }}">{{ csrf() }}
+    <div class="table-scroll"><table class="pick-table"><thead><tr><th><span class="sr-only">Include</span></th><th>Date</th><th>Merchant</th><th>Category</th><th>Paid with</th><th class="end">Amount</th><th>Receipt</th></tr></thead>
+    <tbody>{% for c in candidates %}<tr>
+      <td class="pick"><input type="checkbox" name="item" value="{{ c.key }}" id="i{{ loop.index }}" {% if c.likely %}checked{% endif %} aria-label="Include {{ c.merchant }}"></td>
+      <td class="nowrap"><label for="i{{ loop.index }}" class="plain">{{ c.posted }}</label></td><td>{{ c.merchant }}</td>
+      <td>{{ catlink(c.category, report.starts, report.ends) }}</td><td>{{ c.account }}</td>
+      <td class="end amount">{{ c.amount|money }}</td><td>{% if c.receipt %}<span class="tag ok">{{ icon('check') }}</span>{% endif %}</td>
+    </tr>{% endfor %}</tbody></table></div>
+    <div class="inline wrap form-actions"><button class="primary">{{ icon('plus') }} Add ticked charges</button></div>
+  </form>
+  {% else %}<p class="muted">No other charges between {{ report.starts }} and {{ report.ends }}. Card charges often post a day or two later, so check back after your next bank sync, or widen the dates.</p>{% endif %}
+</section>
+{% endif %}
+<section class="panel tools">
+  <details><summary>Edit trip details</summary>
+    <form class="form-grid" method="post" action="{{ url_for('expense_edit', report_id=report.id) }}">{{ csrf() }}
+      <label class="wide">Trip name<input name="name" maxlength="120" value="{{ report.name }}" required></label>
+      <label>First day<input type="date" name="starts" value="{{ report.starts }}" required></label>
+      <label>Last day<input type="date" name="ends" value="{{ report.ends }}" required></label>
+      <label class="wide">Business purpose<input name="purpose" maxlength="500" value="{{ report.purpose }}"></label>
+      <div><button class="primary">Save details</button></div>
+    </form>
+  </details>
+  <details><summary>Delete report</summary>
+    <form method="post" action="{{ url_for('expense_delete', report_id=report.id) }}" data-confirm="Delete this expense report? The transactions and receipts stay in your ledger.">{{ csrf() }}<p class="muted">The transactions and receipts stay in your ledger.</p><button class="danger">Delete report</button></form>
+  </details>
+</section>
+{% endblock %}

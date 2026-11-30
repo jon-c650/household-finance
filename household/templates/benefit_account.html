@@ -1,0 +1,97 @@
+{% extends "base.html" %}
+{% from "forms.html" import csrf, owner, choices %}
+{% from "icons.html" import icon %}
+{% from "charts.html" import catlink %}
+{% block title %}{{ account.name }}{% endblock %}
+{% macro status_tag(s) %}<span class="tag {{ {'to_submit':'warn','submitted':'info','reimbursed':'ok','denied':'bad'}[s] }}">{{ statuses[s] }}</span>{% endmacro %}
+{% block content %}
+<a class="back" href="{{ url_for('benefits') }}">← FSA &amp; HRA</a>
+<div class="page-head">
+  <div><p class="eyebrow">{{ account.kind }} · {{ owners[account.owner] }} · {{ account.starts }} to {{ account.ends }}{% if account.provider %} · {{ account.provider }}{% endif %}</p><h1>{{ account.name }}</h1></div>
+  <div class="inline wrap">
+    <a class="button-link" href="{{ url_for('receipt_capture', benefit=account.id) }}">{{ icon('camera') }} Snap a receipt</a>
+    <a class="button-link" href="{{ url_for('benefit_print', account_id=account.id) }}">{{ icon('receipt') }} Claim packet</a>
+    <a class="button-link" href="{{ url_for('benefit_export', account_id=account.id) }}">{{ icon('upload') }} CSV</a>
+  </div>
+</div>
+{% if account.deadline %}{% if summary.days_left is not none and 0 <= summary.days_left <= 45 and summary.to_submit %}<p class="notice warn">{{ icon('alert') }}<span>{{ summary.to_submit|money }} still to submit, and the claim deadline is {{ account.deadline }} ({{ summary.days_left }} days).</span></p>{% endif %}{% endif %}
+<div class="metrics four">
+  <section class="tile featured"><span class="tile-icon">{{ icon('receipt') }}</span><h2>To submit</h2><p class="figure">{{ summary.to_submit|money }}</p><small>{% if summary.missing %}{{ summary.missing }} still need a receipt{% else %}Receipts in hand{% endif %}</small></section>
+  <section class="tile"><span class="tile-icon violet">{{ icon('sync') }}</span><h2>Submitted, waiting</h2><p class="figure">{{ summary.submitted|money }}</p><small>Claims sent to the administrator</small></section>
+  <section class="tile"><span class="tile-icon good">{{ icon('down') }}</span><h2>Reimbursed</h2><p class="figure">{{ summary.reimbursed|money }}</p><small>{% if summary.denied %}{{ summary.denied|money }} denied{% else %}Paid back to you{% endif %}</small></section>
+  <section class="tile"><span class="tile-icon orange">{{ icon('target') }}</span><h2>{{ 'Left to use' if account.election else 'Claimed this year' }}</h2><p class="figure {{ 'negative' if summary.left is not none and summary.left < 0 }}">{{ (summary.left if account.election else summary.used)|money }}</p><small>{% if account.election %}Of {{ account.election|money }} elected{% if account.deadline %} · claim by {{ account.deadline }}{% endif %}{% else %}Add your election to track what's left{% endif %}</small></section>
+</div>
+
+<section class="panel">
+  <div class="section-head"><h2>Claims</h2><small>{{ summary.count }} expense{{ 's' if summary.count != 1 }}</small></div>
+  {% if lines %}
+  <form method="post" action="{{ url_for('benefit_status', account_id=account.id) }}" id="claims">{{ csrf() }}
+    <div class="bulk-bar inline wrap">
+      <span class="muted small-note">With ticked items:</span>
+      <select name="status" aria-label="Change status to">{% for key, text in statuses.items() %}<option value="{{ key }}">Mark {{ text|lower }}</option>{% endfor %}<option value="remove">Remove from this account</option></select>
+      <input name="claim_ref" maxlength="60" placeholder="Claim number (optional)" aria-label="Claim number">
+      <button class="primary">Apply</button>
+    </div>
+  </form>
+  <div class="table-scroll"><table class="pick-table"><thead><tr><th><span class="sr-only">Select</span></th><th>Date</th><th>Provider or store</th><th>Category</th><th class="end">Eligible</th><th>Receipt</th><th>Status</th><th></th></tr></thead>
+  <tbody>{% for l in lines %}<tr>
+    <td class="pick"><input type="checkbox" name="line" value="{{ l.id }}" form="claims" aria-label="Select {{ l.merchant }}" {% if l.status == 'to_submit' %}checked{% endif %}></td>
+    <td class="nowrap">{{ l.posted }}</td>
+    <td>{{ l.merchant }}<small>{{ l.paid_with }}{% if l.claim_ref %} · claim {{ l.claim_ref }}{% endif %}</small></td>
+    <td>{{ catlink(l.category, account.starts, account.ends) }}</td>
+    <td class="end amount">{{ l.amount|money }}{% if l.amount != l.charge %}<small>of {{ l.charge|money }}</small>{% endif %}</td>
+    <td>{% if l.check %}<details class="ai-check"><summary><span class="tag ai">{{ icon('sparkle') }} {{ l.check|selectattr('eligible')|list|length }} of {{ l.check|length }} items eligible</span></summary>
+        <ul>{% for c in l.check %}<li class="{{ 'yes' if c.eligible else 'no' }}">{{ '✓' if c.eligible else '✗' }} {{ c.description }}{% if c.amount %} · {{ c.amount|money }}{% endif %}<small>{{ c.reason }}</small></li>{% endfor %}</ul>
+        <small>Checked by {{ l.check_source }}. Adjust the eligible amount under Edit if anything is wrong.</small></details>
+      {% elif l.receipt and l.status == 'to_submit' and ai_name %}<form method="post" action="{{ url_for('benefit_check', account_id=account.id) }}">{{ csrf() }}<input type="hidden" name="line" value="{{ l.id }}"><button class="quiet small-button">{{ icon('sparkle') }} Check items</button></form>{% endif %}
+      {% if l.receipt %}<a class="tag ok" href="{{ url_for('receipt_page', receipt_id=l.receipt) }}">{{ icon('check') }} View</a>{% else %}<a class="tag warn" href="{{ url_for('receipt_capture', benefit=account.id) }}">{{ icon('alert') }} Missing</a>{% endif %}</td>
+    <td>{{ status_tag(l.status) }}{% if l.reimbursed %}<small>{{ l.reimbursed }}</small>{% elif l.submitted %}<small>{{ l.submitted }}</small>{% endif %}</td>
+    <td><details class="row-edit"><summary>Edit</summary>
+      <form class="inline wrap" method="post" action="{{ url_for('benefit_line', account_id=account.id, line_id=l.id) }}">{{ csrf() }}
+        <label>Eligible ($)<input name="amount" inputmode="decimal" value="{{ '%.2f'|format(l.amount / 100) }}"></label>
+        <label>Claim #<input name="claim_ref" maxlength="60" value="{{ l.claim_ref }}"></label>
+        <button>Save</button></form></details></td>
+  </tr>{% endfor %}</tbody></table></div>
+  {% if ai_name and lines|selectattr('receipt')|selectattr('check', 'none')|selectattr('status', 'equalto', 'to_submit')|list %}
+  <form method="post" action="{{ url_for('benefit_check', account_id=account.id) }}" class="form-actions">{{ csrf() }}<button data-busy="Checking with {{ ai_name }}…">{{ icon('sparkle') }} Check receipts for eligible items</button></form>
+  {% endif %}
+  <p class="muted small-note">Items to submit are ticked. Submit them on your administrator's site using the claim packet, then mark them submitted; when the money arrives, mark them reimbursed. Reimbursed amounts no longer count as household spending.</p>
+  {% else %}<p class="muted">No claims yet. Tick eligible purchases below, or snap receipts with this account selected.</p>{% endif %}
+</section>
+
+{% if candidates %}
+<section class="panel">
+  <div class="section-head"><h2>Purchases you might claim</h2><small>{{ account.starts }} to {{ account.ends }} · {{ candidates|length }} not claimed</small></div>
+  <p class="muted small-note">{{ hints|join(' and ') }} purchases are ticked. Pharmacies and big stores often mix eligible and personal items, so untick anything that isn't eligible; you can lower the eligible amount on a claim later.</p>
+  <form method="post" action="{{ url_for('benefit_add', account_id=account.id) }}">{{ csrf() }}
+    <div class="table-scroll"><table class="pick-table"><thead><tr><th><span class="sr-only">Include</span></th><th>Date</th><th>Merchant</th><th>Category</th><th>Paid with</th><th class="end">Amount</th><th>Receipt</th></tr></thead>
+    <tbody>{% for c in candidates %}<tr>
+      <td class="pick"><input type="checkbox" name="item" value="{{ c.key }}" id="b{{ loop.index }}" {% if c.likely %}checked{% endif %} aria-label="Include {{ c.merchant }}"></td>
+      <td class="nowrap"><label for="b{{ loop.index }}" class="plain">{{ c.posted }}</label></td><td>{{ c.merchant }}</td>
+      <td>{{ catlink(c.category, account.starts, account.ends) }}</td><td>{{ c.paid_with }}</td>
+      <td class="end amount">{{ c.amount|money }}</td><td>{% if c.receipt %}<span class="tag ok">{{ icon('check') }}</span>{% endif %}</td>
+    </tr>{% endfor %}</tbody></table></div>
+    <div class="inline wrap form-actions"><button class="primary">{{ icon('plus') }} Add ticked purchases</button></div>
+  </form>
+</section>
+{% endif %}
+
+<section class="panel tools">
+  <details><summary>Edit account details</summary>
+    <form class="form-grid" method="post" action="{{ url_for('benefit_edit', account_id=account.id) }}">{{ csrf() }}
+      <label>Name<input name="name" maxlength="80" value="{{ account.name }}" required></label>
+      <label>Type{{ choices('kind', kinds, account.kind) }}</label>
+      <label>Whose account{{ owner(owners, account.owner) }}</label>
+      <label>Administrator<input name="provider" maxlength="80" value="{{ account.provider }}"></label>
+      <label>Plan year starts<input type="date" name="starts" value="{{ account.starts }}" required></label>
+      <label>Plan year ends<input type="date" name="ends" value="{{ account.ends }}" required></label>
+      <label>Claim deadline<input type="date" name="deadline" value="{{ account.deadline or '' }}"></label>
+      <label>Annual election ($)<input name="election" inputmode="decimal" value="{{ '%.2f'|format(account.election / 100) if account.election else '' }}"></label>
+      <div class="wide"><button class="primary">Save</button></div>
+    </form>
+  </details>
+  <details><summary>Delete account</summary>
+    <form method="post" action="{{ url_for('benefit_delete', account_id=account.id) }}" data-confirm="Delete this account and its claim tracking? Transactions and receipts are kept.">{{ csrf() }}<p class="muted">Transactions and receipts stay in your ledger.</p><button class="danger">Delete account</button></form>
+  </details>
+</section>
+{% endblock %}

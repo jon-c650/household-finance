@@ -1,0 +1,399 @@
+CREATE TABLE IF NOT EXISTS spouse (
+    slot INTEGER PRIMARY KEY CHECK (slot IN (1,2)),
+    username TEXT UNIQUE NOT NULL,
+    name TEXT NOT NULL,
+    password TEXT NOT NULL,
+    secret TEXT,
+    last_step BIGINT NOT NULL DEFAULT -1,
+    version INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS throttle (
+    identity TEXT PRIMARY KEY,
+    bucket BIGINT NOT NULL,
+    attempts INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS account (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    institution TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    owner INTEGER NOT NULL CHECK (owner IN (0,1,2)),
+    opening BIGINT NOT NULL,
+    opened TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS entry (
+    id TEXT PRIMARY KEY,
+    account TEXT NOT NULL REFERENCES account(id),
+    posted TEXT NOT NULL,
+    memo TEXT NOT NULL,
+    amount BIGINT NOT NULL,
+    category TEXT NOT NULL,
+    UNIQUE (account, id)
+);
+CREATE INDEX IF NOT EXISTS account_posted ON entry(account, posted);
+CREATE TABLE IF NOT EXISTS audit (
+    id TEXT PRIMARY KEY,
+    happened TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    account TEXT REFERENCES account(id),
+    action TEXT NOT NULL,
+    detail TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS audit_account_action ON audit(account, action, happened);
+CREATE TABLE IF NOT EXISTS statement (
+    account TEXT NOT NULL REFERENCES account(id),
+    ending TEXT NOT NULL,
+    observed BIGINT NOT NULL,
+    PRIMARY KEY (account, ending)
+);
+CREATE TABLE IF NOT EXISTS bill (
+    id TEXT PRIMARY KEY,
+    account TEXT NOT NULL REFERENCES account(id),
+    name TEXT NOT NULL,
+    amount BIGINT NOT NULL CHECK (amount > 0),
+    due TEXT NOT NULL,
+    cadence TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS shopping (
+    id TEXT PRIMARY KEY,
+    ordered TEXT NOT NULL,
+    amount BIGINT NOT NULL,
+    memo TEXT NOT NULL,
+    owner INTEGER NOT NULL CHECK (owner IN (0,1,2))
+);
+CREATE TABLE IF NOT EXISTS plan (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    price BIGINT NOT NULL,
+    down BIGINT NOT NULL,
+    rate TEXT NOT NULL,
+    years INTEGER NOT NULL,
+    closing BIGINT NOT NULL,
+    extras BIGINT NOT NULL,
+    income BIGINT NOT NULL,
+    debts BIGINT NOT NULL,
+    savings BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS bill_anchor (
+    bill TEXT PRIMARY KEY REFERENCES bill(id),
+    day INTEGER NOT NULL CHECK (day BETWEEN 1 AND 31)
+);
+CREATE TABLE IF NOT EXISTS excluded_entry (
+    entry TEXT PRIMARY KEY REFERENCES entry(id)
+);
+CREATE TABLE IF NOT EXISTS receipt (
+    id TEXT PRIMARY KEY,
+    uploaded TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    owner INTEGER NOT NULL CHECK (owner IN (0,1,2)),
+    filename TEXT NOT NULL,
+    mime TEXT NOT NULL,
+    merchant TEXT NOT NULL DEFAULT '',
+    purchased TEXT,
+    total BIGINT,
+    tax BIGINT,
+    category TEXT NOT NULL DEFAULT 'Uncategorized',
+    payment TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
+    items TEXT NOT NULL DEFAULT '[]',
+    ocr_text TEXT NOT NULL DEFAULT '',
+    engine TEXT NOT NULL DEFAULT 'Manual',
+    status TEXT NOT NULL DEFAULT 'review' CHECK (status IN ('review','confirmed')),
+    entry TEXT UNIQUE REFERENCES entry(id)
+);
+CREATE INDEX IF NOT EXISTS receipt_purchased ON receipt(purchased);
+CREATE TABLE IF NOT EXISTS receipt_file (
+    receipt TEXT PRIMARY KEY REFERENCES receipt(id) ON DELETE CASCADE,
+    content BYTEA NOT NULL
+);
+CREATE TABLE IF NOT EXISTS category_rule (
+    id TEXT PRIMARY KEY,
+    pattern TEXT UNIQUE NOT NULL,
+    category TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS bank_connection (
+    id TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    label TEXT NOT NULL,
+    secret TEXT NOT NULL,
+    created TEXT NOT NULL,
+    last_sync TEXT,
+    last_status TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS bank_link (
+    connection TEXT NOT NULL REFERENCES bank_connection(id) ON DELETE CASCADE,
+    remote TEXT NOT NULL,
+    remote_name TEXT NOT NULL,
+    remote_org TEXT NOT NULL,
+    account TEXT REFERENCES account(id),
+    balance BIGINT,
+    balance_date TEXT,
+    PRIMARY KEY (connection, remote)
+);
+CREATE TABLE IF NOT EXISTS budget (
+    category TEXT PRIMARY KEY,
+    amount BIGINT NOT NULL CHECK (amount > 0)
+);
+CREATE TABLE IF NOT EXISTS recurring_state (
+    key TEXT PRIMARY KEY,
+    state TEXT NOT NULL CHECK (state IN ('tracked','dismissed')),
+    bill TEXT REFERENCES bill(id),
+    updated TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS dismissal (
+    kind TEXT NOT NULL,
+    key TEXT NOT NULL,
+    created TEXT NOT NULL,
+    PRIMARY KEY (kind, key)
+);
+CREATE TABLE IF NOT EXISTS bill_payment (
+    entry TEXT PRIMARY KEY REFERENCES entry(id),
+    bill TEXT NOT NULL REFERENCES bill(id),
+    due TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS expense_report (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    starts TEXT NOT NULL,
+    ends TEXT NOT NULL,
+    purpose TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','submitted','reimbursed')),
+    created TEXT NOT NULL,
+    updated TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS expense_item (
+    kind TEXT NOT NULL CHECK (kind IN ('entry','receipt')),
+    ref TEXT NOT NULL,
+    report TEXT NOT NULL REFERENCES expense_report(id) ON DELETE CASCADE,
+    note TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (kind, ref)
+);
+CREATE INDEX IF NOT EXISTS expense_item_report ON expense_item(report);
+CREATE TABLE IF NOT EXISTS savings_goal (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    target BIGINT NOT NULL CHECK (target > 0),
+    target_date TEXT,
+    account TEXT REFERENCES account(id),
+    saved BIGINT NOT NULL DEFAULT 0,
+    priority INTEGER NOT NULL DEFAULT 1,
+    created TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS app_user (
+    id TEXT PRIMARY KEY,
+    username TEXT UNIQUE NOT NULL,
+    name TEXT NOT NULL,
+    password TEXT NOT NULL,
+    secret TEXT,
+    last_step BIGINT NOT NULL DEFAULT -1,
+    version INTEGER NOT NULL DEFAULT 1,
+    role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('admin','member','viewer')),
+    slot INTEGER UNIQUE CHECK (slot IN (1,2)),
+    active INTEGER NOT NULL DEFAULT 1,
+    must_change INTEGER NOT NULL DEFAULT 0,
+    created TEXT NOT NULL,
+    last_login TEXT
+);
+CREATE TABLE IF NOT EXISTS ai_service (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('ollama','claude')),
+    name TEXT NOT NULL,
+    url TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL,
+    secret TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    priority INTEGER NOT NULL DEFAULT 1,
+    last_status TEXT NOT NULL DEFAULT '',
+    last_checked TEXT,
+    created TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS benefit_account (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    owner INTEGER NOT NULL DEFAULT 0,
+    starts TEXT NOT NULL,
+    ends TEXT NOT NULL,
+    deadline TEXT,
+    election BIGINT NOT NULL DEFAULT 0,
+    provider TEXT NOT NULL DEFAULT '',
+    created TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS benefit_item (
+    id TEXT PRIMARY KEY,
+    account TEXT NOT NULL REFERENCES benefit_account(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK (kind IN ('entry','receipt')),
+    ref TEXT NOT NULL,
+    amount BIGINT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'to_submit' CHECK (status IN ('to_submit','submitted','reimbursed','denied')),
+    claim_ref TEXT NOT NULL DEFAULT '',
+    submitted TEXT,
+    reimbursed TEXT,
+    created TEXT NOT NULL,
+    UNIQUE (kind, ref)
+);
+CREATE INDEX IF NOT EXISTS benefit_item_account ON benefit_item(account);
+CREATE TABLE IF NOT EXISTS category_suggestion (
+    memo TEXT PRIMARY KEY,
+    category TEXT NOT NULL,
+    merchant TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL,
+    created TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS benefit_eligibility (
+    item TEXT PRIMARY KEY REFERENCES benefit_item(id) ON DELETE CASCADE,
+    detail TEXT NOT NULL,
+    eligible BIGINT,
+    source TEXT NOT NULL,
+    created TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS summary_cache (
+    key TEXT PRIMARY KEY,
+    digest TEXT NOT NULL,
+    text TEXT NOT NULL,
+    source TEXT NOT NULL,
+    created TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS fund (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    notes TEXT NOT NULL DEFAULT '',
+    extra BIGINT NOT NULL DEFAULT 0,
+    created TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS fund_item (
+    entry TEXT PRIMARY KEY REFERENCES entry(id),
+    fund TEXT NOT NULL REFERENCES fund(id) ON DELETE CASCADE,
+    role TEXT NOT NULL CHECK (role IN ('source','spend'))
+);
+CREATE INDEX IF NOT EXISTS fund_item_fund ON fund_item(fund);
+CREATE TABLE IF NOT EXISTS bank_available (
+    account TEXT PRIMARY KEY REFERENCES account(id),
+    available BIGINT,
+    pending_total BIGINT NOT NULL DEFAULT 0,
+    pending_count INTEGER NOT NULL DEFAULT 0,
+    as_of TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS pending_entry (
+    account TEXT NOT NULL REFERENCES account(id),
+    id TEXT NOT NULL,
+    seen TEXT,
+    memo TEXT NOT NULL,
+    amount BIGINT NOT NULL,
+    PRIMARY KEY (account, id)
+);
+CREATE TABLE IF NOT EXISTS credit_limit (
+    account TEXT PRIMARY KEY REFERENCES account(id),
+    amount BIGINT NOT NULL CHECK (amount >= 0)
+);
+CREATE TABLE IF NOT EXISTS statement_file (
+    id TEXT PRIMARY KEY,
+    account TEXT NOT NULL REFERENCES account(id),
+    uploaded TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    content BYTEA NOT NULL,
+    ending TEXT,
+    closing BIGINT,
+    credit_limit BIGINT,
+    status TEXT NOT NULL DEFAULT 'review' CHECK (status IN ('review','recorded'))
+);
+CREATE INDEX IF NOT EXISTS statement_file_account ON statement_file(account);
+CREATE TABLE IF NOT EXISTS mail_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    host TEXT NOT NULL,
+    port INTEGER NOT NULL,
+    security TEXT NOT NULL CHECK (security IN ('starttls','ssl')),
+    username TEXT NOT NULL DEFAULT '',
+    secret TEXT,
+    sender TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    last_status TEXT NOT NULL DEFAULT '',
+    last_checked TEXT
+);
+CREATE TABLE IF NOT EXISTS mail_preference (
+    user_id TEXT PRIMARY KEY REFERENCES app_user(id) ON DELETE CASCADE,
+    email TEXT NOT NULL,
+    reminders INTEGER NOT NULL DEFAULT 1,
+    weekly INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS mail_log (
+    user_id TEXT NOT NULL,
+    item TEXT NOT NULL,
+    sent TEXT NOT NULL,
+    PRIMARY KEY (user_id, item)
+);
+CREATE TABLE IF NOT EXISTS card_style (
+    account TEXT PRIMARY KEY REFERENCES account(id),
+    color TEXT NOT NULL DEFAULT 'navy',
+    network TEXT NOT NULL DEFAULT '',
+    last4 TEXT NOT NULL DEFAULT '',
+    mime TEXT,
+    content BYTEA,
+    updated TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS asset_detail (
+    account TEXT PRIMARY KEY REFERENCES account(id),
+    description TEXT NOT NULL DEFAULT '',
+    loan TEXT REFERENCES account(id),
+    purchase_price BIGINT,
+    purchase_date TEXT,
+    updated TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS asset_estimate (
+    id TEXT PRIMARY KEY,
+    account TEXT NOT NULL REFERENCES account(id),
+    requested TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    value BIGINT NOT NULL,
+    low BIGINT NOT NULL,
+    high BIGINT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    sources TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'review' CHECK (status IN ('review','accepted','dismissed'))
+);
+CREATE INDEX IF NOT EXISTS asset_estimate_account ON asset_estimate(account);
+CREATE TABLE IF NOT EXISTS search_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    url TEXT NOT NULL,
+    last_status TEXT NOT NULL DEFAULT '',
+    last_checked TEXT
+);
+CREATE TABLE IF NOT EXISTS search_credential (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    username TEXT NOT NULL,
+    secret TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS project (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('improvement','repair','other')),
+    status TEXT NOT NULL CHECK (status IN ('idea','planned','active','done')),
+    asset TEXT REFERENCES account(id),
+    budget BIGINT,
+    notes TEXT NOT NULL DEFAULT '',
+    value_added BIGINT,
+    value_applied INTEGER NOT NULL DEFAULT 0,
+    created TEXT NOT NULL,
+    finished TEXT
+);
+CREATE TABLE IF NOT EXISTS project_item (
+    entry TEXT PRIMARY KEY REFERENCES entry(id),
+    project TEXT NOT NULL REFERENCES project(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS project_item_project ON project_item(project);
+CREATE TABLE IF NOT EXISTS project_advice (
+    id TEXT PRIMARY KEY,
+    project TEXT NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+    requested TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    cost_low BIGINT,
+    cost_high BIGINT,
+    value_low BIGINT,
+    value_high BIGINT,
+    recoup INTEGER,
+    summary TEXT NOT NULL DEFAULT '',
+    sources TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'review' CHECK (status IN ('review','accepted','dismissed'))
+);

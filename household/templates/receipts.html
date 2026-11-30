@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+{% from "forms.html" import csrf, owner, pagination %}
+{% block title %}Receipts{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div><p class="period">{{ counts.get('confirmed', 0) }} catalogued · {{ counts.get('review', 0) }} to review</p><h1>Receipts</h1></div>
+  <nav class="segmented" aria-label="Receipt status">
+    {% for key, text in [('','All'),('review','Needs review'),('confirmed','Catalogued')] %}
+    <a href="{{ url_for('receipts', status=key or None) }}" {% if status == key %}aria-current="true"{% endif %}>{{ text }}</a>
+    {% endfor %}
+  </nav>
+</div>
+<section class="panel">
+  <div class="section-head"><h2>Catalogue</h2><a href="#upload">Upload files →</a></div>
+  {% if receipts %}
+  <div class="receipt-grid">
+    {% for r in receipts %}
+    <a class="receipt-card" href="{{ url_for('receipt_page', receipt_id=r.id) }}">
+      {% if r.mime != 'application/pdf' %}<img src="{{ url_for('receipt_file', receipt_id=r.id) }}" alt="" loading="lazy">{% else %}<span class="pdf" aria-hidden="true">PDF</span>{% endif %}
+      <span class="receipt-meta">
+        <span class="row"><strong>{{ r.merchant or 'Unreadable receipt' }}</strong><span class="amount">{{ r.total|money if r.total is not none else '—' }}</span></span>
+        <span class="row"><span class="cat c{{ r.category|cat }}">{{ r.category }}</span><small>{{ r.purchased or 'No date' }}</small></span>
+        <span>{% if r.status == 'review' %}<span class="tag warn">Needs review</span>{% elif r.entry %}<span class="tag ok">Matched to bank</span>{% else %}<span class="tag">Awaiting bank charge</span>{% endif %}</span>
+      </span>
+    </a>
+    {% endfor %}
+  </div>
+  {{ pagination('receipts', page, more, {'status': status or None}) }}
+  {% else %}<p class="muted">No receipts yet. Use <a href="{{ url_for('receipt_capture') }}">Snap receipt</a> on your phone or upload files below.</p>{% endif %}
+</section>
+<section class="panel" id="upload">
+  <h2>Add receipts</h2>
+  <p class="muted">
+    {% if engine and engine != 'Tesseract' %}Receipts are read by {{ engine }}: merchant, date, total, tax, line items, and a category.
+    {% elif engine == 'Tesseract' %}Photos are read on this server with Tesseract OCR. Check the totals, since faded paper receipts can be misread.
+    {% else %}No OCR engine is configured. Receipts are stored and you enter the details. An admin can add an AI service under Admin → AI services.{% endif %}
+    A receipt counts toward spending right away. When the matching card or bank charge is imported, the two are linked so the purchase is counted once.
+  </p>
+  <form class="form-grid" method="post" enctype="multipart/form-data" data-autosubmit-off>
+    {{ csrf() }}
+    <label class="wide">Receipt photos or PDFs (up to 5)<input type="file" name="file" accept="image/*,application/pdf" multiple required></label>
+    <label>Whose purchase?{{ owner(owners, g.user.slot) }}</label>
+    {% if benefits_open %}<label>FSA / HRA<select name="benefit"><option value="">Not for FSA or HRA</option>{% for b in benefits_open %}<option value="{{ b.id }}" >{{ b.name }}</option>{% endfor %}</select></label>{% endif %}
+    {% if trips %}<label>Work trip<select name="report"><option value="">Not a work expense</option>{% for t in trips %}<option value="{{ t.id }}" >{{ t.name }} ({{ t.starts }} to {{ t.ends }})</option>{% endfor %}</select></label>{% endif %}
+    <div><button class="primary">Upload and read</button></div>
+  </form>
+</section>
+{% endblock %}

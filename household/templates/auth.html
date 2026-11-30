@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% from "forms.html" import csrf %}
+{% block title %}Sign in{% endblock %}
+{% block layout %}auth{% endblock %}
+{% block content %}
+<section class="panel auth-panel">
+{% if mode == 'login' %}
+<h1>Sign in</h1>
+<form class="stack" method="post">
+  {{ csrf() }}
+  <label>Username<input name="username" autocomplete="username" autocapitalize="none" maxlength="40" required autofocus></label>
+  <label>Password<input name="password" type="password" autocomplete="current-password" maxlength="256" required></label>
+  <button class="primary">Continue</button>
+</form>
+{% else %}
+<h1>{{ 'Set up your authenticator' if seed else 'Verify your sign-in' }}</h1>
+{% if seed %}
+<p>Scan this code with your authenticator app or enter the setup key manually.</p>
+<img class="qr" src="{{ url_for('mfa_qr') }}" width="208" height="208" alt="Authenticator setup QR code">
+<p class="setup-key"><code>{{ seed }}</code></p>
+{% endif %}
+<form class="stack" method="post">
+  {{ csrf() }}
+  <label>Six-digit code<input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required autofocus></label>
+  <button class="primary">Verify</button>
+</form>
+<form method="post" action="{{ url_for('logout') }}">{{ csrf() }}<button class="quiet">Start over</button></form>
+{% endif %}
+</section>
+{% endblock %}

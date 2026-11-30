@@ -1,0 +1,90 @@
+{% extends "base.html" %}
+{% from "forms.html" import csrf %}
+{% from "icons.html" import icon %}
+{% from "charts.html" import bar, catlink %}
+{% block title %}{{ project.name }}{% endblock %}
+{% block content %}
+<a class="back" href="{{ url_for('projects') }}">← Projects</a>
+<div class="page-head"><div><p class="eyebrow">{{ statuses[project.status] }} · {{ kinds[project.kind] }}{% if project.asset_row %} · {{ project.asset_row.name }}{% endif %}</p><h1>{{ project.name }}</h1>
+  {% if project.notes %}<p class="muted">{{ project.notes }}</p>{% endif %}</div></div>
+<div class="metrics">
+  <section class="tile"><span class="tile-icon violet">{{ icon('target') }}</span><h2>Budget</h2><p class="figure">{{ project.budget|money if project.budget else '—' }}</p><small>{% if project.budget %}{{ (project.budget - project.spent)|money }} left{% else %}Set one under Edit{% endif %}</small></section>
+  <section class="tile featured"><span class="tile-icon">{{ icon('up') }}</span><h2>Spent so far</h2><p class="figure">{{ project.spent|money }}</p><small>{{ project.lines|length }} purchase{{ 's' if project.lines|length != 1 }}</small></section>
+  <section class="tile"><span class="tile-icon good">{{ icon('house') }}</span><h2>{{ 'Value added' if project.value_applied else 'Expected value added' }}</h2><p class="figure">{{ project.value_added|money if project.value_added else '—' }}</p>
+    <small>{% if project.value_added and project.spent %}{{ '%.0f'|format(project.value_added * 100 / project.spent) }}% of what it cost{% elif project.kind != 'improvement' %}Repairs mostly protect value{% else %}Check below{% endif %}</small></section>
+</div>
+{% if project.budget %}<section class="panel">{{ bar(project.spent, project.budget, 's-over' if project.spent > project.budget else 's-close' if project.spent > project.budget * 0.9 else 's-ok') }}</section>{% endif %}
+
+{% if project.status == 'done' and project.asset and project.value_added and not project.value_applied %}
+<div class="notice">{{ icon('check') }}<div><p>This project is done. Add the {{ project.value_added|money }} it added to {{ project.asset_row.name }}'s value?</p>
+  <form method="post" action="{{ url_for('project_action', project_id=project.id, action='apply-value') }}">{{ csrf() }}<button class="primary">Add {{ project.value_added|money }} to {{ project.asset_row.name }}</button></form></div></div>
+{% endif %}
+
+<section class="panel">
+  <div class="section-head"><h2>Will it add value?</h2>{% if project.advice %}<small>Looked up {{ project.advice.requested[:10] }}</small>{% endif %}</div>
+  {% if project.advice %}
+  <div class="statement-review">
+    <dl class="asset-facts">
+      <div><dt>Typical cost</dt><dd>{% if project.advice.cost_low is not none %}{{ project.advice.cost_low|money }}{% if project.advice.cost_high != project.advice.cost_low %} – {{ project.advice.cost_high|money }}{% endif %}{% else %}—{% endif %}</dd></div>
+      <div><dt>Adds to resale value</dt><dd>{% if project.advice.value_low is not none %}{{ project.advice.value_low|money }}{% if project.advice.value_high != project.advice.value_low %} – {{ project.advice.value_high|money }}{% endif %}{% else %}—{% endif %}</dd></div>
+      <div><dt>Cost recouped</dt><dd>{{ project.advice.recoup ~ '%' if project.advice.recoup is not none else '—' }}</dd></div>
+    </dl>
+    <p>{{ project.advice.summary }}</p>
+    <ul class="sources">{% for s in project.advice.sources %}<li><a href="{{ s.url }}" rel="noopener noreferrer" target="_blank">{{ s.title or s.url }}</a>: {% for f in s.figures %}{{ f.amount|money if f.kind != 'recoup' else f.amount ~ '%' }} {{ {'cost': 'cost', 'value': 'value added', 'recoup': 'recouped'}[f.kind] }}{{ ', ' if not loop.last }}{% endfor %}</li>{% endfor %}</ul>
+    <p class="muted small-note">Every figure above was found on the page it links to. These are typical figures, not a quote or appraisal for your home.</p>
+    {% if project.advice.status == 'review' %}
+    <div class="inline wrap">
+      <form method="post" action="{{ url_for('project_action', project_id=project.id, action='accept-advice') }}">{{ csrf() }}<button class="primary">Use as the expected value added</button></form>
+      <form method="post" action="{{ url_for('project_action', project_id=project.id, action='dismiss-advice') }}">{{ csrf() }}<button class="quiet">Dismiss</button></form>
+    </div>
+    {% endif %}
+  </div>
+  {% else %}<p class="muted">Check what this kind of project typically costs and how much of it comes back when you sell, before you start.{% if not project.asset %} Link it to your home under Edit to use figures for your area.{% endif %}</p>{% endif %}
+  {% if can_advise %}<form method="post" action="{{ url_for('project_action', project_id=project.id, action='advise') }}" class="form-top">{{ csrf() }}<button data-busy="Looking it up… (up to a minute)">{{ icon('sync') }} {{ 'Look it up again' if project.advice else 'Look it up' }}</button></form>
+  {% else %}<p class="muted small-note">Looking this up needs web search and an AI service under Admin → AI services.</p>{% endif %}
+</section>
+
+<section class="panel">
+  <h2>What it cost</h2>
+  {% for l in project.lines %}
+  <div class="transaction-row">
+    <span class="flow-mark outflow">{{ icon('up') }}</span>
+    <div class="transaction-description"><a href="{{ url_for('account_page', account_id=l.account_id) }}">{{ l.memo|truncate(70, true, '…') }}</a>
+      <small>{{ catlink(l.category) }} · {{ l.account_name }} · {{ l.posted }}</small></div>
+    <div class="inline"><strong class="amount">{{ l.amount|money }}</strong>
+      <form method="post" action="{{ url_for('project_action', project_id=project.id, action='remove') }}">{{ csrf() }}<input type="hidden" name="entry" value="{{ l.id }}"><button class="quiet small-button" title="Remove from this project">Remove</button></form></div>
+  </div>
+  {% else %}<p class="muted">No purchases linked yet. Tick them below.</p>{% endfor %}
+</section>
+{% if candidates %}
+<section class="panel">
+  <div class="section-head"><h2>Which purchases were for this project?</h2><small>Last 12 months · home improvement and shopping first</small></div>
+  <form method="post" action="{{ url_for('project_action', project_id=project.id, action='add') }}">{{ csrf() }}
+    <div class="table-scroll"><table class="pick-table"><thead><tr><th><span class="sr-only">For this project</span></th><th>Date</th><th>Description</th><th>Category</th><th>Account</th><th class="end">Amount</th></tr></thead>
+    <tbody>{% for c in candidates %}<tr>
+      <td class="pick"><input type="checkbox" name="entry" value="{{ c.id }}" id="p{{ loop.index }}" aria-label="For this project: {{ c.memo }}"></td>
+      <td class="nowrap"><label class="plain" for="p{{ loop.index }}">{{ c.posted }}</label></td><td>{{ c.memo|truncate(60, true, '…') }}</td>
+      <td>{{ catlink(c.category) }}</td><td>{{ c.account_name }}</td><td class="end amount">{{ c.amount|money }}</td>
+    </tr>{% endfor %}</tbody></table></div>
+    <div class="inline wrap form-actions"><button class="primary">{{ icon('plus') }} Add to this project</button></div>
+  </form>
+</section>
+{% endif %}
+<section class="panel tools">
+  <details><summary>Edit project</summary>
+    <form class="form-grid" method="post" action="{{ url_for('project_action', project_id=project.id, action='edit') }}">{{ csrf() }}
+      <label>Name<input name="name" maxlength="120" value="{{ project.name }}" required></label>
+      <label>Kind<select name="kind">{% for k, t in kinds.items() %}<option value="{{ k }}" {% if k == project.kind %}selected{% endif %}>{{ t }}</option>{% endfor %}</select></label>
+      <label>Status<select name="status">{% for k, t in statuses.items() %}<option value="{{ k }}" {% if k == project.status %}selected{% endif %}>{{ t }}</option>{% endfor %}</select></label>
+      <label>For<select name="asset"><option value="">Nothing in particular</option>{% for a in assets %}<option value="{{ a.id }}" {% if a.id == project.asset %}selected{% endif %}>{{ a.name }}</option>{% endfor %}</select></label>
+      <label>Budget ($)<input name="budget" inputmode="decimal" value="{{ '%.2f'|format(project.budget / 100) if project.budget else '' }}"></label>
+      <label>Value it adds ($)<input name="value_added" inputmode="decimal" value="{{ '%.2f'|format(project.value_added / 100) if project.value_added else '' }}" {% if project.value_applied %}readonly{% endif %}></label>
+      <label class="wide">What it involves<input name="notes" maxlength="600" value="{{ project.notes }}"></label>
+      <div><button class="primary">Save</button></div>
+    </form>
+  </details>
+  <details><summary>Delete project</summary>
+    <form method="post" action="{{ url_for('project_action', project_id=project.id, action='delete') }}" data-confirm="Delete this project? Its purchases stay in your accounts.">{{ csrf() }}<p class="muted">Its purchases stay in your accounts{% if project.value_applied %}, and the value already added to {{ project.asset_row.name }} stays{% endif %}.</p><button class="danger">Delete project</button></form>
+  </details>
+</section>
+{% endblock %}

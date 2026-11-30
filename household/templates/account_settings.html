@@ -1,0 +1,47 @@
+{% extends "base.html" %}
+{% from "forms.html" import csrf %}
+{% from "icons.html" import icon %}
+{% block title %}My account{% endblock %}
+{% block content %}
+<div class="page-head"><div><p class="eyebrow">{{ roles[g.user.role] }}{% if g.user.slot %} · household member{% endif %}</p><h1>My account</h1></div></div>
+{% if g.user.must_change %}<p class="notice warn">{{ icon('lock') }}<span>You're using a temporary password. Choose your own to continue.</span></p>{% endif %}
+<div class="columns">
+  <section class="panel">
+    <h2>{{ 'Choose your password' if g.user.must_change else 'Change password' }}</h2>
+    <form class="stack form-top" method="post">{{ csrf() }}<input type="hidden" name="action" value="password">
+      <label>{{ 'Temporary password' if g.user.must_change else 'Current password' }}<input type="password" name="current" autocomplete="current-password" maxlength="256" required></label>
+      <label>New password<input type="password" name="new" autocomplete="new-password" minlength="12" maxlength="256" required><small>At least 12 characters. A password manager makes this easy.</small></label>
+      <label>New password again<input type="password" name="confirm" autocomplete="new-password" minlength="12" maxlength="256" required></label>
+      <button class="primary">Save password</button>
+    </form>
+  </section>
+  <section class="panel">
+    <h2>Sign-in details</h2>
+    <dl>
+      <div><dt>Name</dt><dd>{{ g.user.name }}</dd></div>
+      <div><dt>Username</dt><dd>{{ g.user.username }}</dd></div>
+      <div><dt>Access</dt><dd>{{ roles[g.user.role] }}</dd></div>
+      <div><dt>Authenticator</dt><dd>{{ 'Set up' if g.user.secret else 'Not set up' }}</dd></div>
+    </dl>
+    {% if not g.user.must_change %}
+    <form method="post" class="form-top">{{ csrf() }}<input type="hidden" name="action" value="signout-others"><button>Sign out my other devices</button></form>
+    {% endif %}
+    <p class="muted small-note">Lost your phone? Ask an admin to reset your authenticator.</p>
+  </section>
+  {% if not g.user.must_change %}
+  <section class="panel">
+    <h2>Email</h2>
+    {% if not mail_ready %}<p class="muted">Email isn't set up for this app yet.{% if g.user.role == 'admin' %} Set it up under <a href="{{ url_for('admin_email') }}">Admin → Email</a>.{% else %} Ask an admin to set it up.{% endif %} You can save your address now.</p>{% endif %}
+    <form class="stack form-top" method="post">{{ csrf() }}<input type="hidden" name="action" value="email">
+      <label>Your email address<input type="email" name="email" maxlength="254" autocomplete="email" value="{{ mail_pref.email if mail_pref else '' }}"><small>Leave it empty to receive nothing.</small></label>
+      <label class="check"><input type="checkbox" name="reminders" value="1" {% if not mail_pref or mail_pref.reminders %}checked{% endif %}> Reminders: bills due in the next 3 days, budgets that went over, bank sync problems, cards near their limit, FSA claims near the deadline. Each reminder is sent once.</label>
+      <label class="check"><input type="checkbox" name="weekly" value="1" {% if not mail_pref or mail_pref.weekly %}checked{% endif %}> Weekly status on Monday mornings: balances, credit cards, the month so far, budgets and bills ahead.</label>
+      <button class="primary">Save email choices</button>
+    </form>
+    {% if mail_pref and mail_ready %}
+    <form method="post" class="form-top">{{ csrf() }}<input type="hidden" name="action" value="email-now"><button data-busy="Sending…">Email me the status now</button></form>
+    {% endif %}
+  </section>
+  {% endif %}
+</div>
+{% endblock %}

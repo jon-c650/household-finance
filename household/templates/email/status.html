@@ -1,0 +1,72 @@
+{% extends "email/base.html" %}
+{% macro section(heading, right='') %}<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top:22px;"><tr>
+  <td style="font-size:13px;font-weight:800;letter-spacing:.05em;text-transform:uppercase;color:#4a5a70;padding-bottom:8px;border-bottom:2px solid #e3e8ef;">{{ heading }}</td>
+  <td align="right" style="font-size:14px;font-weight:700;color:#1c2430;padding-bottom:8px;border-bottom:2px solid #e3e8ef;">{{ right }}</td>
+</tr></table>{% endmacro %}
+{% macro row(left, right, sub='', negative=false) %}<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr>
+  <td style="padding:9px 0;border-bottom:1px solid #eef1f5;font-size:15px;">{{ left }}{% if sub %}<div style="color:#6b7686;font-size:12px;margin-top:2px;">{{ sub }}</div>{% endif %}</td>
+  <td align="right" style="padding:9px 0;border-bottom:1px solid #eef1f5;font-size:15px;font-weight:700;white-space:nowrap;color:{{ '#b42318' if negative else '#1c2430' }};">{{ right }}</td>
+</tr></table>{% endmacro %}
+{% macro bar(pct, color) %}<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top:5px;"><tr>
+  {% if pct > 0 %}<td width="{{ [pct, 100]|min }}%" style="background:{{ color }};height:7px;border-radius:4px;font-size:0;line-height:0;">&nbsp;</td>{% endif %}
+  {% if pct < 100 %}<td style="background:#e8ecf2;height:7px;border-radius:4px;font-size:0;line-height:0;">&nbsp;</td>{% endif %}
+</tr></table>{% endmacro %}
+{% block preview %}Net worth {{ d.net_worth|money }} · {{ d.month_name }}: {{ d.spent|money }} spent{% if d.inbox %} · {{ d.inbox }} in your Inbox{% endif %}{% endblock %}
+{% block header_right %}<td align="right" style="vertical-align:middle;color:#9fb3cf;font-size:13px;">{{ d.today.strftime('%b %-d, %Y') }}</td>{% endblock %}
+{% block content %}
+  {# The headline: net worth #}
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top:18px;background:#f4f7fb;border-radius:12px;"><tr><td style="padding:18px 20px;">
+    <div style="color:#4a5a70;font-size:13px;font-weight:700;">Net worth</div>
+    <div style="font-size:34px;font-weight:800;letter-spacing:-.02em;margin-top:2px;color:#0f1b2d;">{{ d.net_worth|money }}</div>
+    <div style="color:#6b7686;font-size:13px;margin-top:4px;">{{ d.assets|money }} owned · {{ d.owed|money }} owed</div>
+  </td></tr></table>
+
+  {# This month so far #}
+  {{ section(d.month_name ~ ' so far') }}
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top:10px;"><tr>
+    <td width="50%" style="padding-right:6px;"><div style="background:#eaf6ee;border-radius:10px;padding:12px 14px;">
+      <div style="color:#1f6b3a;font-size:12px;font-weight:700;">Money in</div><div style="font-size:20px;font-weight:800;color:#145c2e;">{{ d.income|money }}</div></div></td>
+    <td width="50%" style="padding-left:6px;"><div style="background:#fdf0ec;border-radius:10px;padding:12px 14px;">
+      <div style="color:#9a3412;font-size:12px;font-weight:700;">Spent</div><div style="font-size:20px;font-weight:800;color:#7c2d12;">{{ d.spent|money }}</div></div></td>
+  </tr></table>
+  {% if d.kept is not none %}<div style="color:#4a5a70;font-size:14px;margin-top:8px;">{% if d.kept >= 0 %}You kept <strong>{{ d.kept|money }}</strong> so far this month.{% else %}Spending is <strong style="color:#b42318;">{{ (-d.kept)|money }}</strong> more than income so far this month.{% endif %}</div>{% endif %}
+
+  {# Budgets #}
+  {% if d.budgets %}
+  {{ section('Budgets') }}
+  {% for b in d.budgets %}{% set color = '#c53030' if b.status == 'over' else '#d08a0b' if b.status == 'close' else '#2e8b57' %}
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top:10px;"><tr>
+    <td style="font-size:15px;">{{ b.category }}{% if b.status == 'over' %} <span style="background:#fde8e8;color:#b42318;font-size:11px;font-weight:800;padding:2px 7px;border-radius:9px;">OVER</span>{% elif b.status == 'close' %} <span style="background:#fdf3dc;color:#8a5a00;font-size:11px;font-weight:800;padding:2px 7px;border-radius:9px;">CLOSE</span>{% endif %}</td>
+    <td align="right" style="font-size:14px;color:#4a5a70;white-space:nowrap;"><strong style="color:#1c2430;">{{ b.spent|money }}</strong> of {{ b.amount|money }}</td>
+  </tr></table>
+  {{ bar(b.pct, color) }}
+  {% endfor %}
+  {% endif %}
+
+  {# Bills ahead #}
+  {% if d.bills %}
+  {{ section('Bills in the next 7 days', (d.bills|sum(attribute='amount'))|money) }}
+  {% for b in d.bills %}{{ row(b.name, b.amount|money, b.day ~ ' · ' ~ b.account_name) }}{% endfor %}
+  {% endif %}
+
+  {# Credit cards #}
+  {% if d.cards %}
+  {{ section('Credit cards', d.card_summary.owed|money ~ ' owed') }}
+  {% if d.card_summary.limit %}<div style="color:#4a5a70;font-size:14px;margin-top:8px;">{{ d.card_summary.available|money }} available of {{ d.card_summary.limit|money }} in limits ({{ d.card_summary.used_pct }}% used)</div>
+  {{ bar(d.card_summary.used_pct, '#c53030' if d.card_summary.used_pct >= 90 else '#d08a0b' if d.card_summary.used_pct >= 30 else '#2e8b57') }}{% endif %}
+  {% for c in d.cards if c.owed %}{{ row(c.name, c.owed|money, (c.used_pct ~ '% of limit used') if c.used_pct is not none else '') }}{% endfor %}
+  {% endif %}
+
+  {# Accounts #}
+  {% for g in d.groups if g.title != 'Credit cards' or not d.cards %}
+  {{ section(g.title, g.total|money) }}
+  {% for a in g.accounts %}{{ row(a.name, a.balance|money, (a.available|money ~ ' available at the bank') if a.available is not none else '', a.balance < 0) }}{% endfor %}
+  {% endfor %}
+
+  {# Inbox #}
+  {% if d.inbox %}
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top:22px;background:#fff7e6;border-radius:12px;"><tr><td style="padding:14px 18px;font-size:15px;">
+    <strong>{{ d.inbox }} item{{ 's' if d.inbox != 1 }}</strong> waiting in your Inbox. <a href="{{ link('/inbox') }}" style="color:#2f6fd6;font-weight:700;">Open the Inbox →</a>
+  </td></tr></table>
+  {% endif %}
+{% endblock %}

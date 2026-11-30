@@ -1,0 +1,81 @@
+{% extends "base.html" %}
+{% from "forms.html" import scope_picker %}
+{% from "icons.html" import icon %}
+{% from "charts.html" import donut_chart, column_chart, bar, catlink %}
+{% block title %}Reports{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div><p class="eyebrow">{{ start }} to {{ end }} · {{ days }} days</p>
+    {% if search %}<h1>“{{ search }}”{% if chosen|length == 1 %} · {{ chosen[0] }}{% endif %}</h1>
+    {% elif chosen|length == 1 %}<h1 class="category-title"><span class="swatch c{{ chosen[0]|cat }}"></span>{{ chosen[0] }}</h1>
+    {% else %}<h1>Spending report</h1>{% endif %}</div>
+  {{ scope_picker('reports', scope) }}
+</div>
+<section class="panel">
+  <div class="section-head"><h2>Filters</h2>
+    <nav class="segmented presets" aria-label="Date presets">
+      {% for key, text in [('month','This month'),('last-month','Last month'),('ytd','Year to date'),('12-months','12 months'),('last-year','Last year'),('all','All time')] %}
+      <a href="{{ url_for('reports', preset=key, view=scope, group=group, category=chosen, account=account, q=search or None) }}" {% if request.args.get('preset') == key %}aria-current="true"{% endif %}>{{ text }}</a>
+      {% endfor %}
+    </nav>
+  </div>
+  <details class="filter-details" {% if chosen|length != 1 and not search %}open{% endif %}><summary>Dates, account, grouping and categories</summary>
+  <form class="form-grid" method="get" action="{{ url_for('reports') }}">
+    <input type="hidden" name="view" value="{{ scope }}">
+    <label>From<input type="date" name="start" value="{{ start }}" required></label>
+    <label>To<input type="date" name="end" value="{{ end }}" required></label>
+    <label>Account<select name="account"><option value="">All accounts and receipts</option>{% for a in accounts %}<option value="{{ a.id }}" {% if a.id == account %}selected{% endif %}>{{ a.name }}</option>{% endfor %}</select></label>
+    <label>Description contains<input name="q" value="{{ search }}" maxlength="60" placeholder="Costco"></label>
+    <label>Group by<select name="group">{% for key, text in [('category','Category'),('month','Month'),('merchant','Merchant'),('account','Account')] %}<option value="{{ key }}" {% if key == group %}selected{% endif %}>{{ text }}</option>{% endfor %}</select></label>
+    <fieldset class="wide categories">
+      <legend>Categories <small>· none selected means all</small></legend>
+      {% for c in categories %}<label class="check"><input type="checkbox" name="category" value="{{ c }}" {% if c in chosen %}checked{% endif %}><span class="cat c{{ c|cat }}">{{ c }}</span></label>{% endfor %}
+    </fieldset>
+    <div class="wide inline wrap"><button class="primary">Run report</button>
+      <label class="check"><input type="checkbox" name="funds" value="1" {% if include_funds %}checked{% endif %}> Include money from funds</label>
+      <a href="{{ url_for('reports') }}?{{ query }}{{ '&' if query else '' }}format=csv">{{ icon('upload') }} Download CSV</a></div>
+  </form>
+  </details>
+</section>
+<div class="metrics">
+  <section class="tile featured"><span class="tile-icon">{{ icon('up') }}</span><h2>Spent{% if chosen %} · {{ chosen|join(', ') }}{% endif %}</h2><p class="figure">{{ spending|money }}</p><small>Net of refunds, excluding transfers{% if not chosen %} and income{% endif %}{% if funds_paid and not include_funds %} · {{ funds_paid|money }} paid from funds not included{% endif %}</small></section>
+  <section class="tile"><span class="tile-icon violet">{{ icon('calendar') }}</span><h2>Average per day</h2><p class="figure">{{ per_day|money }}</p><small>Over {{ days }} days</small></section>
+  <section class="tile"><span class="tile-icon good">{{ icon('down') }}</span><h2>Income</h2><p class="figure">{{ income|money }}</p><small>{{ count }} transactions in range</small></section>
+</div>
+<div class="columns">
+  <section class="panel">
+    <h2>Where the money went</h2>
+    {% if chart %}{{ donut_chart(chart, spending, 'spent', start, end) }}{% else %}<p class="muted empty">No spending in this range.</p>{% endif %}
+  </section>
+  <section class="panel">
+    <div class="section-head"><h2>By {{ group }}</h2><small>{{ groups|length }} group{{ 's' if groups|length != 1 }}</small></div>
+    {% for b in groups[:15] %}
+    <div class="spend-row">
+      <div class="section-head"><span>{% if group == 'category' %}{{ catlink(b.name, start, end) }}{% else %}{{ b.name }}{% endif %} <small class="inline-small">{{ b.count }} item{{ 's' if b.count != 1 }}</small></span><strong class="amount">{{ b.total|money }}</strong></div>
+      {{ bar(b.total, group_max, ('c' ~ (b.name|cat)) if group == 'category' else 'b-brand') }}
+    </div>
+    {% else %}<p class="muted empty">No spending in this range.</p>{% endfor %}
+    {% if groups|length > 15 %}<p class="muted">Showing the top 15. Download the CSV for the rest.</p>{% endif %}
+  </section>
+</div>
+{% if trend %}
+<section class="panel">
+  <h2>Spending by month</h2>
+  {{ column_chart(trend, 'Spending per month') }}
+</section>
+{% endif %}
+<section class="panel">
+  <div class="section-head"><h2>Transactions</h2><small>{{ count }} in range</small></div>
+  {% if rows %}
+  <div class="table-scroll"><table><thead><tr><th>Date</th><th>Description</th><th>Category</th><th>Account</th><th class="end">Amount</th><th>Receipt</th></tr></thead>
+  <tbody>{% for r in rows %}<tr>
+    <td>{{ r.posted }}</td>
+    <td>{% if r.account %}<a href="{{ url_for('account_page', account_id=r.account) }}">{{ r.memo }}</a>{% else %}{{ r.memo }}{% endif %}{% if r.fund %} <span class="tag ai">{{ icon('gift') }} {{ 'From ' if r.fund_role == 'spend' else 'Into ' }}{{ r.fund }}</span>{% endif %}{% if r.work %} <span class="tag info">{{ icon('briefcase') }} Work</span>{% endif %}{% if r.fsa %} <span class="tag info">{{ icon('health') }} FSA/HRA{% if r.fsa == 'reimbursed' %} · part reimbursed{% endif %}</span>{% endif %}</td>
+    <td>{{ catlink(r.category, start, end) }}</td><td>{{ r.account_name }}</td>
+    <td class="end amount {{ 'inflow-text' if r.amount > 0 else '' }}">{{ r.amount|money }}</td>
+    <td>{% if r.receipt %}<a href="{{ url_for('receipt_page', receipt_id=r.receipt) }}">{{ icon('receipt') }}<span class="sr-only">View receipt</span></a>{% endif %}</td>
+  </tr>{% endfor %}</tbody></table></div>
+  {% if truncated %}<p class="muted">Showing the latest 1,000. Download the CSV for all {{ count }}.</p>{% endif %}
+  {% else %}<p class="muted">Nothing matches these filters.</p>{% endif %}
+</section>
+{% endblock %}

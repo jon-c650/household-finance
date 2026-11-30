@@ -1,0 +1,98 @@
+{% extends "base.html" %}
+{% from "charts.html" import catlink %}
+{% from "forms.html" import csrf, owner, choices %}
+{% block title %}{{ receipt.merchant or 'Receipt' }}{% endblock %}
+{% block content %}
+<a class="back" href="{{ url_for('receipts') }}">← Receipts</a>
+<div class="page-head">
+  <div><p class="period">{{ receipt.engine }} · uploaded {{ receipt.uploaded[:10] }} by {{ receipt.actor }}</p><h1>{{ receipt.merchant or 'Receipt' }}</h1></div>
+  <div class="balance"><strong>{{ receipt.total|money if receipt.total is not none else '—' }}</strong>{{ catlink(receipt.category) }}</div>
+</div>
+<div class="columns receipt-layout">
+  <section class="panel receipt-image">
+    {% if receipt.mime == 'application/pdf' %}
+    <p><a href="{{ url_for('receipt_file', receipt_id=receipt.id) }}">Download the PDF receipt</a></p>
+    {% else %}
+    <a href="{{ url_for('receipt_file', receipt_id=receipt.id) }}"><img src="{{ url_for('receipt_file', receipt_id=receipt.id) }}" alt="Photo of the receipt from {{ receipt.merchant or 'unknown merchant' }}"></a>
+    {% endif %}
+  </section>
+  <div class="stack">
+    <section class="panel">
+      <h2>{{ 'Check these details' if receipt.status == 'review' else 'Details' }}</h2>
+      {% if receipt.status == 'review' %}<p class="muted">The receipt could not be read completely. Fill in the missing fields and save.</p>{% endif %}
+      <form class="form-grid" method="post" action="{{ url_for('save_receipt', receipt_id=receipt.id) }}">
+        {{ csrf() }}
+        <label class="wide">Merchant<input name="merchant" maxlength="120" value="{{ receipt.merchant }}" required></label>
+        <label>Purchase date<input type="date" name="purchased" value="{{ receipt.purchased or today }}" max="{{ today }}" required></label>
+        <label>Total paid ($)<input name="total" inputmode="decimal" value="{{ '%.2f'|format(receipt.total / 100) if receipt.total is not none else '' }}" required></label>
+        <label>Tax ($, optional)<input name="tax" inputmode="decimal" value="{{ '%.2f'|format(receipt.tax / 100) if receipt.tax is not none else '' }}"></label>
+        <label>Category{{ choices('category', categories, receipt.category) }}</label>
+        <label>Whose purchase?{{ owner(owners, receipt.owner) }}</label>
+        <label class="wide">Notes<input name="notes" maxlength="1000" value="{{ receipt.notes }}"></label>
+        <label class="check wide"><input type="checkbox" name="remember" value="1"> Always use this category for this merchant</label>
+        <div class="wide"><button class="primary">Save receipt</button></div>
+      </form>
+    </section>
+    <section class="panel">
+      <h2>Bank transaction</h2>
+      {% if linked %}
+      <div class="list-row"><div><strong>{{ linked.memo }}</strong><small>{{ linked.account_name }} · {{ linked.posted }}</small></div><strong class="amount">{{ linked.amount|money }}</strong></div>
+      <form method="post" action="{{ url_for('link_receipt_route', receipt_id=receipt.id) }}">{{ csrf() }}<input type="hidden" name="entry" value=""><button class="quiet">Unlink</button></form>
+      {% else %}
+      <p class="muted">Not matched yet. It is counted in reports from the receipt until the charge arrives from your bank, then they link automatically when the amount matches within a week.</p>
+      {% for c in candidates %}
+      <div class="list-row"><div><strong>{{ c.memo }}</strong><small>{{ c.account_name }} · {{ c.posted }}</small></div>
+        <div class="inline"><strong class="amount">{{ c.amount|money }}</strong>
+          <form method="post" action="{{ url_for('link_receipt_route', receipt_id=receipt.id) }}">{{ csrf() }}<input type="hidden" name="entry" value="{{ c.id }}"><button>Link</button></form></div></div>
+      {% endfor %}
+      {% if accounts and receipt.total %}
+      <details><summary>Paid with cash or an account that isn't synced?</summary>
+        <form class="form-grid compact" method="post" action="{{ url_for('record_receipt', receipt_id=receipt.id) }}">
+          {{ csrf() }}
+          <label>Record in account<select name="account">{% for a in accounts %}<option value="{{ a.id }}">{{ a.name }}</option>{% endfor %}</select></label>
+          <div><button>Add to ledger</button></div>
+        </form>
+      </details>
+      {% endif %}
+      {% endif %}
+    </section>
+    {% if benefits_open or benefit_row %}
+    <section class="panel">
+      <h2>FSA / HRA</h2>
+      {% if benefit_row %}<p>Claimed on <a href="{{ url_for('benefit_account', account_id=benefit_row.id) }}"><strong>{{ benefit_row.name }}</strong></a> for {{ benefit_row.amount|money }} · {{ {'to_submit':'to submit','submitted':'submitted','reimbursed':'reimbursed','denied':'denied'}[benefit_row.status] }}.</p>{% endif %}
+      {% if benefits_open and (not benefit_row or benefit_row.status == 'to_submit') %}
+      <form class="inline wrap" method="post" action="{{ url_for('receipt_benefit', receipt_id=receipt.id) }}">{{ csrf() }}
+        <label class="sr-only" for="fsa">FSA or HRA account</label>
+        <select id="fsa" name="benefit"><option value="">Not for FSA or HRA</option>{% for b in benefits_open %}<option value="{{ b.id }}" {% if benefit_row and b.id == benefit_row.id %}selected{% endif %}>{{ b.name }}</option>{% endfor %}</select>
+        <button>Save</button></form>
+      {% endif %}
+    </section>
+    {% endif %}
+    <section class="panel">
+      <h2>Work expense</h2>
+      {% if trip %}<p>On the expense report <a href="{{ url_for('expense_report', report_id=trip.id) }}"><strong>{{ trip.name }}</strong></a>.</p>{% endif %}
+      {% if trips %}
+      <form class="inline wrap" method="post" action="{{ url_for('receipt_expense', receipt_id=receipt.id) }}">{{ csrf() }}
+        <label class="sr-only" for="trip">Expense report</label>
+        <select id="trip" name="report"><option value="">Not a work expense</option>{% for t in trips %}<option value="{{ t.id }}" {% if trip and t.id == trip.id %}selected{% endif %}>{{ t.name }}</option>{% endfor %}</select>
+        <button>Save</button></form>
+      {% elif not trip %}<p class="muted">Travelling for work? <a href="{{ url_for('expenses') }}">Start an expense report</a> and add this receipt to it.</p>{% endif %}
+    </section>
+    {% if items %}
+    <section class="panel">
+      <h2>Line items</h2>
+      {% for item in items %}<div class="list-row"><span>{{ item.description }}</span><span class="amount">{{ item.amount|money if item.amount is not none else '' }}</span></div>{% endfor %}
+    </section>
+    {% endif %}
+    <section class="panel tools">
+      {% if receipt.ocr_text %}<details><summary>Text read from the receipt</summary><pre class="ocr">{{ receipt.ocr_text }}</pre></details>{% endif %}
+      <details><summary>More actions</summary>
+        <div class="inline wrap">
+          <form method="post" action="{{ url_for('rescan_receipt', receipt_id=receipt.id) }}">{{ csrf() }}<button>Read again</button></form>
+          <form method="post" action="{{ url_for('delete_receipt', receipt_id=receipt.id) }}" data-confirm="Delete this receipt and its image? This cannot be undone.">{{ csrf() }}<button class="danger">Delete receipt</button></form>
+        </div>
+      </details>
+    </section>
+  </div>
+</div>
+{% endblock %}

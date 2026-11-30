@@ -1,0 +1,77 @@
+{% extends "base.html" %}
+{% from "charts.html" import catlink %}
+{% from "forms.html" import csrf, scope_picker %}
+{% from "icons.html" import icon %}
+{% from "charts.html" import bar %}
+{% block title %}Budgets{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div><p class="eyebrow">Monthly budgets</p><h1>{{ month_label }}</h1></div>
+  <div class="inline wrap">
+    <nav class="segmented" aria-label="Month">
+      <a href="{{ url_for('budgets', month=prev, view=scope) }}">‹ {{ prev }}</a>
+      {% if next %}<a href="{{ url_for('budgets', month=next, view=scope) }}">{{ next }} ›</a>{% else %}<a aria-current="true" href="{{ url_for('budgets', view=scope) }}">This month</a>{% endif %}
+    </nav>
+    {{ scope_picker('budgets', scope) }}
+  </div>
+</div>
+{% if overall %}
+<div class="metrics">
+  <section class="tile featured"><span class="tile-icon">{{ icon('wallet') }}</span><h2>Left to spend</h2><p class="figure">{{ overall.left|money }}</p><small>{{ overall.spent|money }} of {{ overall.amount|money }} budgeted</small></section>
+  <section class="tile"><span class="tile-icon {{ 'critical' if overall.status == 'over' else 'orange' if overall.ahead else 'good' }}">{{ icon('chart') }}</span><h2>Pace</h2><p class="figure">{{ overall.percent }}% used</p><small>{% if overall.ahead %}Spending faster than the month is passing{% else %}On track for the month{% endif %}</small></section>
+  <section class="tile"><span class="tile-icon violet">{{ icon('tag') }}</span><h2>Not budgeted</h2><p class="figure">{{ unbudgeted|money }}</p><small>Spent in categories without a budget</small></section>
+</div>
+{% endif %}
+<section class="panel">
+  <div class="section-head"><h2>Category budgets</h2><small>{{ rows|length }} budget{{ 's' if rows|length != 1 }}</small></div>
+  {% for b in rows %}
+  <div class="budget-row">
+    <div class="section-head">
+      {{ catlink(b.category, month ~ "-01", None) }}
+      <span class="budget-figures">
+        {% if b.status == 'over' %}<span class="tag bad">{{ icon('alert') }} Over by {{ (-b.left)|money }}</span>
+        {% elif b.status == 'close' %}<span class="tag warn">{{ icon('alert') }} {{ b.left|money }} left</span>
+        {% elif b.ahead %}<span class="tag warn">Ahead of pace</span>
+        {% else %}<span class="tag ok">{{ icon('check') }} On track</span>{% endif %}
+        <strong class="amount">{{ b.spent|money }}</strong><small class="inline-small">of {{ b.amount|money }}</small>
+      </span>
+    </div>
+    {{ bar(b.spent, b.amount, 's-' ~ b.status) }}
+    <details class="budget-edit"><summary>Edit</summary>
+      <div class="inline wrap">
+        <form class="inline" method="post" action="{{ url_for('budgets', month=month) }}">{{ csrf() }}<input type="hidden" name="category" value="{{ b.category }}">
+          <label class="sr-only" for="b{{ loop.index }}">Monthly budget for {{ b.category }}</label>
+          <input id="b{{ loop.index }}" name="amount" inputmode="decimal" value="{{ '%.2f'|format(b.amount / 100) }}" required><button>Save</button></form>
+        <form method="post" action="{{ url_for('delete_budget') }}">{{ csrf() }}<input type="hidden" name="category" value="{{ b.category }}"><button class="quiet">Remove</button></form>
+      </div>
+    </details>
+  </div>
+  {% else %}<p class="muted">No budgets yet. Start with the suggestions below; they are based on what you actually spent over the last three months.</p>{% endfor %}
+</section>
+{% set quick = candidates|selectattr(1)|list %}
+{% if quick %}
+<section class="panel">
+  <h2>Suggested budgets</h2>
+  <p class="muted">Your average monthly spending over the last three months, rounded up.</p>
+  <div class="suggest-grid">
+    {% for c, amount, now in quick[:9] %}
+    <form class="suggest-card" method="post" action="{{ url_for('budgets', month=month) }}">{{ csrf() }}
+      <input type="hidden" name="category" value="{{ c }}"><input type="hidden" name="amount" value="{{ '%.2f'|format(amount / 100) }}">
+      {{ catlink(c) }}
+      <strong class="amount">{{ amount|money }}<small class="inline-small">/ month</small></strong>
+      <small>{{ now|money }} so far this month</small>
+      <button>{{ icon('plus') }} Add budget</button>
+    </form>
+    {% endfor %}
+  </div>
+</section>
+{% endif %}
+<section class="panel">
+  <h2>Add a budget</h2>
+  <form class="form-grid" method="post" action="{{ url_for('budgets', month=month) }}">{{ csrf() }}
+    <label>Category<select name="category">{% for c, amount, now in candidates %}<option value="{{ c }}">{{ c }}{% if amount %} (avg {{ amount|money }}){% endif %}</option>{% endfor %}</select></label>
+    <label>Monthly amount ($)<input name="amount" inputmode="decimal" required placeholder="500.00"></label>
+    <div><button class="primary">Set budget</button></div>
+  </form>
+</section>
+{% endblock %}

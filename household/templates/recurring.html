@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+{% from "charts.html" import catlink %}
+{% from "forms.html" import csrf %}
+{% from "icons.html" import icon %}
+{% block title %}Recurring charges{% endblock %}
+{% macro actions(r) %}
+  {% if r.state == 'tracked' %}<span class="tag ok">{{ icon('check') }} Tracked as bill</span>
+  {% elif r.bill_cadence %}<form method="post" action="{{ url_for('recurring_action', action='track') }}">{{ csrf() }}<input type="hidden" name="key" value="{{ r.key }}"><button>Track as bill</button></form>{% endif %}
+  {% if r.state != 'tracked' %}<form method="post" action="{{ url_for('recurring_action', action='dismiss') }}">{{ csrf() }}<input type="hidden" name="key" value="{{ r.key }}"><button class="quiet">Hide</button></form>{% endif %}
+{% endmacro %}
+{% block content %}
+<div class="page-head">
+  <div><p class="eyebrow">Found automatically from the last 13 months</p><h1>Recurring charges</h1></div>
+</div>
+<div class="metrics">
+  <section class="tile featured"><span class="tile-icon">{{ icon('sync') }}</span><h2>Per month</h2><p class="figure">{{ monthly|money }}</p><small>{{ active|length }} active recurring charge{{ 's' if active|length != 1 }}</small></section>
+  <section class="tile"><span class="tile-icon violet">{{ icon('calendar') }}</span><h2>Per year</h2><p class="figure">{{ yearly|money }}</p><small>At typical amounts</small></section>
+  <section class="tile"><span class="tile-icon orange">{{ icon('up') }}</span><h2>Price increases</h2><p class="figure">{{ active|selectattr('increase')|list|length }}</p><small>Latest charge higher than usual</small></section>
+</div>
+<section class="panel">
+  <h2>Active</h2>
+  {% if active %}
+  {% for r in active %}
+  <div class="recurring-row">
+    <div class="who-what"><strong>{{ r.name }}</strong>
+      <small>{{ catlink(r.category) }} · {{ r.account_name }} · {{ r.count }} charges · last {{ r.last_date }}</small>
+      {% if r.increase %}<small><span class="tag warn">{{ icon('up') }} Up from {{ r.increase[0]|money }} to {{ r.increase[1]|money }}</span></small>{% endif %}</div>
+    <div class="end"><strong class="amount">{{ r.typical|money }}</strong><small>{{ r.cadence }}{% if r.varies %} · varies{% endif %}</small></div>
+    <div class="end"><strong class="amount">{{ r.yearly|money }}</strong><small>per year · next {{ r.next_date }}</small></div>
+    <div class="inline row-actions">{{ actions(r) }}</div>
+  </div>
+  {% endfor %}
+  {% else %}<p class="muted">Nothing found yet. Recurring charges appear after a merchant has charged you on a regular schedule at least three times (or twice a year apart).</p>{% endif %}
+</section>
+{% if stopped %}
+<section class="panel">
+  <h2>Possibly cancelled</h2>
+  <p class="muted">These used to repeat but the last expected charge never came. Worth confirming they were really cancelled.</p>
+  {% for r in stopped %}
+  <div class="list-row"><div><strong>{{ r.name }}</strong><small>{{ r.cadence }} · {{ r.typical|money }} · last charged {{ r.last_date }}</small></div><div class="inline">{{ actions(r) }}</div></div>
+  {% endfor %}
+</section>
+{% endif %}
+{% if dismissed %}
+<section class="panel tools">
+  <details><summary>Hidden ({{ dismissed|length }})</summary>
+  {% for r in dismissed %}
+  <div class="list-row"><div><strong>{{ r.name }}</strong><small>{{ r.cadence }} · {{ r.typical|money }}</small></div>
+    <form method="post" action="{{ url_for('recurring_action', action='restore') }}">{{ csrf() }}<input type="hidden" name="key" value="{{ r.key }}"><button class="quiet">Show again</button></form></div>
+  {% endfor %}
+  </details>
+</section>
+{% endif %}
+{% endblock %}

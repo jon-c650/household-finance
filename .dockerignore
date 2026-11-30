@@ -1,0 +1,5 @@
+*
+!requirements.txt
+!household/
+!household/**
+household/**/__pycache__/

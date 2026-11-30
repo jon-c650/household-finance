@@ -1,0 +1,26 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "household-dev",
+      "runtimeExecutable": ".venv/bin/python",
+      "runtimeArgs": [
+        "scripts/dev.py"
+      ],
+      "port": 5050
+    },
+    {
+      "name": "household-scratch",
+      "runtimeExecutable": ".venv/bin/python",
+      "runtimeArgs": [
+        "scripts/dev.py",
+        "--name",
+        "scratch",
+        "--port",
+        "5051"
+      ],
+      "port": 5051,
+      "url": "http://127.0.0.1:5051"
+    }
+  ]
+}

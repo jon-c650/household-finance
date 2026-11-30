@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% from "forms.html" import csrf %}
+{% block title %}Home purchase planner{% endblock %}
+{% block content %}
+<div class="page-head"><h1>Home purchase planner</h1></div>
+{% if plans %}
+<section class="plan-grid">
+  {% for plan, result in plans %}
+  <article class="panel">
+    <h2>{{ plan.name }}</h2><p class="muted">{{ plan.price|money }} · {{ plan.years }} years · {{ plan.rate }}%</p>
+    <dl>
+      <div><dt>Monthly housing estimate</dt><dd>{{ result.housing|money }}</dd></div>
+      <div><dt>Cash to close</dt><dd>{{ result.cash|money }}</dd></div>
+      <div><dt>Cash remaining after closing</dt><dd>{{ result.remaining|money }}</dd></div>
+      <div><dt>Estimated total debt-to-income</dt><dd>{{ result.dti }}%</dd></div>
+    </dl>
+  </article>
+  {% endfor %}
+</section>
+{% endif %}
+<section class="panel">
+  <h2>Build a scenario</h2>
+  <p class="muted">Estimates use fixed-rate principal and interest plus your monthly housing costs. Include taxes, insurance, HOA dues and mortgage insurance where applicable.</p>
+  <form method="post" class="form-grid">{{ csrf() }}
+    <label class="wide">Scenario name<input name="name" maxlength="120" required placeholder="Target home"></label>
+    {% for key, text, default in [('price','Purchase price ($)',''),('down','Down payment ($)',''),('rate','Annual interest rate (%)',''),('years','Term (years)','30'),('closing','Closing costs ($)','0'),('extras','Other monthly housing costs ($)','0'),('income','Monthly gross household income ($)',''),('debts','Other monthly debt payments ($)','0'),('savings','Cash available ($)','')] %}
+    <label>{{ text }}<input name="{{ key }}" inputmode="{{ 'numeric' if key == 'years' else 'decimal' }}" value="{{ default }}" required></label>
+    {% endfor %}
+    <div class="wide"><button class="primary">Save scenario</button></div>
+  </form>
+</section>
+{% endblock %}

@@ -1,0 +1,42 @@
+{% macro donut_chart(segments, total, caption='spent', start=None, end=None) %}
+{% if segments %}
+<div class="donut-wrap">
+  <svg class="donut" viewBox="0 0 42 42" role="img" aria-label="Share of spending by category">
+    <circle class="track" cx="21" cy="21" r="15.9155"></circle>
+    {% for s in segments %}
+    <circle class="seg s{{ s.slot }}" cx="21" cy="21" r="15.9155" stroke-dasharray="{{ s.dash }}" stroke-dashoffset="{{ s.offset }}"><title>{{ s.name }}: {{ s.value|money }} ({{ '%.0f'|format(s.share) }}%)</title></circle>
+    {% endfor %}
+    <text class="donut-total" x="21" y="21.6">{{ total|short_money }}</text>
+    <text class="donut-label" x="21" y="25.4">{{ caption }}</text>
+  </svg>
+  <ul class="legend">
+    {% for s in segments %}
+    <li><span class="swatch c{{ s.slot }}"></span><span>{% if s.slot %}<a class="legend-link" href="{{ url_for('reports', category=s.name, start=start, end=end) }}">{{ s.name }}</a>{% else %}<details class="other-cats"><summary>{{ s.name }} ({{ s.members|length }})</summary>
+      <ul>{% for name, value in s.members %}<li><a class="legend-link" href="{{ url_for('reports', category=name, start=start, end=end) }}">{{ name }}</a><span class="amount">{{ value|money }}</span></li>{% endfor %}</ul></details>{% endif %}</span><span class="amount">{{ s.value|money }}</span><span class="share">{{ '%.0f'|format(s.share) }}%</span></li>
+    {% endfor %}
+  </ul>
+</div>
+{% endif %}
+{% endmacro %}
+
+{% macro bar(value, top, cls='') %}<div class="bar {{ cls }}"><span class="w{{ [[(value * 100 / (top or 1))|round|int, 100]|min, 0]|max }}"></span></div>{% endmacro %}
+
+{% macro column_chart(chart, label) %}
+<svg class="chart" viewBox="0 0 {{ chart.width }} {{ chart.height }}" role="img" aria-label="{{ label }}">
+  {% for t in chart.ticks %}
+  <line class="{{ 'axis' if loop.first else 'grid' }}" x1="{{ chart.left }}" x2="{{ chart.width }}" y1="{{ t.y }}" y2="{{ t.y }}"></line>
+  <text class="tick" x="{{ chart.left - 8 }}" y="{{ t.y + 4 }}">{{ t.value|short_money }}</text>
+  {% endfor %}
+  {% for b in chart.bars %}
+  <g>
+    <title>{{ b.label }}: {{ b.value|money }}</title>
+    <rect class="hit" x="{{ b.cx - 20 }}" y="0" width="40" height="{{ chart.base }}"></rect>
+    {% if b.h > 0 %}<path class="col" d="M{{ b.x }},{{ chart.base }} V{{ b.y + b.r }} q0,-{{ b.r }} {{ b.r }},-{{ b.r }} h{{ b.w - 2 * b.r }} q{{ b.r }},0 {{ b.r }},{{ b.r }} V{{ chart.base }} Z"></path>{% endif %}
+    {% if b.show %}<text class="xlabel" x="{{ b.cx }}" y="{{ chart.label_y }}">{{ b.label }}</text>{% endif %}
+  </g>
+  {% endfor %}
+</svg>
+{% endmacro %}
+
+{# A category label that opens every transaction in that category. Without dates it shows all time. #}
+{% macro catlink(name, start=None, end=None) %}<a class="cat c{{ name|cat }}" href="{{ url_for('reports', category=name, start=start, end=end, preset=None if start else 'all') }}" title="See every {{ name }} transaction">{{ name }}</a>{% endmacro %}

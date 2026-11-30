@@ -1,0 +1,40 @@
+{
+	admin off
+	auto_https disable_redirects
+	default_sni {$BIND_IP}
+	servers {
+		# Requests relayed by your reverse proxy carry the visitor's real address in
+		# X-Forwarded-For; only that proxy is believed. Without PROXY_IP nothing is.
+		trusted_proxies static {$PROXY_IP:127.0.0.1/32}
+		client_ip_headers X-Forwarded-For
+	}
+}
+http://{$APP_HOST}, http://{$BIND_IP} {
+	redir https://{host}{uri} 308
+}
+https://{$APP_HOST}, https://{$BIND_IP} {
+	tls internal
+	header Strict-Transport-Security "max-age=31536000"
+	reverse_proxy web:8000 {
+		header_up X-Forwarded-For {client_ip}
+	}
+}
+# The public name (PUBLIC_HOST) is accepted only when it arrives through the reverse
+# proxy (PROXY_IP), which handles the public certificate. Anyone else gets a 403.
+# The proxy may forward over http (port 80) or https (443); https keeps the LAN hop encrypted.
+http://{$PUBLIC_HOST:public.invalid} {
+	@direct not remote_ip {$PROXY_IP:127.0.0.1/32}
+	respond @direct "Use https://{$PUBLIC_HOST:public.invalid}" 403
+	reverse_proxy web:8000 {
+		header_up X-Forwarded-For {client_ip}
+	}
+}
+https://{$PUBLIC_HOST:public.invalid} {
+	tls internal
+	@direct not remote_ip {$PROXY_IP:127.0.0.1/32}
+	respond @direct "Use https://{$PUBLIC_HOST:public.invalid}" 403
+	header Strict-Transport-Security "max-age=31536000"
+	reverse_proxy web:8000 {
+		header_up X-Forwarded-For {client_ip}
+	}
+}

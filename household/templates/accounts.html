@@ -1,0 +1,44 @@
+{% extends "base.html" %}
+{% from "cardart.html" import account_mark %}
+{% from "forms.html" import csrf, scope_picker, choices, owner, bank_line %}
+{% from "icons.html" import icon %}
+{% block title %}Accounts{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div><p class="eyebrow">Net worth {{ net|money }}</p><h1>Accounts</h1></div>
+  {{ scope_picker('accounts_index', scope) }}
+</div>
+{% if groups %}
+<div class="account-groups">
+  {% for group in groups %}
+  <section class="panel">
+    <div class="section-head"><h2>{{ group.title }}</h2><span class="group-total {{ 'negative' if group.total < 0 }}">{{ group.total|money }}</span></div>
+    {% for account in group.accounts %}
+    <div class="account-row">
+      {{ account_mark(account) }}
+      <div><a class="strong" href="{{ url_for('account_page', account_id=account.id) }}">{{ account.name }}</a>
+        <small>{{ account.institution }} · {{ account.kind }} · {{ owners[account.owner] }} {% if account.synced %}<span class="tag info">{{ icon('sync') }} Synced</span>{% endif %}</small></div>
+      <div class="end"><strong class="amount {{ 'negative' if account.balance < 0 }}">{{ account.balance|money }}</strong>{{ bank_line(account) }}</div>
+    </div>
+    {% endfor %}
+  </section>
+  {% endfor %}
+</div>
+{% else %}
+<section class="panel"><h2>No accounts yet</h2><p class="muted">The fastest way to start is to <a href="{{ url_for('connections') }}">connect your banks</a>, which creates accounts for you. You can also add one by hand below.</p></section>
+{% endif %}
+<section id="new-account" class="panel">
+  <h2>Add an account by hand</h2>
+  <p class="muted">Use the balance at the end of the opening date. Enter balances owed as negative amounts. Import transactions after that date.</p>
+  <form class="form-grid" method="post" action="{{ url_for('add_account') }}">
+    {{ csrf() }}
+    <label>Account name<input name="name" maxlength="120" required placeholder="Household checking"></label>
+    <label>Institution{{ choices('institution', institutions) }}</label>
+    <label>Type{{ choices('kind', kinds) }}</label>
+    <label>Owner{{ owner(owners) }}</label>
+    <label>Opening balance ($)<input name="opening" inputmode="decimal" required value="0.00"></label>
+    <label>Opening date<input type="date" name="opened" max="{{ today }}" required></label>
+    <div class="wide"><button class="primary">Add account</button></div>
+  </form>
+</section>
+{% endblock %}

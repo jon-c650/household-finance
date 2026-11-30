@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% from "forms.html" import csrf, owner %}
+{% from "icons.html" import icon %}
+{% block title %}Snap a receipt{% endblock %}
+{% block content %}
+<section class="panel capture">
+  <h1>Snap a receipt</h1>
+  <p class="muted">{% if engine %}Take a photo and it will be read automatically{% if engine != 'Tesseract' %} by {{ engine }}{% endif %}: merchant, date, total, and category.{% else %}OCR is not configured on the server yet, so you will type the amount after the photo is saved.{% endif %}</p>
+  <form method="post" action="{{ url_for('receipts') }}" enctype="multipart/form-data" class="stack" data-autosubmit>
+    {{ csrf() }}
+    <label class="camera-button" for="camera">
+      {{ icon('camera') }}
+      <span>Take photo</span>
+      <input id="camera" class="sr-only" type="file" name="file" accept="image/*" capture="environment" required>
+    </label>
+    <img class="preview" alt="" hidden>
+    <label>Whose purchase?{{ owner(owners, g.user.slot) }}</label>
+    {% if benefits_open %}<label>FSA / HRA<select name="benefit"><option value="">Not for FSA or HRA</option>{% for b in benefits_open %}<option value="{{ b.id }}" {% if b.id == benefit_choice %}selected{% endif %}>{{ b.name }}</option>{% endfor %}</select></label>{% endif %}
+    {% if trips %}<label>Work trip<select name="report"><option value="">Not a work expense</option>{% for t in trips %}<option value="{{ t.id }}" {% if t.id == trip %}selected{% endif %}>{{ t.name }} ({{ t.starts }} to {{ t.ends }})</option>{% endfor %}</select></label>{% endif %}
+    <button class="primary" type="submit">Upload and read</button>
+    <p class="working muted" hidden role="status">Reading the receipt… this can take a few seconds.</p>
+  </form>
+  <p><a href="{{ url_for('receipts') }}">Upload from files instead</a></p>
+</section>
+{% endblock %}

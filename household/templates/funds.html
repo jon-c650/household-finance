@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% from "forms.html" import csrf %}
+{% from "icons.html" import icon %}
+{% block title %}Funds{% endblock %}
+{% block content %}
+<div class="page-head"><div><p class="eyebrow">Gifts, inheritances, bonuses and other money set aside for a purpose</p><h1>Funds</h1></div></div>
+<p class="muted">A fund tracks money that came from one place and what it paid for. Purchases paid from a fund, and the money arriving, stay out of your regular spending, budgets and cash flow, so a big gift-funded purchase doesn't make a normal month look bad. Reports can still include them.</p>
+{% for f in funds %}
+<a class="panel benefit-card" href="{{ url_for('fund_page', fund_id=f.id) }}">
+  <div class="section-head"><div><strong class="benefit-name">{{ f.name }}</strong><small>Since {{ f.since }}{% if f.notes %} · {{ f.notes }}{% endif %}</small></div></div>
+  <div class="benefit-stats">
+    <span><small>Received</small><strong class="amount inflow-text">{{ f.received|money }}</strong></span>
+    <span><small>Spent from it</small><strong class="amount">{{ f.spent|money }}</strong></span>
+    <span><small>Left</small><strong class="amount {{ 'negative' if f.left < 0 }}">{{ f.left|money }}</strong></span>
+  </div>
+  {% if f.received > 0 %}<div class="bar s-ok"><span class="w{{ [[(f.spent * 100 / f.received)|round|int, 100]|min, 0]|max }}"></span></div>{% endif %}
+</a>
+{% endfor %}
+<section class="panel">
+  <h2>Start a fund</h2>
+  <form class="form-grid" method="post">{{ csrf() }}
+    <label class="wide">Name<input name="name" maxlength="80" required placeholder="Gift from Mom and Dad"></label>
+    <label class="wide">The deposit it arrived in<select name="source"><option value="">Not in the list (enter the amount below)</option>
+      {% for d in deposits %}<option value="{{ d.id }}">{{ d.posted }} · {{ d.amount|money }} · {{ d.account_name }} · {{ d.memo|truncate(50, true, '…') }}</option>{% endfor %}</select></label>
+    <label>Amount ($, if not a deposit above)<input name="extra" inputmode="decimal" placeholder="25000.00"></label>
+    <label>Notes (optional)<input name="notes" maxlength="500" placeholder="For the house repairs"></label>
+    <label class="check wide"><input type="checkbox" name="label_gift" value="1" checked> Categorize the deposit as <strong>Gift received</strong></label>
+    <div class="wide"><button class="primary">{{ icon('plus') }} Start fund</button></div>
+  </form>
+  <p class="muted small-note">Deposits of $500 or more from the last year are listed, largest first. Moves between your own accounts (like checking to savings) don't need to be added; they're already ignored.</p>
+</section>
+{% endblock %}

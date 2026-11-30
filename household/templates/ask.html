@@ -1,0 +1,86 @@
+{% extends "base.html" %}
+{% from "icons.html" import icon %}
+{% from "charts.html" import bar, catlink %}
+{% from "ask_box.html" import ask_box %}
+{% block title %}Ask{% endblock %}
+{% block content %}
+<div class="page-head"><div><p class="eyebrow">{% if ai_name %}Answered from your own transactions; {{ ai_name }} only reads the question{% else %}Needs an AI service{% endif %}</p><h1>Ask about your money</h1></div></div>
+{{ ask_box(question, not question) }}
+<p class="working muted ask-working" hidden role="status">{{ icon('sparkle') }} Working it out…</p>
+
+{% if error %}<p class="notice error">{{ icon('alert') }}<span>{{ error }}</span></p>{% endif %}
+
+{% if answer %}
+{% set s = answer.spec %}
+<section class="panel answer">
+  <p class="answer-headline">{{ answer.headline }}</p>
+  {% if s.intent == 'compare' %}
+  <div class="compare-figures">
+    <div><small>{{ answer.period }}</small><strong class="amount">{{ answer.total|money }}</strong></div>
+    <div><small>{{ answer.before_period }}</small><strong class="amount">{{ answer.before_total|money }}</strong></div>
+    <div><small>Change</small><strong class="amount {{ 'negative' if answer.change > 0 and s.measure == 'spending' else 'inflow-text' if answer.change < 0 and s.measure == 'spending' else '' }}">{{ '+' if answer.change > 0 }}{{ answer.change|money }}</strong></div>
+  </div>
+  {% elif answer.per_month %}<p class="muted">About {{ answer.per_month|money }} a month.</p>{% endif %}
+  <div class="understood">
+    <small>How I read it:</small>
+    <span class="tag">{{ {'total':'Total','breakdown':'Breakdown by ' ~ s.group_by,'transactions':'List of transactions','largest':'Largest ' ~ s.limit,'compare':'Comparison'}[s.intent] }}</span>
+    <span class="tag">{{ 'Income' if s.measure == 'income' else 'Spending' }}</span>
+    <span class="tag">{{ icon('calendar') }} {{ answer.period }}{% if s.compare %} vs {{ answer.before_period }}{% endif %}</span>
+    {% for c in s.categories %}<span class="tag">{{ c }}</span>{% endfor %}
+    {% if s.merchant %}<span class="tag">“{{ s.merchant }}”</span>{% endif %}
+    {% if s.account %}<span class="tag">{{ s.account }}</span>{% endif %}
+    {% if s.owner != 'all' %}<span class="tag">{{ answer.who if s.owner == 'spouse' else 'Your accounts' }}</span>{% endif %}
+  </div>
+  <a class="button-link" href="{{ answer.report_url }}">{{ icon('chart') }} Open in Reports</a>
+</section>
+
+{% if answer.groups %}
+<section class="panel">
+  {% if s.intent == 'compare' %}
+  <h2>What changed</h2>
+  {% for d in answer.groups %}
+  <div class="list-row"><span>{{ catlink(d.name, s.start, s.end) if s.measure == 'spending' else d.name }}</span>
+    <span><small class="inline-small">{{ d.then|money }} → {{ d.now|money }}</small> <strong class="amount {{ 'negative' if d.change > 0 and s.measure == 'spending' else 'inflow-text' if d.change < 0 and s.measure == 'spending' else '' }}">{{ '+' if d.change > 0 }}{{ d.change|money }}</strong></span></div>
+  {% endfor %}
+  {% else %}
+  {% set top = answer.groups[0].total if answer.groups else 1 %}
+  <h2>{{ 'By ' ~ s.group_by if s.intent == 'breakdown' else 'Biggest parts' }}</h2>
+  {% for b in answer.groups %}
+  <div class="spend-row">
+    <div class="section-head"><span>{% if s.group_by == 'category' %}{{ catlink(b.name, s.start, s.end) }}{% else %}{{ b.name }}{% endif %} <small class="inline-small">{{ b.count }} item{{ 's' if b.count != 1 }}</small></span><strong class="amount">{{ b.total|money }}</strong></div>
+    {{ bar(b.total, [top, 1]|max, ('c' ~ (b.name|cat)) if s.group_by == 'category' else 'b-brand') }}
+  </div>
+  {% endfor %}
+  {% endif %}
+</section>
+{% endif %}
+
+{% if answer.rows %}
+<section class="panel">
+  <h2>{{ 'Largest' if s.intent == 'largest' else 'Transactions' }}</h2>
+  {% for r in answer.rows %}
+  <div class="transaction-row">
+    <span class="flow-mark {{ 'inflow' if s.measure == 'income' else 'outflow' }}">{{ icon('down' if s.measure == 'income' else 'up') }}</span>
+    <div class="transaction-description">{% if r.account %}<a href="{{ url_for('account_page', account_id=r.account) }}">{{ r.name }}</a>{% else %}<strong>{{ r.name }}</strong>{% endif %}<small>{{ catlink(r.category) }} · {{ r.account_name }}{% if r.memo != r.name %} · {{ r.memo }}{% endif %}</small></div>
+    <div class="end"><strong class="amount">{{ r.value|money }}</strong><small>{{ r.posted }}</small></div>
+  </div>
+  {% endfor %}
+  {% if s.intent == 'transactions' and answer.count > answer.rows|length %}<p class="muted small-note">Showing {{ answer.rows|length }} of {{ answer.count }}. <a href="{{ answer.report_url }}">See all in Reports</a>.</p>{% endif %}
+</section>
+{% endif %}
+{% endif %}
+
+{% if not answer %}
+<section class="panel">
+  <h2>Try asking</h2>
+  <div class="ask-examples">{% for e in examples %}<a class="ask-chip" href="{{ url_for('ask', q=e) }}">{{ e }}</a>{% endfor %}</div>
+</section>
+{% endif %}
+{% if recent %}
+<section class="panel">
+  <h2>Recent questions</h2>
+  <div class="ask-examples">{% for q in recent %}<a class="ask-chip" href="{{ url_for('ask', q=q) }}">{{ q }}</a>{% endfor %}</div>
+</section>
+{% endif %}
+<p class="muted small-note">The AI turns your question into filters (dates, categories, store). Every amount comes straight from your ledger, and “Open in Reports” shows exactly which transactions were counted.</p>
+{% endblock %}

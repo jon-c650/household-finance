@@ -1,0 +1,16 @@
+.env
+.env.*
+!.env.example
+.venv/
+__pycache__/
+*.pyc
+*.sqlite3
+backups/
+.DS_Store
+
+/household-root.crt
+/household-backup-key.txt
+dev/
+
+# Session notes about this household's own setup: kept local, never published
+HANDOFF.md

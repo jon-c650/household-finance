@@ -1,0 +1,46 @@
+{% macro csrf() %}<input type="hidden" name="csrf" value="{{ session.csrf }}">{% endmacro %}
+
+{% macro scope_picker(endpoint, scope) %}{% if g.user and g.user.slot %}
+<nav class="segmented" aria-label="Account ownership">
+  {% for key, text in [('all','Combined'),('mine','My accounts'),('spouse','Spouse’s accounts')] %}
+  <a href="{{ url_for(endpoint, view=key) }}" {% if scope == key %}aria-current="true"{% endif %}>{{ text }}</a>
+  {% endfor %}
+</nav>
+{% endif %}{% endmacro %}
+
+{% macro choices(name, options, selected=None) %}
+<select name="{{ name }}">
+{% for value in options %}<option {% if value == selected %}selected{% endif %}>{{ value }}</option>{% endfor %}
+</select>
+{% endmacro %}
+
+{% macro owner(owners, selected=0) %}
+<select name="owner">
+{% for key, name in owners.items() %}<option value="{{ key }}" {% if key == selected %}selected{% endif %}>{{ name }}</option>{% endfor %}
+</select>
+{% endmacro %}
+
+{% macro csv_fields(orders=false) %}
+<label class="wide">CSV export<input type="file" name="file" accept=".csv,text/csv" required></label>
+<p class="muted wide">Match these fields to the exact column names in your file.</p>
+<label>{{ 'Order date' if orders else 'Transaction date' }} header<input name="date" value="{{ 'Order Date' if orders else 'Date' }}" required></label>
+<label>Description header<input name="memo" value="Description" required></label>
+<label>{{ 'Total' if orders else 'Amount or debit' }} header<input name="amount" value="{{ 'Total' if orders else 'Amount' }}" required></label>
+<label>{{ 'Order ID' if orders else 'Transaction ID header (optional)' }}{% if orders %} header{% endif %}
+<input name="reference" {% if orders %}value="Order ID" required{% endif %}></label>
+{% if not orders %}
+<label>Amount format<select name="mode"><option value="signed">Signed · outflows negative</option><option value="invert">Reverse signs · outflows positive</option><option value="split">Separate debit and credit columns</option></select></label>
+<label>Credit header (for separate columns)<input name="credit" placeholder="Credit"></label>
+{% endif %}
+{% endmacro %}
+
+{% macro pagination(endpoint, page, more, args) %}
+{% if page > 1 or more %}
+<nav class="pagination" aria-label="Pages">
+  {% if page > 1 %}<a href="{{ url_for(endpoint, page=page-1, **args) }}">Previous</a>{% endif %}
+  <span>Page {{ page }}</span>
+  {% if more %}<a href="{{ url_for(endpoint, page=page+1, **args) }}">Next</a>{% endif %}
+</nav>
+{% endif %}
+{% endmacro %}
+{% macro bank_line(account) %}{% set bank = account.bank %}{% if bank %}{% if bank.show_available and (bank.available != account.balance or bank.pending_count) %}<small class="bank-line">{{ bank.available|money }} available at bank</small>{% elif bank.credit is not none %}<small class="bank-line">{{ bank.credit|money }} credit available{% if bank.pending_count %} · {{ bank.pending_count }} pending{% endif %}</small>{% elif not bank.show_available and bank.pending_count %}<small class="bank-line">{{ bank.pending_count }} pending · {{ bank.pending_total|money }}</small>{% endif %}{% endif %}{% endmacro %}

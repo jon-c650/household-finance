@@ -1,0 +1,4365 @@
+import csv
+import hashlib
+import hmac
+import io
+import json
+import os
+import re
+import secrets
+import sqlite3
+import time
+import urllib.parse
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+from pathlib import Path
+from uuid import uuid4
+
+import click
+import psycopg
+import pyotp
+import qrcode
+from cryptography.fernet import Fernet
+from flask import (Flask, abort, flash, g, redirect, render_template, request,
+                   send_file, session, url_for)
+from psycopg.rows import dict_row
+from qrcode.image.svg import SvgPathImage
+from werkzeug.middleware.proxy_fix import ProxyFix
+from werkzeug.security import check_password_hash, generate_password_hash
+
+from . import ai as ai_helpers
+from . import receipts as receipt_ocr
+from . import simplefin
+from . import statements as statement_pdf
+from . import mailer
+from . import websearch
+from .finance import (ASSET_KINDS, CATEGORIES, DEBTS, ESSENTIAL, INSTITUTIONS, KIND_GROUPS, KINDS, MAX_FILE, MONTHS_PER,
+                      NON_SPENDING, SAVINGS_KINDS, allocate, goal_progress, savings_plan,
+                      budget_status, category_slot, cents, columns, day, detect_recurring, donut, flow_ratio, guess_category,
+                      merchant_aliases, merchant_key, paired_columns, rule_pattern, import_rows, keyed_rows, label, next_due, parse_ofx,
+                      plan_values, preset_range, scenario)
+
+
+def create_app(config=None):
+    app = Flask(__name__)
+    app.config.update(
+        SECRET_KEY=os.environ.get("APP_SECRET"),
+        MFA_KEY=os.environ.get("MFA_KEY"),
+        DATABASE_URL=os.environ.get("DATABASE_URL"),
+        TRUSTED_HOSTS=[host for host in (os.environ.get("APP_HOST", "localhost"), os.environ.get("BIND_IP"),
+                                         *os.environ.get("PUBLIC_HOST", "").split(",")) if host and host.strip()],
+        SESSION_COOKIE_NAME="__Host-household",
+        SESSION_COOKIE_SECURE=True,
+        SESSION_COOKIE_HTTPONLY=True,
+        SESSION_COOKIE_SAMESITE="Strict",
+        PERMANENT_SESSION_LIFETIME=timedelta(hours=8),
+        SESSION_REFRESH_EACH_REQUEST=False,
+        MAX_CONTENT_LENGTH=receipt_ocr.MAX_RECEIPT + 65536,
+        # Werkzeug also applies this to its read buffer while a file streams in, so it must be well above
+        # the 64 KB chunk size or binary uploads (PDFs, photos) are refused as too large.
+        MAX_FORM_MEMORY_SIZE=500_000,
+        MAX_FORM_PARTS=32,
+    )
+    app.config.update(config or {})
+    if not app.config["SECRET_KEY"] or len(app.config["SECRET_KEY"]) < 32:
+        raise RuntimeError("APP_SECRET must be a random secret of at least 32 characters.")
+    if not app.config["DATABASE_URL"] and not app.config.get("SQLITE_PATH"):
+        raise RuntimeError("Configure DATABASE_URL or an explicit local development database.")
+    cipher = Fernet(app.config["MFA_KEY"].encode())
+    password_method = "pbkdf2:sha256:1000000"
+    dummy_hash = generate_password_hash(secrets.token_hex(32), method=password_method)
+    if not app.config.get("SQLITE_PATH"):
+        app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1)
+
+    def db():
+        if "db" not in g:
+            if app.config.get("SQLITE_PATH"):
+                conn = sqlite3.connect(app.config["SQLITE_PATH"])
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA foreign_keys = ON")
+            else:
+                conn = psycopg.connect(app.config["DATABASE_URL"], row_factory=dict_row, connect_timeout=5)
+            g.db = conn
+        return g.db
+
+    def sql(query, params=()):
+        conn = db()
+        return conn.execute(query if isinstance(conn, sqlite3.Connection) else query.replace("?", "%s"), params)
+
+    @app.teardown_appcontext
+    def close_db(error):
+        conn = g.pop("db", None)
+        if conn is not None:
+            conn.close()
+
+    @app.cli.command("init-db")
+    def init_db():
+        schema = Path(__file__).with_name("schema.sql").read_text()
+        with db().transaction() if not isinstance(db(), sqlite3.Connection) else db():
+            for statement in schema.split(";"):
+                if statement.strip():
+                    sql(statement)
+            # One-time move of the original two spouse logins into the users table, as admins.
+            sql("""INSERT INTO app_user (id, username, name, password, secret, last_step, version, role, slot,
+                                         active, must_change, created)
+                   SELECT 'household-' || slot, username, name, password, secret, last_step, version, 'admin', slot,
+                          1, 0, ? FROM spouse
+                   WHERE slot NOT IN (SELECT slot FROM app_user WHERE slot IS NOT NULL)
+                   AND username NOT IN (SELECT username FROM app_user)""", (datetime.now(timezone.utc).isoformat(),))
+
+    USERNAME = r"[a-z0-9._-]{3,40}"
+
+    def password_problem(password):
+        if not 12 <= len(password) <= 256:
+            return "Use a password of 12–256 characters."
+        return None
+
+    def hash_password(password):
+        return generate_password_hash(password, method=password_method)
+
+    @app.cli.command("set-user")
+    @click.argument("slot", type=click.IntRange(1, 2))
+    @click.argument("username")
+    @click.argument("name")
+    @click.password_option()
+    def set_user(slot, username, name, password):
+        """Create or reset one of the two household members (an admin) from the server console."""
+        if not re.fullmatch(USERNAME, username) or password_problem(password):
+            raise click.ClickException("Use a lowercase username (3–40 characters) and a password of 12–256 characters.")
+        try:
+            name = label(name)
+            existing = sql("SELECT id FROM app_user WHERE slot=?", (slot,)).fetchone()
+            if existing:
+                sql("""UPDATE app_user SET username=?, name=?, password=?, version=version+1, active=1,
+                       must_change=0, role='admin' WHERE id=?""", (username, name, hash_password(password), existing["id"]))
+            else:
+                sql("""INSERT INTO app_user (id, username, name, password, role, slot, created)
+                       VALUES (?, ?, ?, ?, 'admin', ?, ?)""",
+                    (uuid4().hex, username, name, hash_password(password), slot, datetime.now(timezone.utc).isoformat()))
+            db().commit()
+        except (ValueError, psycopg.IntegrityError, sqlite3.IntegrityError) as exc:
+            raise click.ClickException("Check the display name and choose a unique username.") from exc
+        click.echo("Login saved. Existing sessions were revoked. Existing MFA is retained.")
+
+    @app.cli.command("set-admin")
+    @click.argument("username")
+    @click.argument("name")
+    @click.password_option()
+    def set_admin(username, name, password):
+        """Recovery: create an admin, or make an existing user an active admin with a new password."""
+        if not re.fullmatch(USERNAME, username) or password_problem(password):
+            raise click.ClickException("Use a lowercase username (3–40 characters) and a password of 12–256 characters.")
+        name = label(name)
+        if sql("""UPDATE app_user SET name=?, password=?, role='admin', active=1, must_change=0, version=version+1
+                  WHERE username=?""", (name, hash_password(password), username)).rowcount == 0:
+            sql("INSERT INTO app_user (id, username, name, password, role, created) VALUES (?, ?, ?, ?, 'admin', ?)",
+                (uuid4().hex, username, name, hash_password(password), datetime.now(timezone.utc).isoformat()))
+        db().commit()
+        click.echo("Admin saved. Existing sessions for this user were revoked.")
+
+    @app.cli.command("reset-mfa")
+    @click.argument("who")
+    @click.confirmation_option(prompt="Reset this user's authenticator and revoke their sessions?")
+    def reset_mfa(who):
+        """Reset an authenticator by household slot (1 or 2) or username."""
+        column = "slot" if who in ("1", "2") else "username"
+        if not sql(f"UPDATE app_user SET secret=NULL,last_step=-1,version=version+1 WHERE {column}=?",
+                   (int(who) if column == "slot" else who,)).rowcount:
+            raise click.ClickException("No such user.")
+        db().commit()
+        click.echo("Authenticator reset. The user must sign in and enroll again.")
+
+    def audit(action, detail, account=None, actor=None):
+        sql("INSERT INTO audit VALUES (?, ?, ?, ?, ?, ?)",
+            (uuid4().hex, datetime.now(timezone.utc).isoformat(), actor or g.user["username"],
+             account, action, detail))
+
+    @app.errorhandler(413)
+    def too_large(_error):
+        limit = (statement_pdf.MAX_STATEMENT if request.endpoint == "statement_upload" else receipt_ocr.MAX_RECEIPT)
+        flash(f"That file is too large to upload (the limit is {limit // 1_000_000} MB).", "error")
+        back = request.referrer or ""
+        same_site = urllib.parse.urlsplit(back).netloc == request.host
+        return redirect(back if same_site else url_for("dashboard"))
+
+    @app.before_request
+    def guard():
+        if request.endpoint in {None, "static", "health", "manifest", "service_worker"}:
+            return
+        if request.endpoint == "statement_upload":  # statements can be much larger than receipt photos
+            request.max_content_length = statement_pdf.MAX_STATEMENT + 65536
+        if request.method == "POST":
+            expected = session.get("csrf", "")
+            candidate = request.form.get("csrf", "")
+            if not expected or not candidate.isascii() or not hmac.compare_digest(expected, candidate):
+                abort(400, "The form expired. Reload and try again.")
+        session.setdefault("csrf", secrets.token_urlsafe(32))
+        g.user = None
+        if "uid" in session:
+            g.user = sql("SELECT * FROM app_user WHERE id=?", (session["uid"],)).fetchone()
+            if (not g.user or not g.user["active"] or g.user["version"] != session.get("version")
+                    or (session.get("verified") and time.time() - session.get("verified_at", 0) > 8 * 3600)):
+                session.clear()
+                return redirect(url_for("login"))
+        elif "slot" in session:  # a session from before user management: sign in again
+            session.clear()
+            return redirect(url_for("login"))
+        if request.endpoint not in {"login", "mfa", "mfa_qr", "logout"} and (
+                not g.user or not session.get("verified") or not g.user["secret"]):
+            return redirect(url_for("mfa" if g.user else "login"))
+        if g.user and session.get("verified"):
+            open_to_all = {"my_account", "logout", "mfa", "mfa_qr", "login"}
+            if g.user["must_change"] and request.endpoint not in open_to_all:
+                return redirect(url_for("my_account"))
+            if g.user["role"] == "viewer" and request.method == "POST" and request.endpoint not in open_to_all:
+                abort(403, "Your account is view-only. Ask an admin for edit access.")
+            if request.endpoint.startswith("admin_"):
+                if g.user["role"] != "admin":
+                    abort(403, "Only admins can manage users.")
+                if request.endpoint != "admin_verify" and session.get("admin_until", 0) < time.time():
+                    return redirect(url_for("admin_verify"))
+
+    @app.after_request
+    def headers(response):
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'none'; style-src 'self'; img-src 'self' blob:; script-src 'self'; "
+            "manifest-src 'self'; worker-src 'self'; connect-src 'self'; form-action 'self'; "
+            "base-uri 'none'; frame-ancestors 'none'")
+        return response
+
+    @app.get("/health")
+    def health():
+        sql("SELECT id FROM app_user LIMIT 1")
+        return "ok\n"
+
+    def rate_limit(identity, cap):
+        bucket = int(time.time()) // 300
+        row = sql("""INSERT INTO throttle VALUES (?, ?, 1)
+                     ON CONFLICT (identity) DO UPDATE SET attempts=CASE
+                     WHEN throttle.bucket=excluded.bucket THEN throttle.attempts+1 ELSE 1 END,
+                     bucket=excluded.bucket RETURNING attempts""", (identity, bucket)).fetchone()
+        sql("DELETE FROM throttle WHERE bucket < ?", (bucket - 12,))
+        db().commit()
+        if row["attempts"] > cap:
+            abort(429, "Too many attempts. Try again in five minutes.")
+
+    @app.route("/login", methods=["GET", "POST"])
+    def login():
+        if request.method == "POST":
+            rate_limit("login:" + (request.remote_addr or "local"), 15)
+            username = request.form.get("username", "").strip().lower()[:40]
+            # Also cap attempts per username, so guesses spread over many addresses still stop.
+            rate_limit("login-user:" + username, 30)
+            password = request.form.get("password", "")
+            user = sql("SELECT * FROM app_user WHERE username=?", (username,)).fetchone()
+            if (len(password) <= 256 and check_password_hash(user["password"] if user else dummy_hash, password)
+                    and user and user["active"]):
+                session.clear()
+                session.update(uid=user["id"], version=user["version"], started=int(time.time()))
+                session.permanent = True
+                return redirect(url_for("mfa"))
+            flash("Username or password did not match.", "error")
+        return render_template("auth.html", mode="login")
+
+    def enrollment():
+        if not g.user or time.time() - session.get("started", 0) > 600:
+            session.clear()
+            return None
+        return g.user
+
+    def pending_secret():
+        # Bind enrollment to this password-authenticated session without putting the seed in plaintext in a cookie.
+        if "pending" not in session:
+            session["pending"] = cipher.encrypt(pyotp.random_base32().encode()).decode()
+        return cipher.decrypt(session["pending"].encode()).decode()
+
+    @app.get("/mfa/qr")
+    def mfa_qr():
+        user = enrollment()
+        if not user or user["secret"]:
+            abort(404)
+        uri = pyotp.TOTP(pending_secret()).provisioning_uri(name=user["username"], issuer_name="Household Finance")
+        svg = qrcode.make(uri, image_factory=SvgPathImage)
+        content = io.BytesIO()
+        svg.save(content)
+        content.seek(0)
+        return send_file(content, mimetype="image/svg+xml")
+
+    @app.route("/mfa", methods=["GET", "POST"])
+    def mfa():
+        if session.get("verified") and g.user and g.user["secret"]:
+            return redirect(url_for("dashboard"))
+        user = enrollment()
+        if not user:
+            return redirect(url_for("login"))
+        seed = cipher.decrypt(user["secret"].encode()).decode() if user["secret"] else pending_secret()
+        if request.method == "POST":
+            rate_limit(f"mfa:{user['id']}", 10)
+            code = request.form.get("code", "")
+            if re.fullmatch(r"[0-9]{6}", code):
+                current = int(time.time()) // 30
+                totp = pyotp.TOTP(seed)
+                for step in (current, current - 1, current + 1):
+                    if not hmac.compare_digest(totp.at(step * 30), code):
+                        continue
+                    updated = sql("""UPDATE app_user SET secret=?, last_step=?, last_login=? WHERE id=? AND version=?
+                                     AND last_step<? AND COALESCE(secret,'')=?""",
+                                  (user["secret"] or session["pending"], step, datetime.now().astimezone().isoformat(),
+                                   user["id"], user["version"], step, user["secret"] or ""))
+                    if updated.rowcount:
+                        audit("Sign-in", "Authenticator verified")
+                        db().commit()
+                        session.pop("pending", None)
+                        session.pop("started", None)
+                        session["verified"] = True
+                        session["verified_at"] = int(time.time())
+                        session["csrf"] = secrets.token_urlsafe(32)
+                        return redirect(url_for("dashboard"))
+                    break
+            flash("Enter a current authenticator code that has not been used.", "error")
+        return render_template("auth.html", mode="mfa", seed=None if user["secret"] else seed)
+
+    @app.post("/logout")
+    def logout():
+        session.clear()
+        return redirect(url_for("login"))
+
+    @app.template_filter("money")
+    def money(value):
+        value = Decimal(value) / 100
+        return f"-${-value:,.2f}" if value < 0 else f"${value:,.2f}"
+
+    @app.template_filter("short_money")
+    def short_money(value):
+        value = Decimal(value) / 100
+        if abs(value) >= 1000:
+            return f"${value / 1000:,.1f}k".replace(".0k", "k")
+        return f"${value:,.0f}"
+
+    app.jinja_env.filters["cat"] = category_slot
+
+    def get_account(account_id):
+        account = sql("SELECT * FROM account WHERE id=?", (account_id,)).fetchone()
+        if not account:
+            abort(404)
+        return account
+
+    def balance(account, ending):
+        delta = sql("SELECT COALESCE(SUM(amount),0) AS total FROM entry LEFT JOIN excluded_entry ON entry.id=excluded_entry.entry WHERE account=? AND posted<=? AND excluded_entry.entry IS NULL",
+                    (account["id"], ending)).fetchone()["total"]
+        return account["opening"] + delta
+
+    def bank_view(account, current):
+        """What the bank last said beyond posted transactions: its available balance (for cash
+        accounts), remaining credit (for credit cards) and pending items. ``current`` is the
+        account's recorded balance."""
+        row = sql("SELECT * FROM bank_available WHERE account=?", (account["id"],)).fetchone()
+        limit = sql("SELECT amount FROM credit_limit WHERE account=?", (account["id"],)).fetchone()
+        if not row and not limit:
+            return None
+        view = dict(row) if row else dict(available=None, pending_total=0, pending_count=0, as_of=None)
+        view["show_available"] = view["available"] is not None and account["kind"] not in DEBTS
+        view["limit"] = limit["amount"] if limit else None
+        view["credit"] = view["credit_source"] = None
+        if account["kind"] == "Credit card":
+            # Banks report a card's remaining credit with either sign. Some (Synchrony) always send 0,
+            # which means "not reported", so the card's limit is used instead when it's known.
+            if view["available"]:
+                view["credit"], view["credit_source"] = abs(view["available"]), "bank"
+            elif view["limit"] is not None:
+                view["credit"] = max(0, view["limit"] + current + view["pending_total"])
+                view["credit_source"] = "limit"
+        return view
+
+    CARD_COLORS = {"navy": "Navy", "black": "Black", "charcoal": "Charcoal", "blue": "Blue", "teal": "Teal",
+                   "green": "Green", "red": "Red", "maroon": "Maroon", "orange": "Orange", "purple": "Purple",
+                   "gold": "Gold", "silver": "Silver"}
+    CARD_NETWORKS = ("", "Visa", "Mastercard", "American Express", "Discover", "Store card")
+
+    def guess_network(text):
+        words = text.casefold()
+        for network, hints in (("Visa", ("visa",)), ("Mastercard", ("mastercard", "master card")),
+                               ("American Express", ("american express", "amex")), ("Discover", ("discover",))):
+            if any(h in words for h in hints):
+                return network
+        return ""
+
+    def attach_card_styles(accounts):
+        """Give each credit card in ``accounts`` its look: an uploaded picture or a colored card face."""
+        cards = [a for a in accounts if a["kind"] == "Credit card"]
+        if not cards:
+            return accounts
+        marks = ",".join("?" * len(cards))
+        rows = {r["account"]: r for r in sql(f"""SELECT account, color, network, last4, mime, updated FROM card_style
+                                                 WHERE account IN ({marks})""", [a["id"] for a in cards])}
+        names = {r["account"]: r["remote_name"] for r in sql(f"""SELECT account, remote_name FROM bank_link
+                                                                 WHERE account IN ({marks})""", [a["id"] for a in cards])}
+        for a in cards:
+            row = rows.get(a["id"])
+            digits = re.search(r"(\d{4})\)?\s*$", a["name"]) or re.search(r"(\d{4})\)?\s*$", names.get(a["id"]) or "")
+            network = row["network"] if row and row["network"] else guess_network(f"{a['name']} {names.get(a['id']) or ''}")
+            a["style"] = dict(color=row["color"] if row else "navy", network=network,
+                              last4=(row["last4"] if row and row["last4"] else (digits.group(1) if digits else "")),
+                              has_image=bool(row and row["mime"]), version=(row["updated"][:19] if row else ""))
+        return accounts
+
+    def owner_labels():
+        labels = {0: "Joint", 1: "Spouse 1", 2: "Spouse 2"}
+        labels.update({row["slot"]: row["name"] for row in sql("SELECT slot,name FROM app_user WHERE slot IS NOT NULL")})
+        return labels
+
+    def requested_scope():
+        scope = request.args.get("view", "all")
+        if not (g.get("user") and g.user["slot"]):
+            return "all"  # only the two household members own accounts
+        return scope if scope in {"all", "mine", "spouse"} else "all"
+
+    def scope_clause():
+        scope = requested_scope()
+        if scope == "all":
+            return "", ()
+        owner = g.user["slot"] if scope == "mine" else 3 - g.user["slot"]
+        return " WHERE owner=?", (owner,)
+
+    def show(template, **kwargs):
+        return render_template(template, owners=owner_labels(), today=date.today().isoformat(),
+                               scope=requested_scope(), **kwargs)
+
+    def mutation(callback, endpoint, **values):
+        try:
+            callback()
+            db().commit()
+        except ValueError as exc:
+            db().rollback()
+            flash(str(exc), "error")
+        return redirect(url_for(endpoint, **values))
+
+    @app.get("/")
+    def dashboard():
+        clause, params = scope_clause()
+        accounts = attach_card_styles([dict(row) for row in sql("SELECT * FROM account" + clause + " ORDER BY name", params)])
+        today = date.today().isoformat()
+        month = today[:7] + "-01"
+        for account in accounts:
+            account["balance"] = balance(account, today) if account["opened"] <= today else 0
+            account["bank"] = bank_view(account, account["balance"])
+            account["last_import"] = sql("""SELECT happened,detail,action FROM audit WHERE account=?
+                                            AND action IN ('CSV import','OFX import','Bank sync')
+                                            ORDER BY happened DESC LIMIT 1""", (account["id"],)).fetchone()
+            account["latest_entry"] = sql("SELECT MAX(posted) AS posted FROM entry WHERE account=?",
+                                          (account["id"],)).fetchone()["posted"]
+        totals = {}
+        for row in activity_rows(month, today, owner=params[0] if params else None):
+            if row["category"] != "Transfer":
+                totals[row["category"]] = totals.get(row["category"], 0) + row["amount"]
+        monthly = [{"category": k, "total": v} for k, v in sorted(totals.items(), key=lambda kv: (kv[1], kv[0]))]
+        bills = list(sql("""SELECT bill.*, account.name AS account_name FROM bill JOIN account ON bill.account=account.id
+                            WHERE active=1 AND due<=? """ + ("AND owner=? " if params else "") +
+                         "ORDER BY due LIMIT 8", ((date.today() + timedelta(days=30)).isoformat(), *params)))
+        recent = list(sql("""SELECT entry.*, account.name AS account_name FROM entry
+                             JOIN account ON entry.account=account.id
+                             LEFT JOIN excluded_entry ON entry.id=excluded_entry.entry
+                             WHERE excluded_entry.entry IS NULL AND posted<=? """
+                          + ("AND owner=? " if params else "") +
+                          "ORDER BY posted DESC,entry.id LIMIT 8", (today, *params)))
+        spending = [row for row in monthly if row["total"] < 0]
+        spend_max = max((-row["total"] for row in spending), default=1)
+        income = sum(row["total"] for row in monthly if row["category"] == "Income")
+        first, last = month_range()
+        budget_list, _, _ = budget_rows(first, last, owner=params[0] if params else None)
+        flow_start = first
+        for _ in range(5):
+            flow_start = (flow_start - timedelta(days=1)).replace(day=1)
+        flow_rows, flow_totals, _, _ = monthly_flow(flow_start.isoformat(), today, owner=params[0] if params else None)
+        flow_chart = paired_columns([(r["short"], r["income"], r["spending"]) for r in flow_rows], height=180)
+        return show("dashboard.html", accounts=accounts, bills=bills, budgets=budget_list, month_start=month,
+                    ai_ready=text_service() is not None, summary=current_summary(params[0] if params else None),
+                    flow_rows=flow_rows, flow_totals=flow_totals, flow_chart=flow_chart, this_flow=flow_rows[-1],
+                    recent=recent, spending=spending, spend_max=spend_max,
+                    month_label=date.today().strftime("%B %Y"),
+                    net=sum(a["balance"] for a in accounts), income=income,
+                    spent=-sum(row["total"] for row in spending),
+                    chart=donut([(row["category"], -row["total"]) for row in spending]),
+                    assets=sum(max(0, a["balance"]) for a in accounts),
+                    debt=sum(max(0, -a["balance"]) for a in accounts if a["kind"] in DEBTS),
+                    cashflow=sum(r["total"] for r in monthly))
+
+    @app.post("/accounts")
+    def add_account():
+        def save():
+            form = request.form
+            kind, institution, owner = form.get("kind"), form.get("institution"), form.get("owner")
+            if kind not in KINDS or institution not in INSTITUTIONS or owner not in ("0", "1", "2"):
+                raise ValueError("Choose an account type, institution and owner.")
+            account_id = uuid4().hex
+            opening = cents(form.get("opening", ""))
+            opened = day(form.get("opened", ""))
+            if opened > date.today().isoformat():
+                raise ValueError("Choose an opening date on or before today.")
+            sql("INSERT INTO account VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (account_id, label(form.get("name", "")), institution, kind, int(owner), opening, opened))
+            audit("Account created", kind, account_id)
+            flash("Account added.", "success")
+
+        return mutation(save, "accounts_index")
+
+    @app.get("/accounts")
+    def accounts_index():
+        clause, params = scope_clause()
+        today = date.today().isoformat()
+        rows = attach_card_styles([dict(row) for row in sql("SELECT * FROM account" + clause + " ORDER BY name", params)])
+        for account in rows:
+            account["balance"] = balance(account, today) if account["opened"] <= today else 0
+            account["synced"] = sql("SELECT 1 FROM bank_link WHERE account=?", (account["id"],)).fetchone() is not None
+            account["bank"] = bank_view(account, account["balance"])
+        groups = []
+        for title, kinds in KIND_GROUPS:
+            members = [a for a in rows if a["kind"] in kinds]
+            if members:
+                groups.append(dict(title=title, accounts=members, total=sum(a["balance"] for a in members)))
+        return show("accounts.html", groups=groups, net=sum(a["balance"] for a in rows))
+
+    @app.get("/credit-cards")
+    def credit_cards():
+        """Every credit card: what's owed, the limit, credit left, and what it was used for this month."""
+        cards, summary, month = card_rows(*scope_clause())
+        return show("credit_cards.html", cards=cards, summary=summary, month=month)
+
+    def card_rows(clause="", params=()):
+        today = date.today().isoformat()
+        month = today[:7] + "-01"
+        where = (clause + " AND" if clause else " WHERE") + " kind='Credit card'"
+        cards = attach_card_styles([dict(row) for row in sql("SELECT * FROM account" + where + " ORDER BY name", params)])
+        for card in cards:
+            card["balance"] = balance(card, today) if card["opened"] <= today else 0
+            card["owed"] = max(0, -card["balance"])
+            bank = card["bank"] = bank_view(card, card["balance"])
+            card["credit"] = bank["credit"] if bank else None
+            card["pending_total"] = bank["pending_total"] if bank else 0
+            card["pending_count"] = bank["pending_count"] if bank else 0
+            # The limit is what was entered, or worked out from the bank's figures (credit left + owed + pending).
+            card["limit"] = None
+            if bank and bank["credit_source"] == "limit":
+                card["limit"] = bank["limit"]
+            elif bank and bank["credit_source"] == "bank":
+                card["limit"] = bank["credit"] - card["balance"] - card["pending_total"]
+            card["used_pct"] = round(card["owed"] * 100 / card["limit"]) if card["limit"] else None
+            rows = [r for r in activity_rows(month, today, account=card["id"]) if is_spending(r) and r["amount"] < 0]
+            card["charged"] = -sum(r["amount"] for r in rows)
+            card["purchases"] = len(rows)
+            totals = {}
+            for r in rows:
+                totals[r["category"]] = totals.get(r["category"], 0) - r["amount"]
+            card["top"] = sorted(totals.items(), key=lambda kv: -kv[1])[:3]
+            card["paid"] = sum(r["amount"] for r in activity_rows(month, today, account=card["id"])
+                               if r["amount"] > 0 and not is_spending(r))
+        known = [c for c in cards if c["limit"]]
+        total_limit = sum(c["limit"] for c in known)
+        summary = dict(owed=sum(c["owed"] for c in cards), limit=total_limit,
+                       available=sum(c["credit"] for c in known),
+                       used_pct=round(sum(c["owed"] for c in known) * 100 / total_limit) if total_limit else None,
+                       charged=sum(c["charged"] for c in cards), unknown=[c for c in cards if not c["limit"]])
+        return cards, summary, month
+
+    # ------------------------------------------------------------------ assets
+    LOAN_KINDS = ("Mortgage", "Auto loan", "Financing", "Other debt")
+
+    def search_config():
+        return sql("SELECT * FROM search_settings WHERE id=1").fetchone()
+
+    def search_auth():
+        row = sql("SELECT * FROM search_credential WHERE id=1").fetchone()
+        return (row["username"], cipher.decrypt(row["secret"].encode()).decode()) if row else None
+
+    def set_value(account, new_value, memo):
+        """Move an asset's balance to ``new_value`` without counting as income or spending."""
+        today = date.today().isoformat()
+        delta = new_value - balance(account, today)
+        if not delta:
+            return 0
+        if account["opened"] >= today:  # added today: correct the starting value instead
+            sql("UPDATE account SET opening=opening+? WHERE id=?", (delta, account["id"]))
+        else:
+            sql("INSERT INTO entry VALUES (?, ?, ?, ?, ?, ?)",
+                (uuid4().hex, account["id"], today, label(memo, 500), delta, "Transfer"))
+        audit("Asset value updated", f"{money(new_value)} · {memo}", account["id"])
+        return delta
+
+    def get_asset(account_id):
+        account = get_account(account_id)
+        if account["kind"] not in ASSET_KINDS:
+            abort(404)
+        return account
+
+    @app.get("/assets")
+    def assets():
+        clause, params = scope_clause()
+        marks = ",".join("?" * len(ASSET_KINDS))
+        where = (clause + " AND" if clause else " WHERE") + f" kind IN ({marks})"
+        today = date.today().isoformat()
+        rows = [dict(r) for r in sql("SELECT * FROM account" + where + " ORDER BY kind, name", (*params, *ASSET_KINDS))]
+        loans = [dict(r) for r in sql(f"SELECT * FROM account WHERE kind IN ({','.join('?' * len(LOAN_KINDS))}) ORDER BY name",
+                                      LOAN_KINDS)]
+        for loan in loans:
+            loan["balance"] = balance(loan, today) if loan["opened"] <= today else 0
+        loan_by_id = {loan["id"]: loan for loan in loans}
+        for asset in rows:
+            asset["value"] = balance(asset, today) if asset["opened"] <= today else 0
+            detail = sql("SELECT * FROM asset_detail WHERE account=?", (asset["id"],)).fetchone()
+            asset["detail"] = dict(detail) if detail else dict(description="", loan=None, purchase_price=None, purchase_date=None)
+            asset["loan"] = loan_by_id.get(asset["detail"]["loan"])
+            asset["equity"] = asset["value"] + asset["loan"]["balance"] if asset["loan"] else None
+            last = sql("SELECT MAX(posted) AS posted FROM entry WHERE account=? AND memo LIKE ?",
+                       (asset["id"], "Value update%")).fetchone()["posted"]
+            asset["valued"] = last or asset["opened"]
+            review = sql("SELECT * FROM asset_estimate WHERE account=? AND status='review' ORDER BY requested DESC LIMIT 1",
+                         (asset["id"],)).fetchone()
+            asset["estimate"] = dict(review, sources=json.loads(review["sources"])) if review else None
+        total = sum(a["value"] for a in rows)
+        owed = sum(a["loan"]["balance"] for a in rows if a["loan"])
+        return show("assets.html", assets=rows, loans=loans, total=total, equity=total + owed,
+                    can_lookup=bool(search_config() and text_service()), search_ready=bool(search_config()),
+                    ai_ready=bool(text_service()), asset_kinds=ASSET_KINDS)
+
+    def asset_detail_fields(form):
+        description = " ".join((form.get("description") or "").split())[:300]
+        loan = form.get("loan") or None
+        if loan and get_account(loan)["kind"] not in LOAN_KINDS:
+            raise ValueError("Choose a mortgage or loan account.")
+        price = cents(form["purchase_price"]) if form.get("purchase_price", "").strip() else None
+        bought = day(form["purchase_date"]) if form.get("purchase_date", "").strip() else None
+        return description, loan, price, bought
+
+    @app.post("/assets")
+    def add_asset():
+        def save():
+            form = request.form
+            kind = form.get("kind")
+            if kind not in ASSET_KINDS:
+                raise ValueError("Choose what kind of asset this is.")
+            value = cents(form.get("value", ""))
+            if value < 0:
+                raise ValueError("Enter what it's worth today as a positive amount.")
+            description, loan, price, bought = asset_detail_fields(form)
+            account_id = uuid4().hex
+            sql("INSERT INTO account VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (account_id, label(form.get("name", ""), 120), "Other", kind, owner_value(form.get("owner", "0")),
+                 value, date.today().isoformat()))
+            sql("INSERT INTO asset_detail VALUES (?, ?, ?, ?, ?, ?)",
+                (account_id, description, loan, price, bought, datetime.now(timezone.utc).isoformat()))
+            audit("Asset added", f"{kind} · {money(value)}", account_id)
+            flash("Asset added. It now counts toward net worth.", "success")
+
+        return mutation(save, "assets")
+
+    @app.post("/assets/<account_id>/details")
+    def asset_details(account_id):
+        get_asset(account_id)
+
+        def save():
+            description, loan, price, bought = asset_detail_fields(request.form)
+            sql("""INSERT INTO asset_detail VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (account) DO UPDATE SET
+                   description=excluded.description, loan=excluded.loan, purchase_price=excluded.purchase_price,
+                   purchase_date=excluded.purchase_date, updated=excluded.updated""",
+                (account_id, description, loan, price, bought, datetime.now(timezone.utc).isoformat()))
+            audit("Asset details saved", description[:80], account_id)
+            flash("Details saved.", "success")
+
+        return mutation(save, "assets", _anchor=f"asset-{account_id}")
+
+    @app.post("/assets/<account_id>/value")
+    def asset_value(account_id):
+        account = get_asset(account_id)
+
+        def save():
+            value = cents(request.form.get("value", ""))
+            if value < 0:
+                raise ValueError("Enter the value as a positive amount.")
+            note = (request.form.get("note") or "").strip()
+            set_value(account, value, "Value update" + (f": {note}" if note else " (entered by hand)"))
+            flash(f"{account['name']} is now worth {money(value)}.", "success")
+
+        return mutation(save, "assets", _anchor=f"asset-{account_id}")
+
+    QUERIES = {"Property": ("{} home value estimate", "{} zestimate redfin estimate"),
+               "Vehicle": ("{} value kelley blue book", "{} used price private party value"),
+               "Other asset": ("{} value", "{} price sold")}
+
+    @app.post("/assets/<account_id>/lookup")
+    def asset_lookup(account_id):
+        account = get_asset(account_id)
+
+        def save():
+            rate_limit(f"asset-lookup:{g.user['id']}", 10)
+            detail = sql("SELECT * FROM asset_detail WHERE account=?", (account_id,)).fetchone()
+            description = detail["description"] if detail else ""
+            if len(description) < 8:
+                raise ValueError("Add the details first: the full address for a home, or the year, make, model, "
+                                 "trim and mileage for a vehicle.")
+            config, service = search_config(), text_service()
+            if not config or not service:
+                raise ValueError("Looking up values needs web search and an AI service under Admin → AI services.")
+            try:
+                sources = websearch.gather(config["url"], [q.format(description) for q in QUERIES[account["kind"]]],
+                                           auth=search_auth())
+                purchase = (f"{money(detail['purchase_price'])}" + (f" on {detail['purchase_date']}" if detail["purchase_date"] else "")
+                            if detail and detail["purchase_price"] else None)
+                found = ai_helpers.estimate_asset(service, account["kind"], description, sources, purchase)
+            except (websearch.SearchError, RuntimeError, ValueError) as exc:
+                raise ValueError(f"Couldn't get a value: {exc}") from exc
+            except Exception as exc:  # the AI service being down or slow must not break the page
+                app.logger.warning("Asset lookup failed: %s", exc)
+                raise ValueError("Couldn't get a value: the AI service didn't answer. Try again later.") from exc
+            sql("UPDATE asset_estimate SET status='dismissed' WHERE account=? AND status='review'", (account_id,))
+            sql("INSERT INTO asset_estimate VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'review')",
+                (uuid4().hex, account_id, datetime.now(timezone.utc).isoformat(), g.user["username"], found["value"],
+                 found["low"], found["high"], found["summary"], json.dumps(found["sources"])))
+            audit("Asset value looked up", f"{money(found['value'])} from {len(found['sources'])} source(s)", account_id)
+            flash("Found an estimate. Check the sources below before accepting it.", "success")
+
+        return mutation(save, "assets", _anchor=f"asset-{account_id}")
+
+    @app.post("/estimates/<estimate_id>/<action>")
+    def asset_estimate_action(estimate_id, action):
+        row = sql("SELECT * FROM asset_estimate WHERE id=? AND status='review'", (estimate_id,)).fetchone() or abort(404)
+        account = get_asset(row["account"])
+
+        def save():
+            if action == "accept":
+                hosts = sorted({urllib.parse.urlsplit(s["url"]).hostname or "" for s in json.loads(row["sources"])})
+                set_value(account, row["value"], "Value update: estimate from " + ", ".join(h.removeprefix("www.") for h in hosts))
+                sql("UPDATE asset_estimate SET status='accepted' WHERE id=?", (estimate_id,))
+                flash(f"{account['name']} is now worth {money(row['value'])}.", "success")
+            elif action == "dismiss":
+                sql("UPDATE asset_estimate SET status='dismissed' WHERE id=?", (estimate_id,))
+                audit("Asset estimate dismissed", money(row["value"]), account["id"])
+            else:
+                abort(404)
+
+        return mutation(save, "assets", _anchor=f"asset-{account['id']}")
+
+    @app.get("/accounts/<account_id>")
+    def account_page(account_id):
+        account = attach_card_styles([dict(get_account(account_id))])[0]
+        page = max(1, min(100000, request.args.get("page", 1, type=int)))
+        entries = list(sql("SELECT entry.*, excluded_entry.entry AS excluded FROM entry LEFT JOIN excluded_entry ON entry.id=excluded_entry.entry WHERE account=? ORDER BY posted DESC,id LIMIT 51 OFFSET ?",
+                           (account_id, (page - 1) * 50)))
+        statements = [dict(row) for row in sql("SELECT * FROM statement WHERE account=? ORDER BY ending DESC LIMIT 24",
+                                               (account_id,))]
+        for row in statements:
+            row["expected"] = balance(account, row["ending"])
+        logs = list(sql("SELECT * FROM audit WHERE account=? ORDER BY happened DESC LIMIT 20", (account_id,)))
+        current = balance(account, date.today().isoformat())
+        files = list(sql("""SELECT id, uploaded, filename, ending, closing, credit_limit, status FROM statement_file
+                            WHERE account=? ORDER BY uploaded DESC""", (account_id,)))
+        review = next((f for f in files if f["status"] == "review"), None)
+        pdfs = {f["ending"]: f["id"] for f in files if f["status"] == "recorded"}
+        compared = {row["ending"] for row in sql("SELECT ending FROM statement WHERE account=?", (account_id,))}
+        kept = [dict(f, compared=f["ending"] in compared) for f in files if f["status"] == "recorded"]
+        pending = list(sql("SELECT * FROM pending_entry WHERE account=? ORDER BY COALESCE(seen, '') DESC, memo", (account_id,)))
+        return show("account.html", account=account, entries=entries[:50], statements=statements,
+                    logs=logs, page=page, more=len(entries) > 50, categories=CATEGORIES,
+                    current=current, bank=bank_view(account, current), pending=pending,
+                    in_use=account_in_use(account_id), kinds=KINDS, card_colors=CARD_COLORS, card_networks=CARD_NETWORKS, review=review, pdfs=pdfs, debts=DEBTS, kept=kept)
+
+    @app.post("/accounts/<account_id>/card")
+    def card_look(account_id):
+        account = get_account(account_id)
+
+        def save():
+            if account["kind"] != "Credit card":
+                raise ValueError("Card pictures are for credit card accounts.")
+            row = sql("SELECT * FROM card_style WHERE account=?", (account_id,)).fetchone()
+            now = datetime.now(timezone.utc).isoformat()
+            if not row:
+                sql("INSERT INTO card_style (account, updated) VALUES (?, ?)", (account_id, now))
+            action = request.form.get("action")
+            if action == "picture":
+                upload = request.files.get("file")
+                if not upload or not upload.filename:
+                    raise ValueError("Choose a picture of the card.")
+                content, mime = receipt_ocr.card_image(upload.stream.read(receipt_ocr.MAX_CARD_IMAGE + 1))
+                sql("UPDATE card_style SET content=?, mime=?, updated=? WHERE account=?", (content, mime, now, account_id))
+                audit("Card picture added", account["name"], account_id)
+                flash("Card picture saved.", "success")
+            elif action == "remove-picture":
+                sql("UPDATE card_style SET content=NULL, mime=NULL, updated=? WHERE account=?", (now, account_id))
+                audit("Card picture removed", account["name"], account_id)
+                flash("Card picture removed. The card face is shown instead.", "success")
+            else:
+                color = request.form.get("color", "navy")
+                network = request.form.get("network", "")
+                last4 = request.form.get("last4", "").strip()
+                if color not in CARD_COLORS or network not in CARD_NETWORKS:
+                    raise ValueError("Choose a color and network from the lists.")
+                if last4 and not re.fullmatch(r"\d{4}", last4):
+                    raise ValueError("Enter only the last 4 digits of the card number.")
+                sql("UPDATE card_style SET color=?, network=?, last4=?, updated=? WHERE account=?",
+                    (color, network, last4, now, account_id))
+                audit("Card face updated", account["name"], account_id)
+                flash("Card look saved.", "success")
+
+        return mutation(save, "account_page", account_id=account_id)
+
+    @app.get("/accounts/<account_id>/card.img")
+    def card_picture(account_id):
+        row = sql("SELECT content, mime FROM card_style WHERE account=? AND content IS NOT NULL", (account_id,)).fetchone()
+        if not row:
+            abort(404)
+        return send_file(io.BytesIO(bytes(row["content"])), mimetype=row["mime"])
+
+    def ledger_fields(account, posted, amount):
+        if not account["opened"] < posted <= date.today().isoformat() or not amount:
+            raise ValueError("Transactions need a nonzero amount and a date after the opening balance through today.")
+
+    @app.post("/accounts/<account_id>/edit")
+    def edit_account(account_id):
+        account = get_account(account_id)
+
+        def save():
+            owner = request.form.get("owner")
+            if owner not in ("0", "1", "2"):
+                raise ValueError("Choose an owner.")
+            kind = request.form.get("kind", account["kind"])
+            if kind not in KINDS:
+                raise ValueError("Choose an account type.")
+            sql("UPDATE account SET name=?,owner=?,kind=? WHERE id=?",
+                (label(request.form.get("name", "")), int(owner), kind, account_id))
+            if kind == "Credit card" and "credit_limit" in request.form:
+                raw = request.form["credit_limit"].strip()
+                sql("DELETE FROM credit_limit WHERE account=?", (account_id,))
+                if raw:
+                    limit = cents(raw)
+                    if limit < 0:
+                        raise ValueError("Enter the credit limit as a positive amount.")
+                    sql("INSERT INTO credit_limit VALUES (?, ?)", (account_id, limit))
+            audit("Account updated", "Name, type or ownership updated", account_id)
+            flash("Account details saved.", "success")
+
+        return mutation(save, "account_page", account_id=account_id)
+
+    def account_in_use(account_id):
+        """Why an account can't be deleted, or None if nothing refers to it."""
+        # Statements alone don't count: each sync records the bank's balance as one automatically.
+        checks = (("entry", "it has transactions"), ("bill", "it has bills"),
+                  ("savings_goal", "a savings goal uses it"), ("bank_link", "it is linked to a bank"),
+                  ("statement_file", "it has uploaded statements"))
+        for table, reason in checks:
+            if sql(f"SELECT 1 FROM {table} WHERE account=? LIMIT 1", (account_id,)).fetchone():
+                return reason
+        return None
+
+    @app.post("/accounts/<account_id>/remove")
+    def remove_account(account_id):
+        account = get_account(account_id)
+
+        reason = account_in_use(account_id)
+        if reason:
+            flash(f"This account can't be deleted because {reason}.", "error")
+            return redirect(url_for("account_page", account_id=account_id))
+        sql("DELETE FROM pending_entry WHERE account=?", (account_id,))
+        sql("DELETE FROM bank_available WHERE account=?", (account_id,))
+        sql("DELETE FROM statement WHERE account=?", (account_id,))
+        sql("DELETE FROM credit_limit WHERE account=?", (account_id,))
+        sql("DELETE FROM card_style WHERE account=?", (account_id,))
+        sql("DELETE FROM asset_estimate WHERE account=?", (account_id,))
+        sql("DELETE FROM asset_detail WHERE account=?", (account_id,))
+        sql("UPDATE asset_detail SET loan=NULL WHERE loan=?", (account_id,))
+        sql("UPDATE project SET asset=NULL WHERE asset=?", (account_id,))
+        sql("UPDATE audit SET account=NULL WHERE account=?", (account_id,))  # keep the history, drop the link
+        sql("DELETE FROM account WHERE id=?", (account_id,))
+        audit("Account deleted", f"{account['name']} ({account['kind']}, empty)")
+        db().commit()
+        flash(f"Deleted {account['name']}.", "success")
+        return redirect(url_for("accounts_index"))
+
+    @app.post("/accounts/<account_id>/entry")
+    def add_entry(account_id):
+        account = get_account(account_id)
+
+        def save():
+            posted = day(request.form.get("posted", ""))
+            amount = cents(request.form.get("amount", ""))
+            category = request.form.get("category")
+            if category not in CATEGORIES:
+                raise ValueError("Choose a category.")
+            ledger_fields(account, posted, amount)
+            sql("INSERT INTO entry VALUES (?, ?, ?, ?, ?, ?)",
+                (uuid4().hex, account_id, posted, label(request.form.get("memo", ""), 500), amount, category))
+            audit("Manual transaction", posted, account_id)
+            settle_bills()
+            flash("Transaction added.", "success")
+
+        return mutation(save, "account_page", account_id=account_id)
+
+    @app.post("/accounts/<account_id>/entry/<entry_id>/category")
+    def categorize(account_id, entry_id):
+        get_account(account_id)
+
+        def save():
+            category = request.form.get("category")
+            if category not in CATEGORIES:
+                raise ValueError("Choose a category.")
+            if not sql("UPDATE entry SET category=? WHERE id=? AND account=?",
+                       (category, entry_id, account_id)).rowcount:
+                abort(404)
+            audit("Category changed", category, account_id)
+
+        return mutation(save, "account_page", account_id=account_id, page=request.args.get("page", 1, type=int))
+
+    @app.post("/accounts/<account_id>/entry/<entry_id>/status")
+    def entry_status(account_id, entry_id):
+        def save():
+            row = sql("SELECT id,posted FROM entry WHERE account=? AND id=?", (account_id, entry_id)).fetchone()
+            if not row:
+                abort(404)
+            status = request.form.get("status")
+            if status == "exclude":
+                result = sql("INSERT INTO excluded_entry VALUES (?) ON CONFLICT (entry) DO NOTHING", (entry_id,))
+            elif status == "include":
+                result = sql("DELETE FROM excluded_entry WHERE entry=?", (entry_id,))
+            else:
+                abort(400)
+            if result.rowcount:
+                audit("Entry excluded" if status == "exclude" else "Entry restored", row["posted"], account_id)
+
+        return mutation(save, "account_page", account_id=account_id, page=request.args.get("page", 1, type=int))
+
+    def read_csv(shopping=False):
+        upload = request.files.get("file")
+        if not upload:
+            raise ValueError("Choose a CSV file.")
+        mode = "signed" if shopping else request.form.get("mode", "signed")
+        if mode not in {"signed", "invert", "split"}:
+            raise ValueError("Choose an amount format.")
+        columns = {key: request.form.get(key, "").strip() for key in ("date", "memo", "amount", "credit", "reference")}
+        return import_rows(upload.stream.read(MAX_FILE + 1), columns, mode, shopping=shopping)
+
+    def household_rules():
+        return [(row["pattern"], row["category"]) for row in
+                sql("SELECT pattern,category FROM category_rule ORDER BY LENGTH(pattern) DESC, pattern")]
+
+    def insert_rows(account, rows, *, strict=True, skip_out_of_range=False):
+        """Insert keyed rows into the ledger with automatic categories. Returns count added."""
+        rules = household_rules()
+        inserted = skipped = 0
+        for entry_id, posted, memo, amount in keyed_rows(account["id"], rows):
+            if skip_out_of_range and not (account["opened"] < posted <= date.today().isoformat() and amount):
+                skipped += 1
+                continue
+            ledger_fields(account, posted, amount)
+            category = guess_category(memo, rules) or "Uncategorized"
+            result = sql("INSERT INTO entry VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING",
+                         (entry_id, account["id"], posted, memo, amount, category))
+            if not result.rowcount and strict:
+                prior = sql("SELECT posted,memo,amount FROM entry WHERE id=?", (entry_id,)).fetchone()
+                if (prior["posted"], prior["memo"].casefold(), prior["amount"]) != (posted, memo.casefold(), amount):
+                    raise ValueError("A transaction ID already exists with different data. Review the file.")
+            inserted += result.rowcount
+        return inserted, skipped
+
+    def file_import(account_id, reader, kind):
+        account = get_account(account_id)
+        try:
+            rows = reader()
+            inserted, _ = insert_rows(account, rows)
+            matched = match_receipts()
+            settle_bills()
+            db().commit()
+            refresh_suggestions()
+            summary = f"{inserted} added · {len(rows) - inserted} already present"
+            if matched:
+                summary += f" · {matched} receipt{'s' if matched != 1 else ''} matched"
+            audit(f"{kind} import", summary, account_id)
+            db().commit()
+            flash(summary, "success")
+        except ValueError as exc:
+            db().rollback()
+            audit(f"{kind} rejected", "Check the file format, dates or repeated IDs.", account_id)
+            db().commit()
+            flash(str(exc), "error")
+        return redirect(url_for("account_page", account_id=account_id))
+
+    @app.post("/accounts/<account_id>/import")
+    def ledger_import(account_id):
+        return file_import(account_id, read_csv, "CSV")
+
+    @app.post("/accounts/<account_id>/import-ofx")
+    def ofx_import(account_id):
+        def reader():
+            upload = request.files.get("file")
+            if not upload:
+                raise ValueError("Choose an OFX or QFX file.")
+            return parse_ofx(upload.stream.read(MAX_FILE + 1))
+
+        return file_import(account_id, reader, "OFX")
+
+    @app.post("/accounts/<account_id>/statement")
+    def statement(account_id):
+        account = get_account(account_id)
+
+        def save():
+            ending = day(request.form.get("ending", ""))
+            if not account["opened"] <= ending <= date.today().isoformat():
+                raise ValueError("Choose a statement date from opening through today.")
+            observed = cents(request.form.get("observed", ""))
+            sql("""INSERT INTO statement VALUES (?, ?, ?) ON CONFLICT (account,ending)
+                   DO UPDATE SET observed=excluded.observed""", (account_id, ending, observed))
+            audit("Statement recorded", ending, account_id)
+            flash("Statement recorded. Compare the statement and ledger below.", "success")
+
+        return mutation(save, "account_page", account_id=account_id)
+
+    def get_statement_file(file_id):
+        row = sql("SELECT * FROM statement_file WHERE id=?", (file_id,)).fetchone()
+        return row or abort(404)
+
+    @app.post("/accounts/<account_id>/statement/upload")
+    def statement_upload(account_id):
+        account = get_account(account_id)
+
+        def save():
+            upload = request.files.get("file")
+            if not upload or not upload.filename:
+                raise ValueError("Choose the statement PDF.")
+            payload = upload.stream.read(statement_pdf.MAX_STATEMENT + 1)
+            found = statement_pdf.read_statement(payload)
+            # Only one statement waits for review per account; a new upload replaces it.
+            sql("DELETE FROM statement_file WHERE account=? AND status='review'", (account_id,))
+            sql("""INSERT INTO statement_file (id, account, uploaded, actor, filename, content, ending, closing, credit_limit)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (uuid4().hex, account_id, datetime.now(timezone.utc).isoformat(), g.user["username"],
+                 label(upload.filename, 200), payload, found["ending"], found["closing"], found["credit_limit"]))
+            audit("Statement uploaded", label(upload.filename, 200), account_id)
+            if not found["has_text"]:
+                flash("This PDF has no text to read (it may be a scan). Type the figures from it below.", "error")
+            elif None in (found["ending"], found["closing"]):
+                flash("Some figures couldn't be found in the PDF. Fill in the blanks below from the statement.", "error")
+            else:
+                flash("Statement read. Check the figures below against the PDF, then record it.", "success")
+
+        return mutation(save, "account_page", account_id=account_id, _anchor="reconcile")
+
+    @app.post("/statements/<file_id>/record")
+    def statement_record(file_id):
+        row = get_statement_file(file_id)
+        account = get_account(row["account"])
+
+        def save():
+            form = request.form
+            ending = day(form.get("ending", ""))
+            if ending > date.today().isoformat():
+                raise ValueError("The closing date can't be in the future.")
+            limit = cents(form["credit_limit"]) if form.get("credit_limit", "").strip() else None
+            if limit is not None and limit < 0:
+                raise ValueError("Enter the credit limit as a positive amount.")
+            if limit is not None and account["kind"] == "Credit card" and form.get("save_limit"):
+                sql("DELETE FROM credit_limit WHERE account=?", (account["id"],))
+                sql("INSERT INTO credit_limit VALUES (?, ?)", (account["id"], limit))
+            if form.get("keep_only"):
+                # E.g. a statement from before this account's records in the app begin: keep it for reference only.
+                printed = cents(form["closing"]) if form.get("closing", "").strip() else None
+                sql("UPDATE statement_file SET ending=?, closing=?, credit_limit=?, status='recorded' WHERE id=?",
+                    (ending, printed, limit, file_id))
+                audit("Statement kept", f"{ending} PDF, not compared", account["id"])
+                flash("Statement PDF kept for reference. It wasn't compared with the ledger.", "success")
+                return
+            if ending < account["opened"]:
+                raise ValueError(f"This statement closes on {ending}, before this account's records in the app begin "
+                                 f"({account['opened']}), so there is nothing to compare it with. Use “Keep the PDF "
+                                 "without comparing” instead.")
+            printed = cents(form.get("closing", ""))
+            # Statements print what's owed on a card or loan as a positive number; the ledger stores it as negative.
+            observed = -printed if account["kind"] in DEBTS else printed
+            sql("""INSERT INTO statement VALUES (?, ?, ?) ON CONFLICT (account,ending)
+                   DO UPDATE SET observed=excluded.observed""", (account["id"], ending, observed))
+            sql("UPDATE statement_file SET ending=?, closing=?, credit_limit=?, status='recorded' WHERE id=?",
+                (ending, printed, limit, file_id))
+            audit("Statement recorded", f"{ending} from PDF", account["id"])
+            expected = balance(account, ending)
+            flash("Statement recorded and it matches the ledger." if expected == observed else
+                  f"Statement recorded. The ledger differs by {money(observed - expected)} on {ending}; "
+                  "see the table below.", "success" if expected == observed else "error")
+
+        return mutation(save, "account_page", account_id=account["id"], _anchor="reconcile")
+
+    @app.post("/accounts/<account_id>/statements/<ending>/remove")
+    def statement_remove(account_id, ending):
+        get_account(account_id)
+        if not sql("DELETE FROM statement WHERE account=? AND ending=?", (account_id, ending)).rowcount:
+            abort(404)
+        audit("Statement removed", ending, account_id)
+        db().commit()
+        flash(f"Removed the {ending} statement. Any PDF uploaded with it is still listed below.", "success")
+        return redirect(url_for("account_page", account_id=account_id, _anchor="reconcile"))
+
+    @app.post("/statements/<file_id>/delete")
+    def statement_file_delete(file_id):
+        """Delete a kept statement PDF. A statement recorded from it stays (remove that separately)."""
+        row = get_statement_file(file_id)
+        sql("DELETE FROM statement_file WHERE id=?", (file_id,))
+        audit("Statement PDF deleted", f"{row['filename']} ({row['ending'] or 'no date'})", row["account"])
+        db().commit()
+        flash(f"Deleted {row['filename']}.", "success")
+        return redirect(url_for("account_page", account_id=row["account"], _anchor="reconcile"))
+
+    @app.post("/statements/<file_id>/discard")
+    def statement_discard(file_id):
+        row = get_statement_file(file_id)
+        sql("DELETE FROM statement_file WHERE id=? AND status='review'", (file_id,))
+        audit("Statement upload discarded", row["filename"], row["account"])
+        db().commit()
+        return redirect(url_for("account_page", account_id=row["account"], _anchor="reconcile"))
+
+    @app.get("/statements/<file_id>/pdf")
+    def statement_file_pdf(file_id):
+        row = get_statement_file(file_id)
+        return send_file(io.BytesIO(bytes(row["content"])), mimetype="application/pdf", as_attachment=True,
+                         download_name=f"statement-{row['ending'] or 'unread'}.pdf")
+
+    def create_bill(account, name, amount, due, cadence):
+        bill_id = uuid4().hex
+        sql("INSERT INTO bill VALUES (?, ?, ?, ?, ?, ?, 1)", (bill_id, account["id"], name, amount, due, cadence))
+        sql("INSERT INTO bill_anchor VALUES (?, ?)", (bill_id, int(due[-2:])))
+        audit("Recurring bill created", name, account["id"])
+        return bill_id
+
+    def settle_bills(actor=None):
+        """Advance a bill's due date when a matching payment (within 10% of the amount,
+        posted a week either side of the due date) appears in its account."""
+        settled = 0
+        today = date.today()
+        for bill in list(sql("""SELECT bill.*, bill_anchor.day FROM bill JOIN bill_anchor ON bill.id=bill_anchor.bill
+                                WHERE active=1 AND due<=?""", ((today + timedelta(days=7)).isoformat(),))):
+            due = bill["due"]
+            for _ in range(24):
+                start = (date.fromisoformat(due) - timedelta(days=7)).isoformat()
+                end = min(date.fromisoformat(due) + timedelta(days=7), today).isoformat()
+                payment = sql("""SELECT entry.id, entry.posted FROM entry
+                                 LEFT JOIN excluded_entry ON entry.id=excluded_entry.entry
+                                 LEFT JOIN bill_payment ON entry.id=bill_payment.entry
+                                 WHERE entry.account=? AND excluded_entry.entry IS NULL AND bill_payment.entry IS NULL
+                                 AND entry.amount BETWEEN ? AND ? AND entry.posted BETWEEN ? AND ?
+                                 ORDER BY entry.posted LIMIT 1""",
+                              (bill["account"], -int(bill["amount"] * 1.1), -int(bill["amount"] * 0.9), start, end)).fetchone()
+                if not payment:
+                    break
+                sql("INSERT INTO bill_payment VALUES (?, ?, ?)", (payment["id"], bill["id"], due))
+                due = next_due(due, bill["day"], bill["cadence"])
+                settled += 1
+                audit("Bill paid", f"{bill['name']} · next due {due}", bill["account"], actor=actor)
+            if due != bill["due"]:
+                sql("UPDATE bill SET due=? WHERE id=?", (due, bill["id"]))
+        return settled
+
+    @app.route("/bills", methods=["GET", "POST"])
+    def bills():
+        if request.method == "POST":
+            def save():
+                account = get_account(request.form.get("account", ""))
+                name = label(request.form.get("name", ""))
+                amount = cents(request.form.get("amount", ""))
+                due = day(request.form.get("due", ""))
+                cadence = request.form.get("cadence")
+                if cadence not in ("Monthly", "Quarterly", "Yearly") or amount <= 0:
+                    raise ValueError("Choose a frequency and enter a positive amount.")
+                create_bill(account, name, amount, due, cadence)
+                settle_bills()
+                flash("Recurring bill added.", "success")
+
+            return mutation(save, "bills")
+        clause, params = scope_clause()
+        rows = list(sql("SELECT bill.*,account.name AS account_name FROM bill JOIN account ON bill.account=account.id"
+                        + clause + " ORDER BY active DESC,due", params))
+        return show("bills.html", bills=rows, accounts=list(sql("SELECT id,name FROM account ORDER BY name")))
+
+    @app.post("/bills/<bill_id>/<action>")
+    def update_bill(bill_id, action):
+        def save():
+            row = sql("""SELECT bill.*,bill_anchor.day FROM bill JOIN bill_anchor ON bill.id=bill_anchor.bill
+                         WHERE bill.id=?""", (bill_id,)).fetchone()
+            if not row or action not in {"advance", "pause", "resume"}:
+                abort(404)
+            if action == "advance":
+                original = day(request.form.get("due", ""))
+                result = sql("UPDATE bill SET due=? WHERE id=? AND active=1 AND due=?",
+                             (next_due(original, row["day"], row["cadence"]), bill_id, original))
+                if not result.rowcount:
+                    raise ValueError("The bill changed. Review its current due date.")
+            else:
+                sql("UPDATE bill SET active=? WHERE id=?", (int(action == "resume"), bill_id))
+            audit("Bill schedule updated", row["name"], row["account"])
+
+        return mutation(save, "inbox" if request.form.get("next") == "inbox" else "bills")
+
+    @app.route("/shopping", methods=["GET", "POST"])
+    def shopping():
+        if request.method == "POST":
+            def save():
+                owner = request.form.get("owner")
+                if owner not in ("0", "1", "2"):
+                    raise ValueError("Choose an owner.")
+                inserted = 0
+                rows = read_csv(shopping=True)
+                for ordered, memo, amount, reference in rows:
+                    count = sql("INSERT INTO shopping VALUES (?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING",
+                                (reference, ordered, amount, memo, int(owner))).rowcount
+                    if not count:
+                        prior = sql("SELECT * FROM shopping WHERE id=?", (reference,)).fetchone()
+                        if (prior["ordered"], prior["amount"], prior["memo"], prior["owner"]) != (
+                                ordered, amount, memo, int(owner)):
+                            raise ValueError("An order ID already exists with different data. Use unique order-line IDs.")
+                    inserted += count
+                summary = f"{inserted} added · {len(rows) - inserted} already present"
+                audit("Amazon order import", summary)
+                flash(summary, "success")
+
+            return mutation(save, "shopping")
+        clause, params = scope_clause()
+        page = max(1, min(100000, request.args.get("page", 1, type=int)))
+        rows = list(sql("SELECT * FROM shopping" + clause + " ORDER BY ordered DESC,id LIMIT 51 OFFSET ?",
+                        (*params, (page - 1) * 50)))
+        return show("shopping.html", orders=rows[:50], more=len(rows) > 50, page=page)
+
+    @app.get("/planner")
+    def planner():
+        # The home purchase planner was replaced by Projects once the house was bought.
+        return redirect(url_for("projects"))
+
+    # ------------------------------------------------------------------ projects
+    PROJECT_KINDS = {"improvement": "Improvement (may add value)", "repair": "Repair or upkeep", "other": "Other household project"}
+    PROJECT_STATUS = {"idea": "Idea", "planned": "Planned", "active": "In progress", "done": "Done"}
+
+    def get_project(project_id):
+        return sql("SELECT * FROM project WHERE id=?", (project_id,)).fetchone() or abort(404)
+
+    def project_lines(project_id):
+        return [dict(row) for row in sql(
+            """SELECT entry.id, entry.posted, entry.memo, entry.amount, entry.category, account.name AS account_name,
+                      account.id AS account_id
+               FROM project_item JOIN entry ON entry.id=project_item.entry JOIN account ON account.id=entry.account
+               WHERE project_item.project=? ORDER BY entry.posted, entry.id""", (project_id,))]
+
+    def project_view(row):
+        project = dict(row)
+        lines = project_lines(project["id"])
+        project["lines"] = lines
+        project["spent"] = -sum(l["amount"] for l in lines)
+        project["asset_row"] = sql("SELECT * FROM account WHERE id=?", (project["asset"],)).fetchone() if project["asset"] else None
+        advice = sql("""SELECT * FROM project_advice WHERE project=? AND status IN ('review','accepted')
+                        ORDER BY requested DESC LIMIT 1""", (project["id"],)).fetchone()
+        project["advice"] = dict(advice, sources=json.loads(advice["sources"])) if advice else None
+        return project
+
+    def project_fields(form):
+        kind, status = form.get("kind"), form.get("status", "idea")
+        if kind not in PROJECT_KINDS or status not in PROJECT_STATUS:
+            raise ValueError("Choose the kind of project and where it stands.")
+        asset = form.get("asset") or None
+        if asset and get_account(asset)["kind"] not in ASSET_KINDS:
+            raise ValueError("Choose a home, vehicle or other asset.")
+        budget = cents(form["budget"]) if form.get("budget", "").strip() else None
+        value = cents(form["value_added"]) if form.get("value_added", "").strip() else None
+        if (budget is not None and budget < 0) or (value is not None and value < 0):
+            raise ValueError("Enter amounts as positive numbers.")
+        return (label(form.get("name", ""), 120), kind, status, asset, budget,
+                " ".join((form.get("notes") or "").split())[:600], value)
+
+    @app.route("/projects", methods=["GET", "POST"])
+    def projects():
+        if request.method == "POST":
+            try:
+                name, kind, status, asset, budget, notes, value = project_fields(request.form)
+                project_id = uuid4().hex
+                sql("""INSERT INTO project (id, name, kind, status, asset, budget, notes, value_added, created)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (project_id, name, kind, status, asset, budget, notes, value, datetime.now(timezone.utc).isoformat()))
+                audit("Project added", name)
+                db().commit()
+                return redirect(url_for("project_page", project_id=project_id))
+            except ValueError as exc:
+                db().rollback()
+                flash(str(exc), "error")
+                return redirect(url_for("projects"))
+        order = {"active": 0, "planned": 1, "idea": 2, "done": 3}
+        rows = sorted((project_view(r) for r in sql("SELECT * FROM project")),
+                      key=lambda p: (order[p["status"]], p["name"].casefold()))
+        year = date.today().strftime("%Y")
+        assets_list = list(sql(f"SELECT id, name, kind FROM account WHERE kind IN ({','.join('?' * len(ASSET_KINDS))}) ORDER BY name",
+                               ASSET_KINDS))
+        return show("projects.html", projects=rows, kinds=PROJECT_KINDS, statuses=PROJECT_STATUS, assets=assets_list,
+                    open_budget=sum(p["budget"] or 0 for p in rows if p["status"] in ("planned", "active")),
+                    spent_year=sum(-l["amount"] for p in rows for l in p["lines"] if l["posted"][:4] == year),
+                    value_added=sum(p["value_added"] or 0 for p in rows if p["value_applied"]))
+
+    @app.get("/projects/<project_id>")
+    def project_page(project_id):
+        project = project_view(get_project(project_id))
+        taken = {row["entry"] for row in sql("SELECT entry FROM project_item")}
+        since = (date.today() - timedelta(days=365)).isoformat()
+        candidates = [dict(row) for row in sql(
+            """SELECT entry.id, entry.posted, entry.memo, entry.amount, entry.category, account.name AS account_name
+               FROM entry JOIN account ON account.id=entry.account
+               LEFT JOIN excluded_entry ON entry.id=excluded_entry.entry
+               WHERE excluded_entry.entry IS NULL AND entry.amount<0 AND entry.posted>=?
+               ORDER BY entry.posted DESC LIMIT 400""", (since,))
+            if row["id"] not in taken and row["category"] not in NON_SPENDING]
+        # Home improvement and shopping purchases first: they're most likely to belong to a project.
+        candidates.sort(key=lambda c: c["category"] not in ("Home improvement", "Shopping"))  # stable: newest first within
+        assets_list = list(sql(f"SELECT id, name, kind FROM account WHERE kind IN ({','.join('?' * len(ASSET_KINDS))}) ORDER BY name",
+                               ASSET_KINDS))
+        return show("project.html", project=project, candidates=candidates[:80], kinds=PROJECT_KINDS,
+                    statuses=PROJECT_STATUS, assets=assets_list, can_advise=bool(search_config() and text_service()))
+
+    def project_place(project):
+        """City and state of the linked home, for local figures; never the street address."""
+        if not project["asset"]:
+            return ""
+        detail = sql("SELECT description FROM asset_detail WHERE account=?", (project["asset"],)).fetchone()
+        parts = [p.strip() for p in (detail["description"] if detail else "").split(",") if p.strip()]
+        return ", ".join(parts[1:3]) if len(parts) >= 3 else ""
+
+    @app.post("/projects/<project_id>/<action>")
+    def project_action(project_id, action):
+        project = get_project(project_id)
+
+        def save():
+            if action == "add":
+                added = 0
+                for entry_id in request.form.getlist("entry")[:200]:
+                    if sql("SELECT 1 FROM entry WHERE id=? AND amount<0", (entry_id,)).fetchone():
+                        added += sql("INSERT INTO project_item VALUES (?, ?) ON CONFLICT (entry) DO NOTHING",
+                                     (entry_id, project_id)).rowcount
+                if not added:
+                    raise ValueError("Tick the purchases that were for this project.")
+                audit("Project updated", f"{project['name']} · {added} purchases")
+                flash(f"{added} purchase{'s' if added != 1 else ''} added to {project['name']}.", "success")
+            elif action == "remove":
+                sql("DELETE FROM project_item WHERE entry=? AND project=?", (request.form.get("entry", ""), project_id))
+            elif action == "edit":
+                name, kind, status, asset, budget, notes, value = project_fields(request.form)
+                if project["value_applied"]:
+                    value, asset = project["value_added"], project["asset"]  # already added to that asset's value
+                finished = project["finished"] or (date.today().isoformat() if status == "done" else None)
+                sql("""UPDATE project SET name=?, kind=?, status=?, asset=?, budget=?, notes=?, value_added=?, finished=?
+                       WHERE id=?""", (name, kind, status, asset, budget, notes, value,
+                                       finished if status == "done" else None, project_id))
+                audit("Project saved", f"{name} · {PROJECT_STATUS[status]}")
+                flash("Project saved.", "success")
+            elif action == "apply-value":
+                if project["value_applied"] or not project["asset"] or not project["value_added"]:
+                    raise ValueError("Set the asset and the value it added first.")
+                asset = get_asset(project["asset"])
+                set_value(asset, balance(asset, date.today().isoformat()) + project["value_added"],
+                          f"Value update: {project['name']} project")
+                sql("UPDATE project SET value_applied=1 WHERE id=?", (project_id,))
+                flash(f"Added {money(project['value_added'])} to {asset['name']}'s value.", "success")
+            elif action == "advise":
+                rate_limit(f"project-advice:{g.user['id']}", 10)
+                config, service = search_config(), text_service()
+                if not config or not service:
+                    raise ValueError("This needs web search and an AI service under Admin → AI services.")
+                what = f"{project['name']}" + (f" ({project['notes']})" if project["notes"] else "")
+                place = project_place(project)
+                queries = [f"{project['name']} cost vs value {place}".strip(),
+                           f"{project['name']} home improvement return on investment resale value"]
+                try:
+                    sources = websearch.gather(config["url"], queries, auth=search_auth())
+                    found = ai_helpers.project_advice(service, what, place, sources)
+                except (websearch.SearchError, RuntimeError, ValueError) as exc:
+                    raise ValueError(f"Couldn't get advice: {exc}") from exc
+                except Exception as exc:  # the AI service being down or slow must not break the page
+                    app.logger.warning("Project advice failed: %s", exc)
+                    raise ValueError("Couldn't get advice: the AI service didn't answer. Try again later.") from exc
+                sql("UPDATE project_advice SET status='dismissed' WHERE project=? AND status='review'", (project_id,))
+                sql("INSERT INTO project_advice VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'review')",
+                    (uuid4().hex, project_id, datetime.now(timezone.utc).isoformat(), g.user["username"],
+                     found["cost_low"], found["cost_high"], found["value_low"], found["value_high"], found["recoup"],
+                     found["summary"], json.dumps(found["sources"])))
+                audit("Project value advice", project["name"])
+                flash("Here's what public sources say. Check the links before relying on it.", "success")
+            elif action in ("accept-advice", "dismiss-advice"):
+                advice = sql("SELECT * FROM project_advice WHERE project=? AND status='review' ORDER BY requested DESC LIMIT 1",
+                             (project_id,)).fetchone() or abort(404)
+                if action == "accept-advice":
+                    expected = None
+                    if advice["value_low"] is not None:
+                        expected = (advice["value_low"] + advice["value_high"]) // 2
+                    elif advice["recoup"] is not None and project["budget"]:
+                        expected = project["budget"] * advice["recoup"] // 100
+                    sql("UPDATE project_advice SET status='dismissed' WHERE project=? AND status='accepted'", (project_id,))
+                    sql("UPDATE project_advice SET status='accepted' WHERE id=?", (advice["id"],))
+                    if expected and not project["value_applied"]:
+                        sql("UPDATE project SET value_added=? WHERE id=?", (expected, project_id))
+                    flash("Saved." + (f" Expected value added: {money(expected)}." if expected else ""), "success")
+                else:
+                    sql("UPDATE project_advice SET status='dismissed' WHERE id=?", (advice["id"],))
+            elif action == "delete":
+                sql("DELETE FROM project_item WHERE project=?", (project_id,))
+                sql("DELETE FROM project_advice WHERE project=?", (project_id,))
+                sql("DELETE FROM project WHERE id=?", (project_id,))
+                audit("Project deleted", project["name"])
+                flash("Project deleted. Its purchases stay in your accounts.", "success")
+            else:
+                abort(404)
+
+        return mutation(save, "projects" if action == "delete" else "project_page",
+                        **({} if action == "delete" else {"project_id": project_id}))
+
+    @app.get("/activity")
+    def activity():
+        return show("activity.html", logs=list(sql(
+            """SELECT audit.*,account.name AS account_name FROM audit LEFT JOIN account ON account.id=audit.account
+               ORDER BY happened DESC LIMIT 100""")))
+
+    # ------------------------------------------------------------------ spending data
+    def activity_rows(start, end, owner=None, account=None, include_funds=False):
+        """Ledger entries plus confirmed receipts that have not been matched to a ledger
+        entry yet, so a photographed purchase counts right away and is not double counted
+        once the card transaction arrives."""
+        query = """SELECT entry.id, entry.posted, entry.memo, entry.amount, entry.category,
+                          entry.account, account.name AS account_name, account.owner, receipt.id AS receipt
+                   FROM entry JOIN account ON entry.account=account.id
+                   LEFT JOIN excluded_entry ON entry.id=excluded_entry.entry
+                   LEFT JOIN receipt ON receipt.entry=entry.id
+                   WHERE excluded_entry.entry IS NULL AND entry.posted BETWEEN ? AND ?"""
+        params = [start, end]
+        if owner is not None:
+            query += " AND account.owner=?"
+            params.append(owner)
+        if account:
+            query += " AND entry.account=?"
+            params.append(account)
+        rows = [dict(row, source="Ledger") for row in sql(query, params)]
+        if not account:
+            query = """SELECT id, purchased AS posted, merchant AS memo, total, category, owner
+                       FROM receipt WHERE entry IS NULL AND status='confirmed' AND total IS NOT NULL
+                       AND purchased BETWEEN ? AND ?"""
+            params = [start, end]
+            if owner is not None:
+                query += " AND owner=?"
+                params.append(owner)
+            for row in sql(query, params):
+                rows.append(dict(id=row["id"], posted=row["posted"], memo=row["memo"] or "Receipt",
+                                 amount=-row["total"], category=row["category"], account=None,
+                                 account_name="Receipt · not yet matched", owner=row["owner"],
+                                 receipt=row["id"], source="Receipt"))
+        work_entries, work_receipts = claimed()
+        fsa_entries, fsa_receipts = benefit_claims()
+        funded = fund_map()
+        kept = []
+        for row in rows:
+            ledger = row["source"] == "Ledger"
+            fund = funded.get(row["id"]) if ledger else None
+            row["fund"], row["fund_role"] = (fund if fund else (None, None))
+            if fund and not include_funds:
+                continue  # paid from (or the arrival of) a gift or other set-aside money: not regular cash flow
+            status = work_entries.get(row["id"]) if ledger else work_receipts.get(row["id"])
+            if status == "reimbursed":
+                continue  # paid back by an employer: not household spending
+            row["work"] = status is not None
+            fsa = fsa_entries.get(row["id"]) if ledger else fsa_receipts.get(row["id"])
+            row["fsa"] = fsa[0] if fsa else None
+            if fsa and fsa[0] == "reimbursed":
+                row["amount"] = min(0, row["amount"] + fsa[1])  # only the unreimbursed part is household spending
+                if row["amount"] == 0:
+                    continue
+            kept.append(row)
+        kept.sort(key=lambda r: (r["posted"], r["id"]), reverse=True)
+        return kept
+
+    def match_receipts():
+        """Link confirmed, unmatched receipts to a ledger charge of the same amount posted
+        0–7 days after the purchase. Only unambiguous matches are linked automatically."""
+        linked = 0
+        pending = list(sql("""SELECT id,purchased,total,category FROM receipt
+                              WHERE entry IS NULL AND status='confirmed' AND total IS NOT NULL
+                              AND purchased IS NOT NULL"""))
+        for receipt in pending:
+            start = date.fromisoformat(receipt["purchased"])
+            candidates = list(sql(
+                """SELECT entry.id, entry.posted, entry.category FROM entry
+                   LEFT JOIN excluded_entry ON entry.id=excluded_entry.entry
+                   LEFT JOIN receipt ON receipt.entry=entry.id
+                   WHERE excluded_entry.entry IS NULL AND receipt.id IS NULL AND entry.amount=?
+                   AND entry.posted BETWEEN ? AND ? ORDER BY entry.posted""",
+                (-receipt["total"], (start - timedelta(days=1)).isoformat(),
+                 (start + timedelta(days=7)).isoformat())))
+            if not candidates:
+                continue
+            distance = lambda row: abs((date.fromisoformat(row["posted"]) - start).days)
+            best = min(distance(row) for row in candidates)
+            closest = [row for row in candidates if distance(row) == best]
+            if len(closest) != 1:
+                continue
+            link_receipt(receipt, closest[0])
+            linked += 1
+        return linked
+
+    def link_receipt(receipt, entry):
+        sql("UPDATE receipt SET entry=? WHERE id=?", (entry["id"], receipt["id"]))
+        if receipt["category"] != "Uncategorized":
+            sql("UPDATE entry SET category=? WHERE id=?", (receipt["category"], entry["id"]))
+
+    # ------------------------------------------------------------------ receipts
+    def get_receipt(receipt_id):
+        row = sql("SELECT * FROM receipt WHERE id=?", (receipt_id,)).fetchone()
+        if not row:
+            abort(404)
+        return row
+
+    def store_receipt(upload, owner):
+        payload = upload.stream.read(receipt_ocr.MAX_RECEIPT + 1)
+        if not payload:
+            raise ValueError("Choose a receipt photo or PDF.")
+        content, mime = receipt_ocr.normalize(payload)
+        fields, engine, error = receipt_ocr.read_receipt(content, mime, household_rules(), engines=ai_engines())
+        receipt_id = uuid4().hex
+        confident = bool(fields.get("total") and fields.get("purchased") and fields.get("is_receipt", True))
+        filename = re.sub(r"[^A-Za-z0-9._ -]", "", upload.filename or "receipt")[:120] or "receipt"
+        sql("""INSERT INTO receipt (id, uploaded, actor, owner, filename, mime, merchant, purchased, total,
+               tax, category, payment, items, ocr_text, engine, status) VALUES
+               (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (receipt_id, datetime.now().astimezone().isoformat(), g.user["username"], owner, filename, mime,
+             fields.get("merchant") or "", fields.get("purchased"), fields.get("total"), fields.get("tax"),
+             fields.get("category") or "Uncategorized", fields.get("payment") or "",
+             json.dumps(fields.get("items") or []), fields.get("text") or "", engine,
+             "confirmed" if confident else "review"))
+        sql("INSERT INTO receipt_file VALUES (?, ?)", (receipt_id, content))
+        audit("Receipt uploaded", f"{engine} · {fields.get('merchant') or filename}")
+        return receipt_id, fields, error, confident
+
+    def owner_value(raw):
+        if raw not in ("0", "1", "2"):
+            raise ValueError("Choose an owner.")
+        return int(raw)
+
+    @app.route("/receipts", methods=["GET", "POST"])
+    def receipts():
+        if request.method == "POST":
+            uploads = [u for u in request.files.getlist("file") if u and u.filename]
+            if not uploads:
+                flash("Choose a receipt photo or PDF.", "error")
+                return redirect(url_for("receipts"))
+            if len(uploads) > 5:
+                flash("Upload at most five receipts at a time.", "error")
+                return redirect(url_for("receipts"))
+            created = []
+            for upload in uploads:
+                try:
+                    owner = owner_value(request.form.get("owner", str(g.user["slot"] or 0)))
+                    receipt_id, fields, error, confident = store_receipt(upload, owner)
+                    fsa = request.form.get("benefit")
+                    if fsa and any(b["id"] == fsa for b in open_benefits()):
+                        if add_benefit_item(fsa, "receipt", receipt_id):
+                            item = sql("SELECT id FROM benefit_item WHERE kind='receipt' AND ref=?", (receipt_id,)).fetchone()
+                            check_claim(item["id"])
+                        session["last_benefit"] = fsa
+                    elif "benefit" in request.form:
+                        session.pop("last_benefit", None)
+                    trip = request.form.get("report")
+                    if trip and sql("SELECT id FROM expense_report WHERE id=? AND status='open'", (trip,)).fetchone():
+                        sql("INSERT INTO expense_item (kind, ref, report) VALUES ('receipt', ?, ?)", (receipt_id, trip))
+                        session["last_trip"] = trip
+                    elif "report" in request.form:
+                        session.pop("last_trip", None)
+                    matched = match_receipts()
+                    db().commit()
+                    created.append(receipt_id)
+                    if error:
+                        flash(error, "error")
+                    elif confident:
+                        message = (f"Read {fields.get('merchant') or 'receipt'}: "
+                                   f"{money(fields['total'])} · {fields.get('category')}")
+                        flash(message + (" · matched to a bank transaction" if matched else ""), "success")
+                    else:
+                        flash("Receipt saved. Check the amount and date.", "success")
+                except ValueError as exc:
+                    db().rollback()
+                    flash(f"{upload.filename}: {exc}", "error")
+            if len(created) == 1:
+                return redirect(url_for("receipt_page", receipt_id=created[0]))
+            return redirect(url_for("receipts"))
+        status = request.args.get("status", "")
+        query, params = "SELECT * FROM receipt", []
+        if status in ("review", "confirmed"):
+            query += " WHERE status=?"
+            params.append(status)
+        page = max(1, min(100000, request.args.get("page", 1, type=int)))
+        rows = list(sql(query + " ORDER BY COALESCE(purchased, uploaded) DESC, uploaded DESC LIMIT 51 OFFSET ?",
+                        (*params, (page - 1) * 50)))
+        counts = {row["status"]: row["n"] for row in sql("SELECT status, COUNT(*) AS n FROM receipt GROUP BY status")}
+        return show("receipts.html", benefits_open=open_benefits(), receipts=rows[:50], more=len(rows) > 50, page=page, status=status,
+                    counts=counts, engine=engine_name())
+
+    def engine_name():
+        engines = ai_engines()
+        if engines:
+            return engines[0][0]
+        return "Tesseract" if receipt_ocr.tesseract_enabled() else None
+
+    def open_trips():
+        return list(sql("SELECT id, name, starts, ends FROM expense_report WHERE status='open' ORDER BY starts DESC"))
+
+    @app.get("/receipts/capture")
+    def receipt_capture():
+        return show("capture.html", engine=engine_name(), trips=open_trips(), benefits_open=open_benefits(),
+                    benefit_choice=request.args.get("benefit") or session.get("last_benefit"),
+                    trip=request.args.get("report") or session.get("last_trip"))
+
+    @app.get("/receipts/<receipt_id>")
+    def receipt_page(receipt_id):
+        receipt = get_receipt(receipt_id)
+        linked = None
+        candidates = []
+        if receipt["entry"]:
+            linked = sql("""SELECT entry.*, account.name AS account_name FROM entry JOIN account
+                            ON entry.account=account.id WHERE entry.id=?""", (receipt["entry"],)).fetchone()
+        elif receipt["total"] and receipt["purchased"]:
+            start = date.fromisoformat(receipt["purchased"])
+            low, high = -int(receipt["total"] * 1.25) - 100, -int(receipt["total"] * 0.8) + 100
+            candidates = list(sql(
+                """SELECT entry.*, account.name AS account_name FROM entry JOIN account ON entry.account=account.id
+                   LEFT JOIN receipt ON receipt.entry=entry.id
+                   LEFT JOIN excluded_entry ON entry.id=excluded_entry.entry
+                   WHERE receipt.id IS NULL AND excluded_entry.entry IS NULL
+                   AND entry.amount BETWEEN ? AND ? AND entry.posted BETWEEN ? AND ?
+                   ORDER BY ABS(entry.amount + ?), entry.posted LIMIT 8""",
+                (low, high, (start - timedelta(days=3)).isoformat(), (start + timedelta(days=10)).isoformat(),
+                 receipt["total"])))
+        accounts = list(sql("SELECT id,name,opened FROM account ORDER BY name"))
+        trip_row = sql("""SELECT expense_report.id, expense_report.name FROM expense_item
+                          JOIN expense_report ON expense_item.report=expense_report.id
+                          WHERE (expense_item.kind='receipt' AND expense_item.ref=?)
+                          OR (expense_item.kind='entry' AND expense_item.ref=?)""",
+                       (receipt_id, receipt["entry"] or "")).fetchone()
+        return show("receipt.html", receipt=receipt, items=json.loads(receipt["items"] or "[]"),
+                    trips=open_trips(), trip=trip_row, benefits_open=open_benefits(),
+                    benefit_row=sql("""SELECT benefit_item.status, benefit_item.amount, benefit_account.id, benefit_account.name
+                                       FROM benefit_item JOIN benefit_account ON benefit_item.account=benefit_account.id
+                                       WHERE (benefit_item.kind='receipt' AND benefit_item.ref=?)
+                                       OR (benefit_item.kind='entry' AND benefit_item.ref=?)""",
+                                    (receipt_id, receipt["entry"] or "")).fetchone(),
+                    linked=linked, candidates=candidates, accounts=accounts,
+                    categories=[c for c in CATEGORIES if c != "Transfer"])
+
+    @app.get("/receipts/<receipt_id>/file")
+    def receipt_file(receipt_id):
+        receipt = get_receipt(receipt_id)
+        row = sql("SELECT content FROM receipt_file WHERE receipt=?", (receipt_id,)).fetchone()
+        if not row:
+            abort(404)
+        pdf = receipt["mime"] == "application/pdf"
+        return send_file(io.BytesIO(bytes(row["content"])), mimetype=receipt["mime"], as_attachment=pdf,
+                         download_name=("receipt.pdf" if pdf else "receipt.jpg"))
+
+    @app.post("/receipts/<receipt_id>")
+    def save_receipt(receipt_id):
+        receipt = get_receipt(receipt_id)
+
+        def save():
+            form = request.form
+            merchant = label(form.get("merchant", ""), 120)
+            purchased = day(form.get("purchased", ""))
+            if purchased > date.today().isoformat():
+                raise ValueError("The purchase date cannot be in the future.")
+            total = cents(form.get("total", ""))
+            if total <= 0:
+                raise ValueError("Enter the receipt total as a positive amount. Use a negative ledger entry for refunds.")
+            tax = cents(form["tax"]) if form.get("tax", "").strip() else None
+            category = form.get("category")
+            if category not in CATEGORIES:
+                raise ValueError("Choose a category.")
+            notes = form.get("notes", "").strip()[:1000]
+            sql("""UPDATE receipt SET merchant=?, purchased=?, total=?, tax=?, category=?, owner=?, notes=?,
+                   status='confirmed' WHERE id=?""",
+                (merchant, purchased, total, tax, category, owner_value(form.get("owner")), notes, receipt_id))
+            if receipt["entry"]:
+                sql("UPDATE entry SET category=? WHERE id=?", (category, receipt["entry"]))
+            if form.get("remember"):
+                pattern = re.sub(r"\s*(#|store|no\.?)\s*[0-9-]+.*$", "", merchant, flags=re.I).strip()[:80]
+                if len(pattern) >= 3:
+                    sql("""INSERT INTO category_rule VALUES (?, ?, ?) ON CONFLICT (pattern)
+                           DO UPDATE SET category=excluded.category""", (uuid4().hex, pattern.casefold(), category))
+            matched = match_receipts() if not receipt["entry"] else 0
+            audit("Receipt saved", f"{merchant} · {money(total)} · {category}")
+            flash("Receipt saved." + (" Matched to a bank transaction." if matched else ""), "success")
+
+        return mutation(save, "receipt_page", receipt_id=receipt_id)
+
+    @app.post("/receipts/<receipt_id>/link")
+    def link_receipt_route(receipt_id):
+        receipt = get_receipt(receipt_id)
+
+        def save():
+            entry_id = request.form.get("entry", "")
+            if entry_id == "":
+                sql("UPDATE receipt SET entry=NULL WHERE id=?", (receipt_id,))
+                audit("Receipt unlinked", receipt["merchant"])
+                return
+            entry = sql("""SELECT entry.* FROM entry LEFT JOIN receipt ON receipt.entry=entry.id
+                           WHERE entry.id=? AND receipt.id IS NULL""", (entry_id,)).fetchone()
+            if not entry:
+                raise ValueError("That transaction is already linked to another receipt.")
+            link_receipt(receipt, entry)
+            audit("Receipt linked", receipt["merchant"], entry["account"])
+            flash("Receipt linked to the transaction.", "success")
+
+        return mutation(save, "receipt_page", receipt_id=receipt_id)
+
+    @app.post("/receipts/<receipt_id>/record")
+    def record_receipt(receipt_id):
+        receipt = get_receipt(receipt_id)
+
+        def save():
+            if receipt["entry"] or not receipt["total"] or not receipt["purchased"]:
+                raise ValueError("Save a total and date first. Linked receipts are already in the ledger.")
+            account = get_account(request.form.get("account", ""))
+            ledger_fields(account, receipt["purchased"], -receipt["total"])
+            entry_id = uuid4().hex
+            sql("INSERT INTO entry VALUES (?, ?, ?, ?, ?, ?)",
+                (entry_id, account["id"], receipt["purchased"], receipt["merchant"] or "Receipt",
+                 -receipt["total"], receipt["category"]))
+            sql("UPDATE receipt SET entry=?, status='confirmed' WHERE id=?", (entry_id, receipt_id))
+            audit("Receipt recorded", receipt["merchant"], account["id"])
+            flash(f"Recorded in {account['name']}.", "success")
+
+        return mutation(save, "receipt_page", receipt_id=receipt_id)
+
+    @app.post("/receipts/<receipt_id>/rescan")
+    def rescan_receipt(receipt_id):
+        receipt = get_receipt(receipt_id)
+
+        def save():
+            row = sql("SELECT content FROM receipt_file WHERE receipt=?", (receipt_id,)).fetchone()
+            fields, engine, error = receipt_ocr.read_receipt(bytes(row["content"]), receipt["mime"], household_rules(),
+                                                             engines=ai_engines())
+            if error or engine == "Manual":
+                raise ValueError(error or "No OCR engine is configured.")
+            sql("""UPDATE receipt SET merchant=?, purchased=?, total=?, tax=?, category=?, payment=?, items=?,
+                   ocr_text=?, engine=? WHERE id=?""",
+                (fields.get("merchant") or receipt["merchant"], fields.get("purchased") or receipt["purchased"],
+                 fields.get("total") or receipt["total"], fields.get("tax"), fields.get("category"),
+                 fields.get("payment") or "", json.dumps(fields.get("items") or []), fields.get("text") or "",
+                 engine, receipt_id))
+            audit("Receipt rescanned", engine)
+            flash(f"Receipt read again with {engine}.", "success")
+
+        return mutation(save, "receipt_page", receipt_id=receipt_id)
+
+    @app.post("/receipts/<receipt_id>/delete")
+    def delete_receipt(receipt_id):
+        receipt = get_receipt(receipt_id)
+        sql("DELETE FROM receipt_file WHERE receipt=?", (receipt_id,))
+        sql("DELETE FROM receipt WHERE id=?", (receipt_id,))
+        audit("Receipt deleted", receipt["merchant"] or receipt["filename"])
+        db().commit()
+        flash("Receipt deleted. Its ledger transaction, if any, was kept.", "success")
+        return redirect(url_for("receipts"))
+
+    # ------------------------------------------------------------------ reports
+    @app.get("/reports")
+    def reports():
+        args = request.args
+        preset = args.get("preset", "")
+        try:
+            if preset == "all":
+                earliest = sql("""SELECT MIN(d) AS d FROM (SELECT MIN(posted) AS d FROM entry
+                                  UNION ALL SELECT MIN(purchased) AS d FROM receipt) dates""").fetchone()["d"]
+                start, end = earliest or date.today().isoformat(), date.today().isoformat()
+            elif preset:
+                start, end = preset_range(preset)
+            else:
+                default_start, default_end = preset_range("month")
+                start = day(args.get("start") or default_start)
+                end = day(args.get("end") or default_end)
+        except ValueError:
+            start, end = preset_range("month")
+            flash("Dates must be YYYY-MM-DD.", "error")
+        if start > end:
+            start, end = end, start
+        chosen = [c for c in args.getlist("category") if c in CATEGORIES]
+        account = args.get("account") or None
+        if account:
+            get_account(account)
+        default_group = "merchant" if len(chosen) == 1 else "category"
+        group = args.get("group") if args.get("group") in ("category", "month", "merchant", "account") else default_group
+        clause, params = scope_clause()
+        include_funds = args.get("funds") == "1"
+        rows = activity_rows(start, end, owner=params[0] if params else None, account=account, include_funds=include_funds)
+        if chosen:
+            rows = [r for r in rows if r["category"] in chosen]
+        search = args.get("q", "").strip()[:60]
+        if search:
+            names = merchant_names()
+            rows = [r for r in rows if matches_merchant(r, search, names)]
+        # Uncategorized money coming in is far more likely a payment or deposit than a refund.
+        spend_rows = [r for r in rows if is_spending(r)]
+        spending = -sum(r["amount"] for r in spend_rows)
+        income = sum(r["amount"] for r in rows if r["category"] == "Income")
+        key = {
+            "category": lambda r: r["category"],
+            "month": lambda r: r["posted"][:7],
+            "merchant": lambda r: merchant_key(r["memo"]),
+            "account": lambda r: r["account_name"],
+        }[group]
+        groups = {}
+        for row in spend_rows:
+            bucket = groups.setdefault(key(row), {"name": key(row), "total": 0, "count": 0})
+            bucket["total"] -= row["amount"]
+            bucket["count"] += 1
+        ordered = sorted(groups.values(), key=(lambda b: b["name"]) if group == "month" else (lambda b: -b["total"]))
+        if args.get("format") == "csv":
+            out = io.StringIO()
+            writer = csv.writer(out)
+            writer.writerow(["Date", "Description", "Category", "Account", "Owner", "Amount", "Source", "Has receipt"])
+            owners = owner_labels()
+            for row in rows:
+                writer.writerow([row["posted"], row["memo"], row["category"], row["account_name"],
+                                 owners.get(row["owner"], ""), f"{Decimal(row['amount']) / 100:.2f}",
+                                 row["source"], "yes" if row["receipt"] else ""])
+            response = app.response_class(out.getvalue(), mimetype="text/csv")
+            response.headers["Content-Disposition"] = f'attachment; filename="spending-{start}-to-{end}.csv"'
+            return response
+        days = (date.fromisoformat(end) - date.fromisoformat(start)).days + 1
+        by_month = {}
+        for row in spend_rows:
+            by_month[row["posted"][:7]] = by_month.get(row["posted"][:7], 0) - row["amount"]
+        months, cursor = [], date.fromisoformat(start).replace(day=1)
+        while cursor.isoformat()[:7] <= end[:7]:
+            months.append((cursor.strftime("%b %y" if start[:4] != end[:4] else "%b"), by_month.get(cursor.isoformat()[:7], 0)))
+            cursor = (cursor + timedelta(days=32)).replace(day=1)
+        by_category = {}
+        for row in spend_rows:
+            by_category[row["category"]] = by_category.get(row["category"], 0) - row["amount"]
+        return show("reports.html", trend=columns(months) if len(months) > 1 else None, search=search,
+                    include_funds=include_funds, funds_paid=funds_paid(start, end, params[0] if params else None),
+                    chart=donut(list(by_category.items())), start=start, end=end, chosen=chosen, account=account, group=group,
+                    rows=rows[:1000], truncated=len(rows) > 1000, count=len(rows), spending=spending,
+                    income=income, groups=ordered, group_max=max((b["total"] for b in ordered), default=1) or 1,
+                    per_day=spending // days if days else 0, days=days, categories=CATEGORIES,
+                    accounts=list(sql("SELECT id,name FROM account ORDER BY name")),
+                    query=request.query_string.decode())
+
+    # ------------------------------------------------------------------ category rules
+    @app.route("/rules", methods=["GET", "POST"])
+    def rules():
+        if request.method == "POST":
+            def save():
+                pattern = label(request.form.get("pattern", ""), 80).casefold()
+                category = request.form.get("category")
+                if category not in CATEGORIES or len(pattern) < 2:
+                    raise ValueError("Enter at least two characters and choose a category.")
+                sql("""INSERT INTO category_rule VALUES (?, ?, ?) ON CONFLICT (pattern)
+                       DO UPDATE SET category=excluded.category""", (uuid4().hex, pattern, category))
+                audit("Category rule saved", f"{pattern} → {category}")
+                flash("Rule saved. Use “Apply rules” to update existing uncategorized transactions.", "success")
+
+            return mutation(save, "rules")
+        uncategorized = list(sql("""SELECT memo, COUNT(*) AS n, SUM(amount) AS total FROM entry
+                                    WHERE category='Uncategorized' GROUP BY memo ORDER BY n DESC, memo LIMIT 25"""))
+        return show("rules.html", rules=list(sql("SELECT * FROM category_rule ORDER BY pattern")),
+                    categories=CATEGORIES, uncategorized=uncategorized)
+
+    @app.post("/rules/<rule_id>/delete")
+    def delete_rule(rule_id):
+        sql("DELETE FROM category_rule WHERE id=?", (rule_id,))
+        audit("Category rule deleted", rule_id[:8])
+        db().commit()
+        return redirect(url_for("rules"))
+
+    @app.post("/rules/apply")
+    def apply_rules():
+        rules_list = household_rules()
+        changed = 0
+        for row in list(sql("SELECT id, memo FROM entry WHERE category='Uncategorized'")):
+            category = guess_category(row["memo"], rules_list)
+            if category:
+                changed += sql("UPDATE entry SET category=? WHERE id=?", (category, row["id"])).rowcount
+        audit("Category rules applied", f"{changed} transactions categorized")
+        db().commit()
+        flash(f"{changed} uncategorized transactions were categorized.", "success")
+        return redirect(url_for("rules"))
+
+    # ------------------------------------------------------------------ bank connections
+    def access_url(connection):
+        return cipher.decrypt(connection["secret"].encode()).decode()
+
+    @app.route("/connections", methods=["GET", "POST"])
+    def connections():
+        if request.method == "POST":
+            def save():
+                token = request.form.get("token", "").strip()
+                if not token or len(token) > 2000:
+                    raise ValueError("Paste the setup token from SimpleFIN.")
+                url = simplefin.claim(token)
+                connection_id = uuid4().hex
+                sql("INSERT INTO bank_connection VALUES (?, ?, ?, ?, ?, NULL, '')",
+                    (connection_id, "SimpleFIN", simplefin.describe_access(url),
+                     cipher.encrypt(url.encode()).decode(), datetime.now(timezone.utc).isoformat()))
+                db().commit()  # keep the claimed token even if the first fetch fails
+                discover(sql("SELECT * FROM bank_connection WHERE id=?", (connection_id,)).fetchone())
+                audit("Bank connected", "SimpleFIN")
+                flash("Connected. Link each bank account below, then sync.", "success")
+
+            return mutation(save, "connections")
+        rows = []
+        for connection in sql("SELECT * FROM bank_connection ORDER BY created"):
+            links = list(sql("""SELECT bank_link.*, account.name AS account_name, account.kind AS account_kind,
+                                       account.owner AS account_owner FROM bank_link
+                                LEFT JOIN account ON bank_link.account=account.id
+                                WHERE connection=? ORDER BY remote_org, remote_name""", (connection["id"],)))
+            rows.append((connection, [dict(link, ledger=None) for link in links]))
+        names = {}
+        for _, links in rows:
+            for link in links:
+                if link["account"]:
+                    names[link["remote_name"]] = names.get(link["remote_name"], 0) + 1
+        for _, links in rows:
+            for link in links:
+                if link["account"] and link["balance_date"]:
+                    acct = get_account(link["account"])
+                    link["ledger"] = balance(acct, link["balance_date"])
+                link["kind_choice"] = link["account_kind"] or guess_kind(link)
+                link["owner_choice"] = link["account_owner"] if link["account"] else 0
+                # The same card can arrive through two institutions (e.g. Amazon and Synchrony).
+                link["twin"] = bool(link["account"]) and names.get(link["remote_name"], 0) > 1
+        return show("connections.html", connections=rows, link_form=LINK_FORM,
+                    accounts=list(sql("SELECT id,name FROM account ORDER BY name")))
+
+    def guess_kind(link):
+        words = f"{link['remote_name']} {link['remote_org']}".casefold()
+        if (link["balance"] or 0) < 0 or any(w in words for w in ("card", "credit", "visa", "mastercard", "amex")):
+            return "Credit card"
+        if "saving" in words:
+            return "Savings"
+        return "Checking"
+
+    def discover(connection):
+        accounts, errors = simplefin.fetch(access_url(connection), date.today() - timedelta(days=7))
+        for remote in accounts:
+            sql("""INSERT INTO bank_link (connection, remote, remote_name, remote_org, balance, balance_date)
+                   VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (connection, remote) DO UPDATE SET
+                   remote_name=excluded.remote_name, remote_org=excluded.remote_org,
+                   balance=excluded.balance, balance_date=excluded.balance_date""",
+                (connection["id"], remote["id"], remote["name"], remote["org"], remote["balance"],
+                 remote["balance_date"]))
+        if accounts:  # an empty answer may be an outage, so never forget accounts on one
+            # Unlinked accounts the bank no longer reports (e.g. removed on SimpleFIN) drop off the Banks page.
+            reported = [remote["id"] for remote in accounts]
+            sql(f"""DELETE FROM bank_link WHERE connection=? AND account IS NULL
+                    AND remote NOT IN ({",".join("?" * len(reported))})""", (connection["id"], *reported))
+        return errors
+
+    LINK_FORM = "links-3"  # bump when the Banks page form changes, so an outdated open page can't save
+
+    @app.post("/connections/<connection_id>/link")
+    def link_accounts(connection_id):
+        connection = sql("SELECT * FROM bank_connection WHERE id=?", (connection_id,)).fetchone() or abort(404)
+
+        def save():
+            if request.form.get("form") != LINK_FORM:
+                raise ValueError("This page was out of date (the app was updated after you opened it), so nothing "
+                                 "was saved. Reload the page and make your changes again.")
+            history = request.form.get("history", "90")
+            days = int(history) if history in ("30", "90", "180", "365", "730") else 90
+            links = list(sql("SELECT * FROM bank_link WHERE connection=?", (connection_id,)))
+            fresh = {}
+            for link in links:
+                choice = request.form.get(f"account-{link['remote']}", "")
+                if choice == "new":
+                    kind = request.form.get(f"kind-{link['remote']}")
+                    if kind not in KINDS:
+                        raise ValueError("Choose an account type for each new account.")
+                    owner = owner_value(request.form.get(f"owner-{link['remote']}", "0"))
+                    name = label(request.form.get(f"name-{link['remote']}", "") or link["remote_name"], 120)
+                    fresh[link["remote"]] = (kind, owner, link, name)
+                elif choice == "":
+                    sql("UPDATE bank_link SET account=NULL WHERE connection=? AND remote=?", (connection_id, link["remote"]))
+                else:
+                    account = get_account(choice)
+                    sql("UPDATE bank_link SET account=? WHERE connection=? AND remote=?",
+                        (choice, connection_id, link["remote"]))
+                    if choice == link["account"]:
+                        kind = request.form.get(f"kind-{link['remote']}", account["kind"])
+                        owner = owner_value(request.form.get(f"owner-{link['remote']}", str(account["owner"])))
+                        if kind not in KINDS:
+                            raise ValueError("Choose an account type for each account.")
+                        name = label(request.form.get(f"name-{link['remote']}", "") or account["name"], 120)
+                        if (kind, owner, name) != (account["kind"], account["owner"], account["name"]):
+                            sql("UPDATE account SET kind=?, owner=?, name=? WHERE id=?", (kind, owner, name, choice))
+                            audit("Account updated", f"{name} · {kind} · {owner_labels()[owner]}", choice)
+            if fresh:
+                start = date.today() - timedelta(days=days)
+                remote_accounts, _ = simplefin.fetch(access_url(connection), start)
+                by_id = {a["id"]: a for a in remote_accounts}
+                for remote_id, (kind, owner, link, name) in fresh.items():
+                    remote = by_id.get(remote_id)
+                    if not remote or remote["balance"] is None:
+                        raise ValueError(f"SimpleFIN did not return {link['remote_name']}. Try again later.")
+                    txns = [t for t in remote["transactions"] if t[1] <= date.today().isoformat()]
+                    opened = (date.fromisoformat(min(t[1] for t in txns)) - timedelta(days=1)).isoformat() \
+                        if txns else (date.fromisoformat(remote["balance_date"]) - timedelta(days=1)).isoformat()
+                    opening = remote["balance"] - sum(t[3] for t in txns if t[1] <= remote["balance_date"])
+                    account_id = uuid4().hex
+                    institution = next((i for i in INSTITUTIONS if i.casefold() in remote["org"].casefold()), "Other")
+                    sql("INSERT INTO account VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (account_id, name, institution, kind, owner, opening, opened))
+                    sql("UPDATE bank_link SET account=? WHERE connection=? AND remote=?",
+                        (account_id, connection_id, remote_id))
+                    audit("Account created", f"{kind} from SimpleFIN", account_id)
+            db().commit()
+            result = sync_connection(sql("SELECT * FROM bank_connection WHERE id=?", (connection_id,)).fetchone(),
+                                     g.user["username"], days=days)
+            flash(result, "success")
+
+        return mutation(save, "connections")
+
+    def save_pending(account_id, remote):
+        """Keep the bank's latest pending items and available balance for display only;
+        they never count in balances, reports or budgets until they post."""
+        pending = remote.get("pending") or []
+        sql("DELETE FROM pending_entry WHERE account=?", (account_id,))
+        for txn_id, seen, memo, amount in pending:
+            sql("INSERT INTO pending_entry VALUES (?, ?, ?, ?, ?) ON CONFLICT (account,id) DO NOTHING",
+                (account_id, txn_id, seen, memo, amount))
+        sql("""INSERT INTO bank_available VALUES (?, ?, ?, ?, ?) ON CONFLICT (account) DO UPDATE SET
+               available=excluded.available, pending_total=excluded.pending_total,
+               pending_count=excluded.pending_count, as_of=excluded.as_of""",
+            (account_id, remote.get("available"), sum(item[3] for item in pending), len(pending),
+             datetime.now(timezone.utc).isoformat()))
+
+    def forget_unlinked_pending():
+        linked = "SELECT account FROM bank_link WHERE account IS NOT NULL"
+        sql(f"DELETE FROM pending_entry WHERE account NOT IN ({linked})")
+        sql(f"DELETE FROM bank_available WHERE account NOT IN ({linked})")
+
+    def sync_connection(connection, actor, days=None):
+        links = {row["remote"]: row for row in sql(
+            "SELECT * FROM bank_link WHERE connection=? AND account IS NOT NULL", (connection["id"],))}
+        if not links:
+            return "No bank accounts are linked yet."
+        if days:
+            start = date.today() - timedelta(days=days)
+        elif connection["last_sync"]:
+            start = date.fromisoformat(connection["last_sync"][:10]) - timedelta(days=10)
+        else:
+            start = date.today() - timedelta(days=90)
+        try:
+            remote_accounts, errors = simplefin.fetch(access_url(connection), start)
+        except simplefin.SimpleFINError as exc:
+            sql("UPDATE bank_connection SET last_status=? WHERE id=?", (str(exc), connection["id"]))
+            db().commit()
+            raise
+        added = 0
+        for remote in remote_accounts:
+            link = links.get(remote["id"])
+            if not link:
+                continue
+            account = get_account(link["account"])
+            rows = [(posted, memo, amount, "simplefin:" + txn_id)
+                    for txn_id, posted, memo, amount in remote["transactions"]]
+            inserted, _ = insert_rows(account, rows, strict=False, skip_out_of_range=True)
+            added += inserted
+            sql("UPDATE bank_link SET balance=?, balance_date=?, remote_name=? WHERE connection=? AND remote=?",
+                (remote["balance"], remote["balance_date"], remote["name"], connection["id"], remote["id"]))
+            if remote["balance"] is not None and account["opened"] <= remote["balance_date"] <= date.today().isoformat():
+                sql("""INSERT INTO statement VALUES (?, ?, ?) ON CONFLICT (account,ending)
+                       DO UPDATE SET observed=excluded.observed""", (account["id"], remote["balance_date"], remote["balance"]))
+            save_pending(account["id"], remote)
+            audit("Bank sync", f"{inserted} added", account["id"], actor=actor)
+        forget_unlinked_pending()
+        matched = match_receipts()
+        settle_bills(actor)
+        db().commit()
+        refresh_suggestions()
+        status = f"{added} new transactions" + (f" · {matched} receipts matched" if matched else "")
+        if errors:
+            status += " · Bank messages: " + "; ".join(errors)[:400]
+        sql("UPDATE bank_connection SET last_sync=?, last_status=? WHERE id=?",
+            (datetime.now(timezone.utc).isoformat(), status, connection["id"]))
+        db().commit()
+        return status
+
+    @app.post("/connections/<connection_id>/sync")
+    def sync_now(connection_id):
+        connection = sql("SELECT * FROM bank_connection WHERE id=?", (connection_id,)).fetchone() or abort(404)
+        try:
+            discover(connection)
+            db().commit()
+            flash(sync_connection(connection, g.user["username"]), "success")
+        except simplefin.SimpleFINError as exc:
+            db().rollback()
+            flash(str(exc), "error")
+        return redirect(url_for("connections"))
+
+    @app.post("/connections/<connection_id>/delete")
+    def delete_connection(connection_id):
+        sql("DELETE FROM bank_link WHERE connection=?", (connection_id,))
+        sql("DELETE FROM bank_connection WHERE id=?", (connection_id,))
+        forget_unlinked_pending()
+        audit("Bank disconnected", "SimpleFIN")
+        db().commit()
+        flash("Connection removed. Imported transactions and accounts were kept. "
+              "Also revoke the token on the SimpleFIN website.", "success")
+        return redirect(url_for("connections"))
+
+    @app.cli.command("sync")
+    def sync_cli():
+        """Sync every bank connection (run from cron)."""
+        failures = 0
+        for connection in list(sql("SELECT * FROM bank_connection")):
+            try:
+                discover(connection)
+                click.echo(f"{connection['label']}: {sync_connection(connection, 'scheduled sync')}")
+            except (simplefin.SimpleFINError, ValueError) as exc:
+                db().rollback()
+                failures += 1
+                click.echo(f"{connection['label']}: {exc}", err=True)
+        if failures:
+            raise SystemExit(1)
+
+    # ------------------------------------------------------------------ installable app
+    @app.get("/manifest.webmanifest")
+    def manifest():
+        response = send_file(Path(__file__).with_name("static") / "manifest.webmanifest",
+                             mimetype="application/manifest+json")
+        return response
+
+    @app.get("/sw.js")
+    def service_worker():
+        response = send_file(Path(__file__).with_name("static") / "sw.js", mimetype="text/javascript")
+        response.headers["Service-Worker-Allowed"] = "/"
+        return response
+
+    # ------------------------------------------------------------------ budgets
+    def is_spending(row):
+        # Uncategorized money coming in is far more likely a payment or deposit than a refund.
+        return row["category"] not in NON_SPENDING and not (row["category"] == "Uncategorized" and row["amount"] > 0)
+
+    def month_range(raw=None):
+        try:
+            first = date.fromisoformat((raw or "") + "-01") if raw else date.today().replace(day=1)
+        except ValueError:
+            first = date.today().replace(day=1)
+        last = (first + timedelta(days=32)).replace(day=1) - timedelta(days=1)
+        return first, last
+
+    def budget_rows(first, last, owner=None):
+        spent = {}
+        for row in activity_rows(first.isoformat(), last.isoformat(), owner=owner):
+            if is_spending(row):
+                spent[row["category"]] = spent.get(row["category"], 0) - row["amount"]
+        rows = []
+        for budget in sql("SELECT * FROM budget ORDER BY category"):
+            info = budget_status(max(0, spent.get(budget["category"], 0)), budget["amount"], date.today(), first, last)
+            rows.append(dict(info, category=budget["category"]))
+        order = {"over": 0, "close": 1, "ok": 2}
+        rows.sort(key=lambda r: (order[r["status"]], -r["share"]))
+        budgeted = {r["category"] for r in rows}
+        unbudgeted = sum(v for k, v in spent.items() if k not in budgeted and v > 0)
+        return rows, unbudgeted, spent
+
+    @app.route("/budgets", methods=["GET", "POST"])
+    def budgets():
+        if request.method == "POST":
+            def save():
+                category = request.form.get("category")
+                if category not in CATEGORIES or category in NON_SPENDING:
+                    raise ValueError("Choose a spending category.")
+                amount = cents(request.form.get("amount", ""))
+                if amount <= 0:
+                    raise ValueError("Enter a monthly amount above zero.")
+                sql("""INSERT INTO budget VALUES (?, ?) ON CONFLICT (category)
+                       DO UPDATE SET amount=excluded.amount""", (category, amount))
+                audit("Budget set", f"{category} · {money(amount)} a month")
+                flash(f"{category} budget set to {money(amount)} a month.", "success")
+
+            return mutation(save, "budgets", month=request.args.get("month"))
+        first, last = month_range(request.args.get("month"))
+        clause, params = scope_clause()
+        rows, unbudgeted, spent = budget_rows(first, last, owner=params[0] if params else None)
+        # Suggestions: average monthly spending over the three full months before this one.
+        history_start = (first - timedelta(days=1)).replace(day=1)
+        for _ in range(2):
+            history_start = (history_start - timedelta(days=1)).replace(day=1)
+        history = {}
+        for row in activity_rows(history_start.isoformat(), (first - timedelta(days=1)).isoformat()):
+            if is_spending(row):
+                history[row["category"]] = history.get(row["category"], 0) - row["amount"]
+        suggest = {k: -(-v // 3 // 1000) * 1000 for k, v in history.items() if v > 0}
+        budgeted = {r["category"] for r in rows}
+        candidates = sorted(((c, suggest.get(c, 0), spent.get(c, 0)) for c in CATEGORIES
+                             if c not in NON_SPENDING and c not in budgeted),
+                            key=lambda item: (-item[1], item[0]))
+        total = sum(r["amount"] for r in rows)
+        total_spent = sum(r["spent"] for r in rows)
+        prev = (first - timedelta(days=1)).strftime("%Y-%m")
+        nxt = (last + timedelta(days=1)).strftime("%Y-%m")
+        return show("budgets.html", rows=rows, unbudgeted=unbudgeted, candidates=candidates, suggest=suggest,
+                    month=first.strftime("%Y-%m"), month_label=first.strftime("%B %Y"), prev=prev,
+                    next=nxt if last < date.today() else None, total=total, total_spent=total_spent,
+                    overall=budget_status(total_spent, total, date.today(), first, last) if total else None)
+
+    @app.post("/budgets/delete")
+    def delete_budget():
+        category = request.form.get("category", "")
+        if sql("DELETE FROM budget WHERE category=?", (category,)).rowcount:
+            audit("Budget removed", category)
+        db().commit()
+        return redirect(url_for("budgets"))
+
+    # ------------------------------------------------------------------ recurring charges
+    def recurring_charges():
+        since = (date.today() - timedelta(days=400)).isoformat()
+        entries = [dict(row) for row in sql(
+            """SELECT entry.posted, entry.memo, entry.amount, entry.category, entry.account FROM entry
+               LEFT JOIN excluded_entry ON entry.id=excluded_entry.entry
+               WHERE excluded_entry.entry IS NULL AND entry.posted>=?""", (since,))]
+        states = {row["key"]: dict(row) for row in sql("SELECT * FROM recurring_state")}
+        names = {row["id"]: row["name"] for row in sql("SELECT id,name FROM account")}
+        bills_now = list(sql("SELECT account, amount, name FROM bill WHERE active=1"))
+        found = detect_recurring(entries)
+        for item in found:
+            item["state"] = states.get(item["key"], {}).get("state")
+            item["account_name"] = names.get(item["account"], "")
+            # A bill you already set up by hand counts as tracking this charge.
+            if item["state"] is None and any(
+                    b["account"] == item["account"] and abs(b["amount"] - item["last"]) <= b["amount"] * 0.1
+                    for b in bills_now):
+                item["state"] = "tracked"
+        return found
+
+    @app.get("/recurring")
+    def recurring():
+        found = recurring_charges()
+        active = [r for r in found if r["active"] and r["state"] != "dismissed"]
+        return show("recurring.html", active=active,
+                    stopped=[r for r in found if not r["active"] and r["state"] != "dismissed"],
+                    dismissed=[r for r in found if r["state"] == "dismissed"],
+                    monthly=sum(r["monthly"] for r in active), yearly=sum(r["yearly"] for r in active))
+
+    @app.post("/recurring/<action>")
+    def recurring_action(action):
+        key = request.form.get("key", "")
+        back = request.form.get("next") if request.form.get("next") in ("inbox", "recurring") else "recurring"
+
+        def save():
+            item = next((r for r in recurring_charges() if r["key"] == key), None)
+            if not item or action not in ("track", "dismiss", "restore"):
+                abort(404)
+            now = datetime.now(timezone.utc).isoformat()
+            if action == "restore":
+                sql("DELETE FROM recurring_state WHERE key=?", (key,))
+                return
+            bill_id = None
+            if action == "track":
+                if not item["bill_cadence"]:
+                    raise ValueError("Only monthly, quarterly and yearly charges can be tracked as bills.")
+                bill_id = create_bill(get_account(item["account"]), label(item["name"], 120), item["last"],
+                                      item["next_date"], item["bill_cadence"])
+                flash(f"{item['name']} added to Bills, next due {item['next_date']}.", "success")
+            sql("""INSERT INTO recurring_state VALUES (?, ?, ?, ?) ON CONFLICT (key)
+                   DO UPDATE SET state=excluded.state, bill=excluded.bill, updated=excluded.updated""",
+                (key, "tracked" if action == "track" else "dismissed", bill_id, now))
+            audit("Recurring charge " + ("tracked" if action == "track" else "dismissed"), item["name"])
+
+        return mutation(save, back)
+
+    # ------------------------------------------------------------------ cash flow
+    def monthly_flow(start, end, owner=None):
+        """Income, spending and the ratio between them, month by month."""
+        months, cursor = {}, date.fromisoformat(start).replace(day=1)
+        while cursor.isoformat()[:7] <= end[:7]:
+            month_end = (cursor + timedelta(days=32)).replace(day=1) - timedelta(days=1)
+            months[cursor.isoformat()[:7]] = dict(month=cursor.isoformat()[:7], label=cursor.strftime("%b %Y"),
+                                                  first=cursor.isoformat(), last=min(month_end.isoformat(), end),
+                                                  short=cursor.strftime("%b"), income=0, spending=0,
+                                                  unsorted=0, unsorted_count=0)
+            cursor = (cursor + timedelta(days=32)).replace(day=1)
+        sources, categories = {}, {}
+        for row in activity_rows(start, end, owner=owner):
+            bucket = months.get(row["posted"][:7])
+            if bucket is None:
+                continue
+            if row["category"] == "Income":
+                bucket["income"] += row["amount"]
+                key = merchant_key(row["memo"])
+                sources[key] = sources.get(key, 0) + row["amount"]
+            elif row["category"] == "Uncategorized" and row["amount"] > 0:
+                bucket["unsorted"] += row["amount"]
+                bucket["unsorted_count"] += 1
+            elif is_spending(row):
+                bucket["spending"] -= row["amount"]
+                categories[row["category"]] = categories.get(row["category"], 0) - row["amount"]
+        rows = list(months.values())
+        # Skip months before any data exists so they don't drag down the averages.
+        while len(rows) > 1 and not (rows[0]["income"] or rows[0]["spending"] or rows[0]["unsorted"]):
+            rows.pop(0)
+        for row in rows:
+            row["net"] = row["income"] - row["spending"]
+            row.update(flow_ratio(row["income"], row["spending"]))
+        income = sum(r["income"] for r in rows)
+        spending = sum(r["spending"] for r in rows)
+        totals = dict(income=income, spending=spending, net=income - spending, **flow_ratio(income, spending),
+                      unsorted=sum(r["unsorted"] for r in rows), unsorted_count=sum(r["unsorted_count"] for r in rows),
+                      months=len(rows), avg_income=income // max(len(rows), 1), avg_spending=spending // max(len(rows), 1))
+        return rows, totals, sorted(sources.items(), key=lambda kv: -kv[1]), \
+            sorted(((k, v) for k, v in categories.items() if v > 0), key=lambda kv: -kv[1])
+
+    @app.get("/cashflow")
+    def cashflow():
+        preset = request.args.get("preset", "12-months")
+        start, end = preset_range(preset)
+        clause, params = scope_clause()
+        rows, totals, sources, categories = monthly_flow(start, end, owner=params[0] if params else None)
+        complete = [r for r in rows if r["income"] > 0]
+        best = min(complete, key=lambda r: r["ratio"]) if complete else None
+        worst = max(complete, key=lambda r: r["ratio"]) if complete else None
+        label = (lambda r: r["short"]) if len(rows) <= 12 and start[:4] == end[:4] else (lambda r: r["short"] + " " + r["month"][2:4])
+        return show("cashflow.html", rows=rows, totals=totals, funds_paid=funds_paid(start, end, params[0] if params else None), sources=sources[:8], categories=categories[:8],
+                    chart=paired_columns([(label(r), r["income"], r["spending"]) for r in rows]),
+                    best=best, worst=worst, start=start, end=end, preset=preset)
+
+    # ------------------------------------------------------------------ savings
+    def savings_accounts(owner=None):
+        marks = ",".join("?" * len(SAVINGS_KINDS))
+        query = f"SELECT * FROM account WHERE kind IN ({marks})"
+        params = list(SAVINGS_KINDS)
+        if owner is not None:
+            query += " AND owner=?"
+            params.append(owner)
+        today = date.today().isoformat()
+        rows = [dict(row) for row in sql(query + " ORDER BY name", params)]
+        for account in rows:
+            account["balance"] = balance(account, today) if account["opened"] <= today else 0
+        return rows
+
+    def savings_added(accounts, start, end):
+        """Net money added to the given accounts between two dates (deposits, interest and
+        growth minus withdrawals)."""
+        if not accounts:
+            return 0
+        marks = ",".join("?" * len(accounts))
+        return sql(f"""SELECT COALESCE(SUM(entry.amount),0) AS total FROM entry
+                       LEFT JOIN excluded_entry ON entry.id=excluded_entry.entry
+                       WHERE excluded_entry.entry IS NULL AND entry.account IN ({marks})
+                       AND entry.posted BETWEEN ? AND ?""",
+                   (*[a["id"] for a in accounts], start, end)).fetchone()["total"]
+
+    def full_months(count):
+        """The last ``count`` complete calendar months, as (start, end) ISO dates."""
+        end = date.today().replace(day=1) - timedelta(days=1)
+        start = end.replace(day=1)
+        for _ in range(count - 1):
+            start = (start - timedelta(days=1)).replace(day=1)
+        return start.isoformat(), end.isoformat()
+
+    def goals_with_progress():
+        balances = {a["id"]: a["balance"] for a in savings_accounts()}
+        for row in sql("SELECT id, opening, opened FROM account"):
+            balances.setdefault(row["id"], balance(row, date.today().isoformat()))
+        return goal_progress([dict(row) for row in sql("SELECT * FROM savings_goal")], balances)
+
+    def essential_monthly(months=6):
+        start, end = full_months(months)
+        total = sum(-r["amount"] for r in activity_rows(start, end) if r["category"] in ESSENTIAL and is_spending(r))
+        return max(0, total // months)
+
+    @app.route("/savings", methods=["GET", "POST"])
+    def savings():
+        if request.method == "POST":
+            def save():
+                form = request.form
+                target = cents(form.get("target", ""))
+                if target <= 0:
+                    raise ValueError("Enter a target above zero.")
+                target_date = day(form["target_date"]) if form.get("target_date", "").strip() else None
+                account = form.get("account") or None
+                if account:
+                    get_account(account)
+                saved = cents(form["saved"]) if form.get("saved", "").strip() and not account else 0
+                priority = form.get("priority", "1")
+                if priority not in ("1", "2", "3"):
+                    raise ValueError("Choose a priority.")
+                goal_id = form.get("goal") or uuid4().hex
+                values = (label(form.get("name", ""), 80), target, target_date, account, saved, int(priority))
+                if form.get("goal"):
+                    if not sql("UPDATE savings_goal SET name=?, target=?, target_date=?, account=?, saved=?, priority=? WHERE id=?",
+                               (*values, goal_id)).rowcount:
+                        abort(404)
+                    flash("Goal saved.", "success")
+                else:
+                    sql("INSERT INTO savings_goal VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        (goal_id, *values, datetime.now(timezone.utc).isoformat()))
+                    flash(f"Goal “{values[0]}” added.", "success")
+                audit("Savings goal saved", values[0])
+
+            return mutation(save, request.form.get("next") if request.form.get("next") == "savings_plan" else "savings")
+        clause, params = scope_clause()
+        owner = params[0] if params else None
+        accounts = savings_accounts(owner)
+        month_start, today = date.today().replace(day=1).isoformat(), date.today().isoformat()
+        for account in accounts:
+            account["added_month"] = savings_added([account], month_start, today)
+        six_start, six_end = full_months(6)
+        added_avg = savings_added(accounts, six_start, six_end) // 6
+        # Balance at each month end for the last 12 months.
+        points, cursor = [], date.today().replace(day=1)
+        for _ in range(11):
+            cursor = (cursor - timedelta(days=1)).replace(day=1)
+        while cursor <= date.today():
+            month_end = min((cursor + timedelta(days=32)).replace(day=1) - timedelta(days=1), date.today())
+            total = sum(balance(a, month_end.isoformat()) for a in accounts if a["opened"] <= month_end.isoformat())
+            points.append((cursor.strftime("%b"), total))
+            cursor = (cursor + timedelta(days=32)).replace(day=1)
+        while len(points) > 1 and points[0][1] == 0:
+            points.pop(0)
+        goals = goals_with_progress()
+        essentials = essential_monthly()
+        total = sum(a["balance"] for a in accounts)
+        return show("savings.html", accounts=accounts, total=total, added_month=sum(a["added_month"] for a in accounts),
+                    added_avg=added_avg, trend=columns(points) if len(points) > 1 else None, goals=goals,
+                    essentials=essentials, all_accounts=list(sql("SELECT id, name, kind FROM account ORDER BY name")),
+                    savings_kinds=SAVINGS_KINDS)
+
+    @app.post("/savings/<goal_id>/delete")
+    def delete_goal(goal_id):
+        row = sql("SELECT name FROM savings_goal WHERE id=?", (goal_id,)).fetchone() or abort(404)
+        sql("DELETE FROM savings_goal WHERE id=?", (goal_id,))
+        audit("Savings goal deleted", row["name"])
+        db().commit()
+        return redirect(url_for("savings"))
+
+    @app.get("/savings/plan")
+    def savings_plan_page():
+        args = request.args
+        lookback = args.get("months", "6")
+        lookback = int(lookback) if lookback in ("3", "6", "12") else 6
+        start, end = full_months(lookback)
+        rows, totals, _, _ = monthly_flow(start, end)
+        months = max(totals["months"], 1)
+        avg_income = totals["income"] // months
+        avg_spending = totals["spending"] // months
+        bills_list = list(sql("SELECT name, amount, cadence FROM bill WHERE active=1"))
+        fixed_items = [(b["name"], b["amount"] // MONTHS_PER.get(b["cadence"], 1)) for b in bills_list]
+        for charge in recurring_charges():
+            if charge["active"] and charge["state"] is None:
+                fixed_items.append((charge["name"], charge["monthly"]))
+        fixed_items.sort(key=lambda item: -item[1])
+        fixed_default = sum(v for _, v in fixed_items)
+        variable_default = max(0, avg_spending - fixed_default)
+
+        def money_arg(name, default):
+            raw = args.get(name, "").strip()
+            if not raw:
+                return default, False
+            try:
+                return max(0, cents(raw)), True
+            except ValueError:
+                return default, False
+
+        income, income_set = money_arg("income", avg_income)
+        fixed, fixed_set = money_arg("fixed", fixed_default)
+        variable, variable_set = money_arg("variable", variable_default)
+        buffer_pct = args.get("buffer", "5")
+        buffer_pct = int(buffer_pct) if buffer_pct in ("0", "5", "10", "15") else 5
+        cut_pct = args.get("cut", "0")
+        cut_pct = int(cut_pct) if cut_pct in ("0", "5", "10", "15", "20", "25") else 0
+        plan = savings_plan(income, fixed, variable, buffer_pct, cut_pct)
+        goals = goals_with_progress()
+        open_goals = [g for g in goals if not g["done"]]
+        allocation, unassigned = allocate(open_goals, plan["safe"])
+        accounts = savings_accounts()
+        actual = savings_added(accounts, start, end) // months
+        essentials = essential_monthly(lookback)
+        saved_total = sum(a["balance"] for a in accounts)
+        top = max(plan["income"], plan["fixed"] + plan["variable"] + plan["buffer"], 1)
+        return show("savings_plan.html", plan=plan, lookback=lookback, start=rows[0]["first"] if rows else start,
+                    end=end, months=totals["months"],
+                    avg_income=avg_income, avg_spending=avg_spending, fixed_items=fixed_items[:12],
+                    fixed_default=fixed_default, variable_default=variable_default, income_set=income_set,
+                    fixed_set=fixed_set, variable_set=variable_set, buffer_pct=buffer_pct, cut_pct=cut_pct,
+                    goals=goals, allocation=allocation, unassigned=unassigned,
+                    need_total=sum(g["monthly"] or 0 for g in open_goals), actual=actual,
+                    essentials=essentials, saved_total=saved_total, top=top,
+                    unsorted=totals["unsorted_count"], all_accounts=list(sql("SELECT id, name, kind FROM account ORDER BY name")))
+
+    # ------------------------------------------------------------------ expense reports
+    WORK_HINTS = {"Travel", "Dining", "Gas & fuel", "Transport", "Auto & maintenance"}
+
+    def get_report(report_id):
+        row = sql("SELECT * FROM expense_report WHERE id=?", (report_id,)).fetchone()
+        if not row:
+            abort(404)
+        return row
+
+    def claimed():
+        """Entry and receipt ids already on an expense report, with each one's report status."""
+        entries, receipts = {}, {}
+        for row in sql("""SELECT expense_item.kind, expense_item.ref, expense_report.status, receipt.entry AS linked
+                          FROM expense_item JOIN expense_report ON expense_item.report=expense_report.id
+                          LEFT JOIN receipt ON expense_item.kind='receipt' AND receipt.id=expense_item.ref"""):
+            if row["kind"] == "entry":
+                entries[row["ref"]] = row["status"]
+            else:
+                receipts[row["ref"]] = row["status"]
+                if row["linked"]:
+                    entries[row["linked"]] = row["status"]
+        return entries, receipts
+
+    def report_lines(report_id):
+        lines, seen = [], set()
+        for row in sql("""SELECT entry.id, entry.posted, entry.memo, entry.amount, entry.category,
+                                 account.name AS account_name, receipt.id AS receipt, receipt.merchant,
+                                 receipt.mime, expense_item.note
+                          FROM expense_item JOIN entry ON expense_item.kind='entry' AND expense_item.ref=entry.id
+                          JOIN account ON entry.account=account.id
+                          LEFT JOIN receipt ON receipt.entry=entry.id
+                          WHERE expense_item.report=?""", (report_id,)):
+            seen.add(row["id"])
+            lines.append(dict(key=f"entry:{row['id']}", posted=row["posted"], merchant=row["merchant"] or row["memo"],
+                              memo=row["memo"], category=row["category"], account=row["account_name"],
+                              amount=-row["amount"], receipt=row["receipt"], mime=row["mime"], note=row["note"]))
+        for row in sql("""SELECT receipt.*, expense_item.note AS item_note, entry.posted AS entry_posted,
+                                 entry.amount AS entry_amount, entry.memo AS entry_memo, account.name AS account_name
+                          FROM expense_item JOIN receipt ON expense_item.kind='receipt' AND expense_item.ref=receipt.id
+                          LEFT JOIN entry ON receipt.entry=entry.id LEFT JOIN account ON entry.account=account.id
+                          WHERE expense_item.report=?""", (report_id,)):
+            if row["entry"] and row["entry"] in seen:
+                continue
+            lines.append(dict(key=f"receipt:{row['id']}", posted=row["entry_posted"] or row["purchased"] or "",
+                              merchant=row["merchant"] or "Receipt", memo=row["entry_memo"] or "",
+                              category=row["category"], account=row["account_name"] or "Cash / not yet in a bank",
+                              amount=-row["entry_amount"] if row["entry_amount"] is not None else (row["total"] or 0),
+                              receipt=row["id"], mime=row["mime"], note=row["item_note"]))
+        lines.sort(key=lambda line: (line["posted"], line["merchant"]))
+        return lines
+
+    def report_summary(lines):
+        by_category = {}
+        for line in lines:
+            by_category[line["category"]] = by_category.get(line["category"], 0) + line["amount"]
+        return dict(total=sum(line["amount"] for line in lines), count=len(lines),
+                    missing=sum(1 for line in lines if not line["receipt"]),
+                    categories=sorted(by_category.items(), key=lambda kv: -kv[1]))
+
+    def report_fields(form):
+        name = label(form.get("name", ""), 120)
+        starts, ends = day(form.get("starts", "")), day(form.get("ends", ""))
+        if ends < starts:
+            raise ValueError("The trip must end on or after its start date.")
+        return name, starts, ends, form.get("purpose", "").strip()[:500]
+
+    @app.route("/expenses", methods=["GET", "POST"])
+    def expenses():
+        if request.method == "POST":
+            try:
+                name, starts, ends, purpose = report_fields(request.form)
+                report_id = uuid4().hex
+                now = datetime.now(timezone.utc).isoformat()
+                sql("INSERT INTO expense_report VALUES (?, ?, ?, ?, ?, 'open', ?, ?)",
+                    (report_id, name, starts, ends, purpose, now, now))
+                audit("Expense report created", name)
+                db().commit()
+                return redirect(url_for("expense_report", report_id=report_id))
+            except ValueError as exc:
+                db().rollback()
+                flash(str(exc), "error")
+                return redirect(url_for("expenses"))
+        reports_list = []
+        for report in sql("SELECT * FROM expense_report ORDER BY starts DESC, created DESC"):
+            reports_list.append(dict(report, **report_summary(report_lines(report["id"]))))
+        outstanding = sum(r["total"] for r in reports_list if r["status"] != "reimbursed")
+        return show("expenses.html", reports=reports_list, outstanding=outstanding)
+
+    @app.get("/expenses/<report_id>")
+    def expense_report(report_id):
+        report = get_report(report_id)
+        lines = report_lines(report_id)
+        entries_claimed, receipts_claimed = claimed()
+        candidates = []
+        if report["status"] == "open":
+            for row in sql("""SELECT entry.id, entry.posted, entry.memo, entry.amount, entry.category,
+                                     account.name AS account_name, receipt.id AS receipt, receipt.merchant
+                              FROM entry JOIN account ON entry.account=account.id
+                              LEFT JOIN excluded_entry ON entry.id=excluded_entry.entry
+                              LEFT JOIN receipt ON receipt.entry=entry.id
+                              WHERE excluded_entry.entry IS NULL AND entry.amount<0 AND entry.posted BETWEEN ? AND ?
+                              ORDER BY entry.posted, entry.memo""", (report["starts"], report["ends"])):
+                if row["id"] in entries_claimed or row["category"] in NON_SPENDING:
+                    continue
+                candidates.append(dict(key=f"entry:{row['id']}", posted=row["posted"],
+                                       merchant=row["merchant"] or row["memo"], category=row["category"],
+                                       account=row["account_name"], amount=-row["amount"], receipt=row["receipt"],
+                                       likely=row["category"] in WORK_HINTS))
+            for row in sql("""SELECT * FROM receipt WHERE entry IS NULL AND total IS NOT NULL
+                              AND purchased BETWEEN ? AND ? ORDER BY purchased""", (report["starts"], report["ends"])):
+                if row["id"] in receipts_claimed:
+                    continue
+                candidates.append(dict(key=f"receipt:{row['id']}", posted=row["purchased"], merchant=row["merchant"],
+                                       category=row["category"], account="Receipt only", amount=row["total"],
+                                       receipt=row["id"], likely=True))
+        return show("expense_report.html", report=report, lines=lines, summary=report_summary(lines),
+                    candidates=candidates)
+
+    def parse_item(raw):
+        kind, _, ref = (raw or "").partition(":")
+        if kind not in ("entry", "receipt") or not re.fullmatch(r"[0-9a-f]{32,64}", ref):
+            raise ValueError("Unknown item.")
+        return kind, ref
+
+    @app.post("/expenses/<report_id>/add")
+    def expense_add(report_id):
+        report = get_report(report_id)
+
+        def save():
+            items = request.form.getlist("item")
+            if not items:
+                raise ValueError("Tick at least one transaction to add.")
+            added = 0
+            for raw in items[:500]:
+                kind, ref = parse_item(raw)
+                table = "entry" if kind == "entry" else "receipt"
+                if not sql(f"SELECT id FROM {table} WHERE id=?", (ref,)).fetchone():
+                    continue
+                added += sql("""INSERT INTO expense_item (kind, ref, report) VALUES (?, ?, ?)
+                                ON CONFLICT (kind, ref) DO NOTHING""", (kind, ref, report_id)).rowcount
+            sql("UPDATE expense_report SET updated=? WHERE id=?", (datetime.now(timezone.utc).isoformat(), report_id))
+            audit("Expense report updated", f"{report['name']} · {added} added")
+            flash(f"{added} item{'s' if added != 1 else ''} added to {report['name']}.", "success")
+
+        return mutation(save, "expense_report", report_id=report_id)
+
+    @app.post("/expenses/<report_id>/remove")
+    def expense_remove(report_id):
+        get_report(report_id)
+
+        def save():
+            kind, ref = parse_item(request.form.get("item"))
+            sql("DELETE FROM expense_item WHERE kind=? AND ref=? AND report=?", (kind, ref, report_id))
+
+        return mutation(save, "expense_report", report_id=report_id)
+
+    @app.post("/expenses/<report_id>/edit")
+    def expense_edit(report_id):
+        get_report(report_id)
+
+        def save():
+            name, starts, ends, purpose = report_fields(request.form)
+            sql("UPDATE expense_report SET name=?, starts=?, ends=?, purpose=?, updated=? WHERE id=?",
+                (name, starts, ends, purpose, datetime.now(timezone.utc).isoformat(), report_id))
+            flash("Trip details saved.", "success")
+
+        return mutation(save, "expense_report", report_id=report_id)
+
+    @app.post("/expenses/<report_id>/status")
+    def expense_status(report_id):
+        report = get_report(report_id)
+
+        def save():
+            status = request.form.get("status")
+            if status not in ("open", "submitted", "reimbursed"):
+                raise ValueError("Unknown status.")
+            sql("UPDATE expense_report SET status=?, updated=? WHERE id=?",
+                (status, datetime.now(timezone.utc).isoformat(), report_id))
+            audit("Expense report " + status, report["name"])
+            flash({"open": "Report reopened.", "submitted": "Marked as submitted.",
+                   "reimbursed": "Marked as reimbursed. These expenses no longer count toward household spending."}[status],
+                  "success")
+
+        return mutation(save, "expense_report", report_id=report_id)
+
+    @app.post("/expenses/<report_id>/delete")
+    def expense_delete(report_id):
+        report = get_report(report_id)
+        sql("DELETE FROM expense_item WHERE report=?", (report_id,))
+        sql("DELETE FROM expense_report WHERE id=?", (report_id,))
+        audit("Expense report deleted", report["name"])
+        db().commit()
+        flash("Expense report deleted. Its transactions and receipts were kept.", "success")
+        return redirect(url_for("expenses"))
+
+    @app.get("/expenses/<report_id>/export")
+    def expense_export(report_id):
+        report = get_report(report_id)
+        out = io.StringIO()
+        writer = csv.writer(out)
+        writer.writerow(["Date", "Merchant", "Category", "Paid with", "Amount", "Receipt", "Bank description"])
+        for line in report_lines(report_id):
+            writer.writerow([line["posted"], line["merchant"], line["category"], line["account"],
+                             f"{Decimal(line['amount']) / 100:.2f}", "yes" if line["receipt"] else "missing", line["memo"]])
+        response = app.response_class(out.getvalue(), mimetype="text/csv")
+        safe = re.sub(r"[^A-Za-z0-9-]+", "-", report["name"]).strip("-")[:60] or "expense-report"
+        response.headers["Content-Disposition"] = f'attachment; filename="{safe}-{report["starts"]}.csv"'
+        return response
+
+    @app.get("/expenses/<report_id>/print")
+    def expense_print(report_id):
+        report = get_report(report_id)
+        lines = report_lines(report_id)
+        return show("expense_print.html", report=report, lines=lines, summary=report_summary(lines),
+                    printed=date.today().isoformat())
+
+    @app.post("/receipts/<receipt_id>/expense")
+    def receipt_expense(receipt_id):
+        get_receipt(receipt_id)
+
+        def save():
+            report_id = request.form.get("report", "")
+            sql("DELETE FROM expense_item WHERE kind='receipt' AND ref=?", (receipt_id,))
+            if report_id:
+                report = get_report(report_id)
+                sql("INSERT INTO expense_item (kind, ref, report) VALUES ('receipt', ?, ?)", (receipt_id, report_id))
+                flash(f"Added to {report['name']}.", "success")
+            else:
+                flash("Removed from the expense report.", "success")
+
+        return mutation(save, "receipt_page", receipt_id=receipt_id)
+
+    # ------------------------------------------------------------------ FSA & HRA
+    BENEFIT_KINDS = {
+        "Health FSA": {"Health"},
+        "Limited-purpose FSA": {"Health"},
+        "Dependent care FSA": {"Kids"},
+        "HRA": {"Health"},
+    }
+    CLAIM_STATUS = {"to_submit": "To submit", "submitted": "Submitted", "reimbursed": "Reimbursed", "denied": "Denied"}
+
+    def benefit_claims():
+        """Entry/receipt id -> (status, claimed amount) for every FSA/HRA claim item."""
+        entries, receipts = {}, {}
+        for row in sql("""SELECT benefit_item.kind, benefit_item.ref, benefit_item.status, benefit_item.amount,
+                                 receipt.entry AS linked
+                          FROM benefit_item LEFT JOIN receipt
+                          ON benefit_item.kind='receipt' AND receipt.id=benefit_item.ref"""):
+            value = (row["status"], row["amount"])
+            if row["kind"] == "entry":
+                entries[row["ref"]] = value
+            else:
+                receipts[row["ref"]] = value
+                if row["linked"]:
+                    entries.setdefault(row["linked"], value)
+        return entries, receipts
+
+    def get_benefit(account_id):
+        row = sql("SELECT * FROM benefit_account WHERE id=?", (account_id,)).fetchone()
+        if not row:
+            abort(404)
+        return row
+
+    def benefit_lines(account_id):
+        lines, seen = [], set()
+        for row in sql("""SELECT benefit_item.*, entry.posted, entry.memo, entry.amount AS charge, entry.category,
+                                 account.name AS account_name, receipt.id AS receipt_id, receipt.merchant, receipt.mime
+                          FROM benefit_item JOIN entry ON benefit_item.kind='entry' AND benefit_item.ref=entry.id
+                          JOIN account ON entry.account=account.id LEFT JOIN receipt ON receipt.entry=entry.id
+                          WHERE benefit_item.account=?""", (account_id,)):
+            seen.add(row["ref"])
+            lines.append(dict(row, merchant=row["merchant"] or row["memo"], charge=-row["charge"],
+                              paid_with=row["account_name"], receipt=row["receipt_id"]))
+        for row in sql("""SELECT benefit_item.*, receipt.purchased, receipt.merchant, receipt.total, receipt.category,
+                                 receipt.mime, receipt.entry AS linked, entry.posted, entry.memo, entry.amount AS charge,
+                                 account.name AS account_name
+                          FROM benefit_item JOIN receipt ON benefit_item.kind='receipt' AND benefit_item.ref=receipt.id
+                          LEFT JOIN entry ON receipt.entry=entry.id LEFT JOIN account ON entry.account=account.id
+                          WHERE benefit_item.account=?""", (account_id,)):
+            if row["linked"] and row["linked"] in seen:
+                continue
+            lines.append(dict(row, posted=row["posted"] or row["purchased"] or "", merchant=row["merchant"] or "Receipt",
+                              charge=-row["charge"] if row["charge"] is not None else (row["total"] or 0),
+                              paid_with=row["account_name"] or "Not yet matched to a bank charge",
+                              receipt=row["ref"]))
+        checks = {row["item"]: row for row in sql(
+            """SELECT benefit_eligibility.* FROM benefit_eligibility JOIN benefit_item ON benefit_item.id=benefit_eligibility.item
+               WHERE benefit_item.account=?""", (account_id,))}
+        for line in lines:
+            check = checks.get(line["id"])
+            line["check"] = json.loads(check["detail"]) if check else None
+            line["check_amount"] = check["eligible"] if check else None
+            line["check_source"] = check["source"] if check else None
+        lines.sort(key=lambda line: (line["posted"], line["merchant"]))
+        return lines
+
+    def benefit_summary(account, lines):
+        totals = {key: sum(l["amount"] for l in lines if l["status"] == key) for key in CLAIM_STATUS}
+        used = totals["to_submit"] + totals["submitted"] + totals["reimbursed"]
+        today = date.today().isoformat()
+        days_left = (date.fromisoformat(account["deadline"]) - date.today()).days if account["deadline"] else None
+        return dict(totals, used=used, left=account["election"] - used if account["election"] else None,
+                    missing=sum(1 for l in lines if not l["receipt"] and l["status"] in ("to_submit", "submitted")),
+                    count=len(lines), days_left=days_left,
+                    active=account["starts"] <= today <= (account["deadline"] or account["ends"]))
+
+    def open_benefits():
+        today = date.today().isoformat()
+        return [row for row in sql("SELECT * FROM benefit_account ORDER BY starts DESC, name")
+                if row["starts"] <= today <= (row["deadline"] or row["ends"])]
+
+    def benefit_fields(form):
+        kind = form.get("kind")
+        if kind not in BENEFIT_KINDS:
+            raise ValueError("Choose the type of account.")
+        starts, ends = day(form.get("starts", "")), day(form.get("ends", ""))
+        if ends < starts:
+            raise ValueError("The plan year must end after it starts.")
+        deadline = day(form["deadline"]) if form.get("deadline", "").strip() else None
+        if deadline and deadline < ends:
+            raise ValueError("The claim deadline is usually on or after the plan year ends.")
+        election = cents(form["election"]) if form.get("election", "").strip() else 0
+        return (kind, label(form.get("name", ""), 80), owner_value(form.get("owner", "0")), starts, ends, deadline,
+                max(election, 0), form.get("provider", "").strip()[:80])
+
+    @app.route("/benefits", methods=["GET", "POST"])
+    def benefits():
+        if request.method == "POST":
+            try:
+                values = benefit_fields(request.form)
+                account_id = uuid4().hex
+                sql("""INSERT INTO benefit_account (id, kind, name, owner, starts, ends, deadline, election, provider, created)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", (account_id, *values, datetime.now(timezone.utc).isoformat()))
+                audit("FSA/HRA account created", values[1])
+                db().commit()
+                return redirect(url_for("benefit_account", account_id=account_id))
+            except ValueError as exc:
+                db().rollback()
+                flash(str(exc), "error")
+                return redirect(url_for("benefits"))
+        accounts = []
+        for row in sql("SELECT * FROM benefit_account ORDER BY starts DESC, name"):
+            accounts.append(dict(row, **benefit_summary(row, benefit_lines(row["id"]))))
+        year = date.today().year
+        return show("benefits.html", accounts=accounts, kinds=list(BENEFIT_KINDS),
+                    default_start=f"{year}-01-01", default_end=f"{year}-12-31", default_deadline=f"{year + 1}-03-31")
+
+    @app.get("/benefits/<account_id>")
+    def benefit_account(account_id):
+        account = get_benefit(account_id)
+        lines = benefit_lines(account_id)
+        entries_claimed, receipts_claimed = benefit_claims()
+        hints = BENEFIT_KINDS.get(account["kind"], {"Health"})
+        candidates = []
+        if (account["deadline"] or account["ends"]) >= date.today().isoformat():
+            for row in sql("""SELECT entry.id, entry.posted, entry.memo, entry.amount, entry.category,
+                                     account.name AS account_name, receipt.id AS receipt, receipt.merchant
+                              FROM entry JOIN account ON entry.account=account.id
+                              LEFT JOIN excluded_entry ON entry.id=excluded_entry.entry
+                              LEFT JOIN receipt ON receipt.entry=entry.id
+                              WHERE excluded_entry.entry IS NULL AND entry.amount<0 AND entry.posted BETWEEN ? AND ?
+                              ORDER BY entry.posted DESC""", (account["starts"], account["ends"])):
+                if row["id"] in entries_claimed or row["category"] not in hints | {"Uncategorized", "Shopping", "Personal care"}:
+                    continue
+                candidates.append(dict(key=f"entry:{row['id']}", posted=row["posted"], merchant=row["merchant"] or row["memo"],
+                                       category=row["category"], paid_with=row["account_name"], amount=-row["amount"],
+                                       receipt=row["receipt"], likely=row["category"] in hints))
+            for row in sql("""SELECT * FROM receipt WHERE entry IS NULL AND total IS NOT NULL
+                              AND purchased BETWEEN ? AND ? ORDER BY purchased DESC""", (account["starts"], account["ends"])):
+                if row["id"] in receipts_claimed or row["category"] not in hints | {"Uncategorized", "Shopping", "Personal care"}:
+                    continue
+                candidates.append(dict(key=f"receipt:{row['id']}", posted=row["purchased"], merchant=row["merchant"],
+                                       category=row["category"], paid_with="Receipt only", amount=row["total"],
+                                       receipt=row["id"], likely=row["category"] in hints))
+        return show("benefit_account.html", account=account, lines=lines, summary=benefit_summary(account, lines),
+                    ai_name=(text_service() or {}).get("name"),
+                    candidates=candidates[:200], statuses=CLAIM_STATUS, kinds=list(BENEFIT_KINDS), hints=sorted(hints))
+
+    def add_benefit_item(account_id, kind, ref):
+        if kind == "entry":
+            row = sql("SELECT amount FROM entry WHERE id=?", (ref,)).fetchone()
+            amount = -row["amount"] if row else None
+        else:
+            row = sql("SELECT total FROM receipt WHERE id=?", (ref,)).fetchone()
+            amount = row["total"] if row else None
+        if not amount or amount <= 0:
+            return 0
+        return sql("""INSERT INTO benefit_item (id, account, kind, ref, amount, created) VALUES (?, ?, ?, ?, ?, ?)
+                      ON CONFLICT (kind, ref) DO NOTHING""",
+                   (uuid4().hex, account_id, kind, ref, amount, datetime.now(timezone.utc).isoformat())).rowcount
+
+    @app.post("/benefits/<account_id>/add")
+    def benefit_add(account_id):
+        account = get_benefit(account_id)
+
+        def save():
+            items = request.form.getlist("item")
+            if not items:
+                raise ValueError("Tick at least one expense to add.")
+            added = sum(add_benefit_item(account_id, *parse_item(raw)) for raw in items[:500])
+            audit("FSA/HRA claim items added", f"{account['name']} · {added}")
+            flash(f"{added} expense{'s' if added != 1 else ''} added to {account['name']}.", "success")
+
+        return mutation(save, "benefit_account", account_id=account_id)
+
+    @app.post("/benefits/<account_id>/status")
+    def benefit_status(account_id):
+        account = get_benefit(account_id)
+
+        def save():
+            status = request.form.get("status")
+            ids = request.form.getlist("line")
+            if status not in CLAIM_STATUS and status != "remove":
+                raise ValueError("Choose what to do with the ticked items.")
+            if not ids:
+                raise ValueError("Tick the items to update.")
+            today = date.today().isoformat()
+            changed = 0
+            for line_id in ids[:500]:
+                if status == "remove":
+                    changed += sql("DELETE FROM benefit_item WHERE id=? AND account=?", (line_id, account_id)).rowcount
+                    continue
+                stamp = {"submitted": ", submitted=COALESCE(submitted, ?)", "reimbursed": ", reimbursed=COALESCE(reimbursed, ?)"}
+                extra = stamp.get(status, "")
+                params = (status, *([today] if extra else []), line_id, account_id)
+                changed += sql(f"UPDATE benefit_item SET status=?{extra} WHERE id=? AND account=?", params).rowcount
+            claim = request.form.get("claim_ref", "").strip()[:60]
+            if claim and status != "remove":
+                for line_id in ids[:500]:
+                    sql("UPDATE benefit_item SET claim_ref=? WHERE id=? AND account=?", (claim, line_id, account_id))
+            word = "removed" if status == "remove" else f"marked {CLAIM_STATUS[status].lower()}"
+            audit("FSA/HRA claim items updated", f"{account['name']} · {changed} {word}")
+            flash(f"{changed} item{'s' if changed != 1 else ''} {word}."
+                  + (" Categorize the reimbursement deposit as Transfer." if status == "reimbursed" else ""), "success")
+
+        return mutation(save, "benefit_account", account_id=account_id)
+
+    @app.post("/benefits/<account_id>/line/<line_id>")
+    def benefit_line(account_id, line_id):
+        get_benefit(account_id)
+
+        def save():
+            amount = cents(request.form.get("amount", ""))
+            if amount <= 0:
+                raise ValueError("Enter the eligible amount.")
+            sql("UPDATE benefit_item SET amount=?, claim_ref=? WHERE id=? AND account=?",
+                (amount, request.form.get("claim_ref", "").strip()[:60], line_id, account_id))
+
+        return mutation(save, "benefit_account", account_id=account_id)
+
+    @app.post("/benefits/<account_id>/check")
+    def benefit_check(account_id):
+        get_benefit(account_id)
+        if not text_service():
+            flash("Add an AI service under Admin → AI services first.", "error")
+            return redirect(url_for("benefit_account", account_id=account_id))
+        wanted = request.form.get("line")
+        lines = [l for l in benefit_lines(account_id) if l["status"] == "to_submit" and l["receipt"]
+                 and (l["id"] == wanted if wanted else l["check"] is None)][:10]
+        done = sum(1 for l in lines if check_claim(l["id"]) is not None)
+        db().commit()
+        flash(f"Checked {done} receipt{'s' if done != 1 else ''} for eligible items." if done else
+              "Nothing could be checked. Only receipts with readable line items can be checked.",
+              "success" if done else "error")
+        return redirect(url_for("benefit_account", account_id=account_id))
+
+    @app.post("/benefits/<account_id>/edit")
+    def benefit_edit(account_id):
+        get_benefit(account_id)
+
+        def save():
+            values = benefit_fields(request.form)
+            sql("""UPDATE benefit_account SET kind=?, name=?, owner=?, starts=?, ends=?, deadline=?, election=?, provider=?
+                   WHERE id=?""", (*values, account_id))
+            flash("Account details saved.", "success")
+
+        return mutation(save, "benefit_account", account_id=account_id)
+
+    @app.post("/benefits/<account_id>/delete")
+    def benefit_delete(account_id):
+        account = get_benefit(account_id)
+        sql("DELETE FROM benefit_item WHERE account=?", (account_id,))
+        sql("DELETE FROM benefit_account WHERE id=?", (account_id,))
+        audit("FSA/HRA account deleted", account["name"])
+        db().commit()
+        flash("Account deleted. Its transactions and receipts were kept.", "success")
+        return redirect(url_for("benefits"))
+
+    @app.get("/benefits/<account_id>/export")
+    def benefit_export(account_id):
+        account = get_benefit(account_id)
+        out = io.StringIO()
+        writer = csv.writer(out)
+        writer.writerow(["Date of service/purchase", "Provider or store", "Category", "Eligible amount", "Charge",
+                         "Status", "Claim number", "Receipt", "Paid with"])
+        for l in benefit_lines(account_id):
+            writer.writerow([l["posted"], l["merchant"], l["category"], f"{Decimal(l['amount']) / 100:.2f}",
+                             f"{Decimal(l['charge']) / 100:.2f}", CLAIM_STATUS[l["status"]], l["claim_ref"],
+                             "yes" if l["receipt"] else "missing", l["paid_with"]])
+        response = app.response_class(out.getvalue(), mimetype="text/csv")
+        safe = re.sub(r"[^A-Za-z0-9-]+", "-", account["name"]).strip("-")[:60] or "fsa"
+        response.headers["Content-Disposition"] = f'attachment; filename="{safe}-claims.csv"'
+        return response
+
+    @app.get("/benefits/<account_id>/print")
+    def benefit_print(account_id):
+        account = get_benefit(account_id)
+        lines = benefit_lines(account_id)
+        wanted = request.args.get("status", "to_submit")
+        chosen = [l for l in lines if wanted == "all" or l["status"] == wanted]
+        return show("benefit_print.html", account=account, lines=chosen, wanted=wanted, statuses=CLAIM_STATUS,
+                    total=sum(l["amount"] for l in chosen), printed=date.today().isoformat())
+
+    @app.post("/receipts/<receipt_id>/benefit")
+    def receipt_benefit(receipt_id):
+        get_receipt(receipt_id)
+
+        def save():
+            account_id = request.form.get("benefit", "")
+            sql("DELETE FROM benefit_item WHERE kind='receipt' AND ref=? AND status='to_submit'", (receipt_id,))
+            if account_id:
+                account = get_benefit(account_id)
+                if add_benefit_item(account_id, "receipt", receipt_id):
+                    item = sql("SELECT id FROM benefit_item WHERE kind='receipt' AND ref=?", (receipt_id,)).fetchone()
+                    amount = check_claim(item["id"])
+                    flash(f"Added to {account['name']} as a claim to submit"
+                          + (f"; {money(amount)} looks eligible." if amount is not None else "."), "success")
+                else:
+                    raise ValueError("Save the receipt total first, or it is already claimed.")
+            else:
+                flash("Removed from the FSA/HRA account.", "success")
+
+        return mutation(save, "receipt_page", receipt_id=receipt_id)
+
+    # ------------------------------------------------------------------ AI helpers
+    def text_service():
+        """The first enabled AI service, as a plain dict, for text questions (not receipts)."""
+        for row in ai_rows():
+            if row["enabled"]:
+                return dict(kind=row["kind"], name=row["name"], url=row["url"], model=row["model"],
+                            secret=service_secret(row))
+        if not ai_rows():
+            if os.environ.get("OLLAMA_URL"):
+                return dict(kind="ollama", name="Ollama", url=os.environ["OLLAMA_URL"],
+                            model=os.environ.get("OLLAMA_MODEL") or receipt_ocr.DEFAULT_OLLAMA_MODEL, secret=None)
+            if receipt_ocr.claude_enabled():
+                return dict(kind="claude", name="Claude", url="", model=os.environ.get("RECEIPT_MODEL")
+                            or receipt_ocr.DEFAULT_CLAUDE_MODEL, secret=None)
+        return None
+
+    def refresh_suggestions(limit=40):
+        """Ask the AI about uncategorized descriptions it hasn't seen yet. Returns how many were suggested."""
+        service = text_service()
+        if not service:
+            return 0
+        # One question per merchant (its latest description), not one per transaction.
+        rows = [(group["memo"], group["total"], group["kind"]) for group in uncategorized_groups() if not group["suggested"]][:limit]
+        if not rows:
+            return 0
+        try:
+            found = ai_helpers.suggest_categories(service, rows)
+        except Exception as exc:  # AI is optional: never break an import over it
+            app.logger.warning("Category suggestions failed: %s", exc)
+            return 0
+        now = datetime.now(timezone.utc).isoformat()
+        for memo, (category, merchant) in found.items():
+            sql("""INSERT INTO category_suggestion VALUES (?, ?, ?, ?, ?) ON CONFLICT (memo)
+                   DO UPDATE SET category=excluded.category, merchant=excluded.merchant,
+                   source=excluded.source, created=excluded.created""", (memo, category, merchant, service["name"], now))
+        return len(found)
+
+    def check_claim(item_id):
+        """Ask the AI which receipt line items on an FSA/HRA claim are eligible and set the eligible amount."""
+        row = sql("""SELECT benefit_item.*, benefit_account.kind AS account_kind FROM benefit_item
+                     JOIN benefit_account ON benefit_item.account=benefit_account.id WHERE benefit_item.id=?""",
+                  (item_id,)).fetchone()
+        if not row:
+            return None
+        if row["kind"] == "receipt":
+            receipt = sql("SELECT * FROM receipt WHERE id=?", (row["ref"],)).fetchone()
+        else:
+            receipt = sql("SELECT * FROM receipt WHERE entry=?", (row["ref"],)).fetchone()
+        items = json.loads(receipt["items"] or "[]") if receipt else []
+        service = text_service()
+        if not service or not items:
+            return None
+        try:
+            checked = ai_helpers.check_eligibility(service, row["account_kind"], receipt["merchant"], items)
+        except Exception as exc:
+            app.logger.warning("Eligibility check failed: %s", exc)
+            return None
+        if not checked:
+            return None
+        amount = ai_helpers.eligible_amount(checked, receipt["total"], receipt["tax"])
+        sql("""INSERT INTO benefit_eligibility VALUES (?, ?, ?, ?, ?) ON CONFLICT (item)
+               DO UPDATE SET detail=excluded.detail, eligible=excluded.eligible, source=excluded.source,
+               created=excluded.created""",
+            (item_id, json.dumps(checked), amount, service["name"], datetime.now(timezone.utc).isoformat()))
+        if amount and row["status"] == "to_submit":
+            sql("UPDATE benefit_item SET amount=? WHERE id=?", (amount, item_id))
+        return amount
+
+    # ------------------------------------------------------------------ ask a question
+    def merchant_names():
+        return {row["memo"]: row["merchant"] for row in sql("SELECT memo, merchant FROM category_suggestion WHERE merchant<>''")}
+
+    def matches_merchant(row, needle, names):
+        if not needle:
+            return True
+        needle = needle.casefold()
+        haystack = " ".join((row["memo"], names.get(row["memo"], ""), merchant_key(row["memo"]))).casefold()
+        if needle in haystack or any(alias in haystack for alias in merchant_aliases(needle)):
+            return True
+        squashed = re.sub(r"[^a-z0-9]", "", needle)
+        return bool(squashed) and squashed in re.sub(r"[^a-z0-9]", "", haystack)
+
+    def fmt_period(start, end):
+        a, b = date.fromisoformat(start), date.fromisoformat(end)
+        if a.year == b.year:
+            return f"{a:%b} {a.day} – {b:%b} {b.day}, {b.year}"
+        return f"{a:%b} {a.day}, {a.year} – {b:%b} {b.day}, {b.year}"
+
+    def question_rows(spec, start, end, names):
+        owner = None
+        if spec["owner"] != "all" and g.user["slot"]:
+            owner = g.user["slot"] if spec["owner"] == "mine" else 3 - g.user["slot"]
+        account_id = None
+        if spec["account"]:
+            row = sql("SELECT id FROM account WHERE name=?", (spec["account"],)).fetchone()
+            account_id = row["id"] if row else None
+        result = []
+        for row in activity_rows(start, end, owner=owner, account=account_id):
+            if spec["categories"] and row["category"] not in spec["categories"]:
+                continue
+            if not matches_merchant(row, spec["merchant"], names):
+                continue
+            if spec["measure"] == "income":
+                if row["category"] != "Income":
+                    continue
+                value = row["amount"]
+            else:
+                if not is_spending(row):
+                    continue
+                value = -row["amount"]
+            result.append(dict(row, value=value, name=names.get(row["memo"]) or merchant_key(row["memo"])))
+        return result, account_id, owner
+
+    def answer_question(spec):
+        names = merchant_names()
+        rows, account_id, owner = question_rows(spec, spec["start"], spec["end"], names)
+        total = sum(r["value"] for r in rows)
+        verb = "received" if spec["measure"] == "income" else "spent"
+        what = ""
+        if spec["measure"] == "income":
+            what = " in income"
+        elif spec["categories"]:
+            what = " on " + ", ".join(spec["categories"][:-1]) + (" and " if len(spec["categories"]) > 1 else "") + spec["categories"][-1]
+        if spec["merchant"]:
+            what += f" {'from' if spec['measure'] == 'income' else 'at'} {spec['merchant']}"
+        if spec["account"]:
+            what += f" with {spec['account']}"
+        who = {"mine": "You", "spouse": owner_labels().get(owner, "Your spouse")}.get(spec["owner"], "You")
+        period = fmt_period(spec["start"], spec["end"])
+        answer = dict(spec=spec, rows=[], groups=[], total=total, count=len(rows), period=period, verb=verb,
+                      what=what.strip(), who=who)
+        if spec["intent"] == "compare":
+            before, _, _ = question_rows(spec, spec["compare"][0], spec["compare"][1], names)
+            before_total = sum(r["value"] for r in before)
+            change = total - before_total
+            answer.update(before_total=before_total, change=change, before_period=fmt_period(*spec["compare"]),
+                          pct=(change / before_total) if before_total else None)
+            now_by, then_by = {}, {}
+            for r in rows:
+                now_by[r["category"]] = now_by.get(r["category"], 0) + r["value"]
+            for r in before:
+                then_by[r["category"]] = then_by.get(r["category"], 0) + r["value"]
+            diffs = [dict(name=k, now=now_by.get(k, 0), then=then_by.get(k, 0), change=now_by.get(k, 0) - then_by.get(k, 0))
+                     for k in set(now_by) | set(then_by)]
+            answer["groups"] = sorted(diffs, key=lambda d: -abs(d["change"]))[:8]
+            answer["headline"] = (f"{who} {verb} {money(total)}{' ' + what.strip() if what else ''} in {period}, "
+                                  f"{'up' if change > 0 else 'down'} {money(abs(change))}"
+                                  + (f" ({abs(answer['pct']) * 100:.0f}%)" if answer["pct"] is not None else "")
+                                  + f" from {money(before_total)} in {answer['before_period']}." if change else
+                                  f"{who} {verb} {money(total)}{' ' + what.strip() if what else ''} in both periods.")
+        else:
+            answer["headline"] = (f"{who} {verb} {money(total)}{' ' + what.strip() if what else ''} from {period}"
+                                  f" across {len(rows)} transaction{'s' if len(rows) != 1 else ''}."
+                                  if rows else f"No {'income' if spec['measure'] == 'income' else 'spending'}"
+                                  f"{' ' + what.strip() if what else ''} found from {period}.")
+            if spec["intent"] in ("total", "breakdown"):
+                key = {"category": lambda r: r["category"], "merchant": lambda r: r["name"],
+                       "month": lambda r: r["posted"][:7], "account": lambda r: r["account_name"]}[spec["group_by"]]
+                groups = {}
+                for r in rows:
+                    bucket = groups.setdefault(key(r), dict(name=key(r), total=0, count=0))
+                    bucket["total"] += r["value"]
+                    bucket["count"] += 1
+                ordered = sorted(groups.values(), key=(lambda b: b["name"]) if spec["group_by"] == "month" else (lambda b: -b["total"]))
+                answer["groups"] = ordered if spec["intent"] == "breakdown" else ordered[:5]
+            if spec["intent"] == "largest":
+                answer["rows"] = sorted(rows, key=lambda r: -r["value"])[:spec["limit"]]
+                answer["headline"] = (f"The {len(answer['rows'])} largest {'payments' if spec['measure'] == 'income' else 'purchases'}"
+                                      f"{' ' + what.strip() if what else ''} from {period}, out of {len(rows)} totaling {money(total)}."
+                                      if rows else answer["headline"])
+            elif spec["intent"] == "transactions":
+                answer["rows"] = rows[:100]
+        months = max(1, (date.fromisoformat(spec["end"]) - date.fromisoformat(spec["start"])).days / 30.44)
+        answer["per_month"] = int(total / months) if months >= 1.5 and spec["intent"] != "compare" else None
+        answer["report_url"] = url_for("reports", start=spec["start"], end=spec["end"], category=spec["categories"] or None,
+                                       account=account_id, q=spec["merchant"] or None,
+                                       view=spec["owner"] if spec["owner"] != "all" and g.user["slot"] else None,
+                                       group=spec["group_by"] if spec["intent"] == "breakdown" else None)
+        return answer
+
+    EXAMPLES = ["How much did we spend eating out this summer?", "What did we spend at Costco this year?",
+                "Where did our money go last month?", "Groceries this month vs last month",
+                "Biggest purchases in the last 90 days", "How much income did we get this year?"]
+
+    @app.get("/ask")
+    def ask():
+        question = request.args.get("q", "").strip()[:300]
+        answer = error = None
+        if question:
+            service = text_service()
+            if not service:
+                error = "Set up an AI service under Admin → AI services to ask questions."
+            else:
+                accounts = [row["name"] for row in sql("SELECT name FROM account ORDER BY name")]
+                spouse = owner_labels().get(3 - g.user["slot"]) if g.user["slot"] else None
+                try:
+                    spec = ai_helpers.interpret_question(service, question, date.today(), accounts,
+                                                         g.user["name"], spouse)
+                    answer = answer_question(spec)
+                    history = [q for q in session.get("asked", []) if q != question]
+                    session["asked"] = [question] + history[:5]
+                except ValueError as exc:
+                    error = str(exc)
+                except Exception as exc:  # the AI service failed or returned something unusable
+                    app.logger.warning("Question failed: %s", exc)
+                    error = (f"{service['name']} is still loading its model. Ask again in a moment."
+                             if "too long" in str(exc) else
+                             f"{service['name']} couldn't answer just now. Try again, or check it under Admin → AI services.")
+        return show("ask.html", question=question, answer=answer, error=error, examples=EXAMPLES,
+                    recent=session.get("asked", []), ai_name=(text_service() or {}).get("name"))
+
+    # ------------------------------------------------------------------ monthly summary
+    def short_range(start, end):
+        a, b = date.fromisoformat(start), date.fromisoformat(end)
+        return f"{a:%b} {a.day}–{b.day}" if a.month == b.month else f"{a:%b} {a.day}–{b:%b} {b.day}"
+
+    def pct_change(now, before):
+        if not before:
+            return None
+        return round(100 * (now - before) / before)
+
+    def month_facts(owner=None, today=None):
+        """Everything worth saying about the month so far, computed from the ledger."""
+        today = today or date.today()
+        first = today.replace(day=1)
+        prev_first = (first - timedelta(days=1)).replace(day=1)
+        prev_end = min(prev_first + timedelta(days=today.day - 1), first - timedelta(days=1))
+        now_rows = activity_rows(first.isoformat(), today.isoformat(), owner=owner)
+        prev_rows = activity_rows(prev_first.isoformat(), prev_end.isoformat(), owner=owner)
+
+        def totals(rows):
+            spent, income, by_cat = 0, 0, {}
+            for r in rows:
+                if r["category"] == "Income":
+                    income += r["amount"]
+                elif is_spending(r):
+                    spent -= r["amount"]
+                    by_cat[r["category"]] = by_cat.get(r["category"], 0) - r["amount"]
+            return spent, income, by_cat
+
+        spent, income, by_cat = totals(now_rows)
+        prev_spent, prev_income, prev_cat = totals(prev_rows)
+        period, prev_period = short_range(first.isoformat(), today.isoformat()), short_range(prev_first.isoformat(), prev_end.isoformat())
+        f = dict(month=f"{first:%B}", period=period, spent=spent, income=income, prev_period=prev_period,
+                 prev_spent=prev_spent, change=pct_change(spent, prev_spent), count=sum(1 for r in now_rows if is_spending(r)))
+        lines = []
+        if not now_rows:
+            lines.append(f"No transactions yet for {period}.")
+            return f, lines
+        change = f", {'up' if f['change'] > 0 else 'down'} {abs(f['change'])}%" if f["change"] else ""
+        lines.append(f"Spending {period}: {money(spent)} ({prev_period}: {money(prev_spent)}{change})")
+        if income:
+            rate = round(100 * (income - spent) / income)
+            f["rate"] = rate
+            lines.append(f"Income {period}: {money(income)}; " + (f"{rate}% of it left after spending" if rate >= 0
+                                                                   else f"spending was {abs(rate)}% more than income"))
+        top = sorted(by_cat.items(), key=lambda kv: -kv[1])[:3]
+        f["top"] = top
+        if top:
+            lines.append("Biggest categories: " + "; ".join(f"{c} {money(v)}" for c, v in top))
+        jumps = []
+        for c, v in by_cat.items():
+            before = prev_cat.get(c, 0)
+            if v - before >= 5000 and (not before or (v - before) / before >= 0.25):
+                jumps.append((c, v, before))
+        jumps.sort(key=lambda j: -(j[1] - j[2]))
+        f["jumps"] = jumps[:2]
+        for c, v, before in jumps[:2]:
+            lines.append(f"{c} rose to {money(v)} from {money(before)} in {prev_period}")
+        biggest = sorted((r for r in now_rows if is_spending(r)), key=lambda r: r["amount"])[:2]
+        names = merchant_names()
+        f["biggest"] = [(names.get(r["memo"]) or merchant_key(r["memo"]), -r["amount"], r["work"]) for r in biggest]
+        if biggest:
+            lines.append("Largest purchases: " + "; ".join(
+                f"{n} {money(v)}" + (" (work expense, to be reimbursed)" if w else "") for n, v, w in f["biggest"]))
+        budget_list, _, _ = budget_rows(first, (first + timedelta(days=32)).replace(day=1) - timedelta(days=1), owner=owner)
+        over = [b for b in budget_list if b["status"] == "over"]
+        close = [b for b in budget_list if b["status"] == "close"]
+        f["over"], f["close"] = over, close
+        if over:
+            lines.append("Over budget: " + "; ".join(f"{b['category']} by {money(-b['left'])}" for b in over))
+        if close:
+            lines.append("Close to budget: " + "; ".join(f"{b['category']} with {money(b['left'])} left" for b in close))
+        increases = [r for r in recurring_charges() if r["active"] and r["increase"] and r["last_date"] >= first.isoformat()]
+        f["increases"] = increases
+        for r in increases[:2]:
+            lines.append(f"{r['name']} price went up from {money(r['increase'][0])} to {money(r['increase'][1])}")
+        fsa = [b for b in inbox_items(full=False)["fsa"]]
+        f["fsa"] = fsa
+        for b in fsa[:1]:
+            lines.append(f"{b['name']}: {money(b['total'])} of claims not yet submitted"
+                         + (f", deadline {b['deadline']}" if b["deadline"] and b["days_left"] <= 60 else ""))
+        paid = funds_paid(first.isoformat(), today.isoformat(), owner)
+        f["funds_paid"] = paid
+        if paid:
+            lines.append(f"Paid from gift or set-aside funds, not counted in spending above: {money(paid)}")
+        uncategorized = sum(1 for r in now_rows if r["category"] == "Uncategorized")
+        f["uncategorized"] = uncategorized
+        if uncategorized:
+            lines.append(f"{uncategorized} transactions this month are still uncategorized")
+        return f, lines
+
+    def plain_summary(f):
+        """The no-AI summary: plain sentences built straight from the facts."""
+        if not f.get("spent") and not f.get("income"):
+            return f"Nothing recorded yet for {f['period']}."
+        parts = [f"You've spent {money(f['spent'])} so far in {f['month']}"
+                 + (f", {abs(f['change'])}% {'more' if f['change'] > 0 else 'less'} than the same days last month."
+                    if f.get("change") else ".")]
+        if f.get("top"):
+            c, v = f["top"][0]
+            parts.append(f"{c} is the biggest category at {money(v)}.")
+        if f.get("jumps"):
+            c, v, before = f["jumps"][0]
+            parts.append(f"{c} is up to {money(v)} from {money(before)}.")
+        if f.get("over"):
+            parts.append("Over budget: " + ", ".join(b["category"] for b in f["over"]) + ".")
+        if f.get("increases"):
+            r = f["increases"][0]
+            parts.append(f"{r['name']} went up from {money(r['increase'][0])} to {money(r['increase'][1])}.")
+        if f.get("funds_paid"):
+            parts.append(f"{money(f['funds_paid'])} was paid from funds and isn't counted.")
+        if "rate" in f and f["rate"] is not None:
+            parts.append(f"{f['rate']}% of this month's income is left after spending." if f["rate"] >= 0 else
+                         f"Spending is {abs(f['rate'])}% more than income so far.")
+        return " ".join(parts)
+
+    def summary_key(owner):
+        return f"{date.today():%Y-%m}:{owner if owner is not None else 'all'}"
+
+    def facts_digest(lines):
+        return hashlib.sha256("\n".join(lines).encode()).hexdigest()[:16]
+
+    def write_ai_summary(owner=None):
+        """Ask the AI to rewrite today's facts and cache it. Returns (text or None, error or None)."""
+        service = text_service()
+        if not service:
+            return None, "No AI service is set up."
+        f, lines = month_facts(owner)
+        if len(lines) < 2:
+            return None, "Not enough this month to summarize yet."
+        try:
+            text = ai_helpers.write_summary(service, lines)
+        except Exception as exc:
+            app.logger.warning("Summary failed: %s", exc)
+            return None, str(exc) if "numbers" in str(exc) else f"{service['name']} couldn't write the summary just now."
+        sql("""INSERT INTO summary_cache VALUES (?, ?, ?, ?, ?) ON CONFLICT (key)
+               DO UPDATE SET digest=excluded.digest, text=excluded.text, source=excluded.source, created=excluded.created""",
+            (summary_key(owner), facts_digest(lines), text, service["name"], datetime.now().astimezone().isoformat()))
+        return text, None
+
+    def current_summary(owner=None):
+        f, lines = month_facts(owner)
+        cached = sql("SELECT * FROM summary_cache WHERE key=?", (summary_key(owner),)).fetchone()
+        fresh = cached is not None and cached["digest"] == facts_digest(lines)
+        return dict(text=cached["text"] if fresh else plain_summary(f), ai=fresh, source=cached["source"] if fresh else None,
+                    created=cached["created"] if fresh else None, stale=cached is not None and not fresh,
+                    lines=lines, month=f["month"], can_write=text_service() is not None and len(lines) >= 2)
+
+    @app.post("/summary/refresh")
+    def summary_refresh():
+        rate_limit(f"summary:{g.user['id']}", 6)
+        clause, params = scope_clause()
+        text, error = write_ai_summary(params[0] if params else None)
+        db().commit()
+        if error:
+            flash(f"Kept the plain summary: {error}", "error")
+        return redirect(url_for("dashboard", view=requested_scope() if requested_scope() != "all" else None))
+
+    @app.cli.command("summarize")
+    def summarize_cli():
+        """Write this month's AI summary for the combined household (run nightly from cron)."""
+        with app.test_request_context():
+            g.user = None
+            text, error = write_ai_summary(None)
+            db().commit()
+        click.echo(text or f"Skipped: {error}")
+
+    # ------------------------------------------------------------------ funds (gifts, windfalls)
+    def fund_map():
+        """Entry id -> (fund name, role) for every transaction tied to a fund."""
+        return {row["entry"]: (row["name"], row["role"]) for row in sql(
+            "SELECT fund_item.entry, fund_item.role, fund.name FROM fund_item JOIN fund ON fund.id=fund_item.fund")}
+
+    def get_fund(fund_id):
+        row = sql("SELECT * FROM fund WHERE id=?", (fund_id,)).fetchone()
+        if not row:
+            abort(404)
+        return row
+
+    def fund_lines(fund_id):
+        return [dict(row) for row in sql(
+            """SELECT fund_item.role, entry.id, entry.posted, entry.memo, entry.amount, entry.category,
+                      account.name AS account_name, account.id AS account_id
+               FROM fund_item JOIN entry ON entry.id=fund_item.entry JOIN account ON account.id=entry.account
+               WHERE fund_item.fund=? ORDER BY entry.posted, entry.id""", (fund_id,))]
+
+    def fund_summary(fund, lines):
+        received = fund["extra"] + sum(l["amount"] for l in lines if l["role"] == "source")
+        spent = -sum(l["amount"] for l in lines if l["role"] == "spend")
+        return dict(received=received, spent=spent, left=received - spent,
+                    since=min((l["posted"] for l in lines if l["role"] == "source"), default=fund["created"][:10]))
+
+    def funds_paid(start, end, owner=None):
+        """Spending paid from funds in a period (left out of regular totals), for transparency."""
+        return sum(-r["amount"] for r in activity_rows(start, end, owner=owner, include_funds=True)
+                   if r.get("fund_role") == "spend")
+
+    @app.route("/funds", methods=["GET", "POST"])
+    def funds():
+        if request.method == "POST":
+            try:
+                name = label(request.form.get("name", ""), 80)
+                source = request.form.get("source") or None
+                extra = cents(request.form["extra"]) if request.form.get("extra", "").strip() else 0
+                if not source and extra <= 0:
+                    raise ValueError("Pick the deposit the money arrived in, or enter the amount.")
+                fund_id = uuid4().hex
+                sql("INSERT INTO fund VALUES (?, ?, ?, ?, ?)", (fund_id, name, request.form.get("notes", "").strip()[:500],
+                                                               max(extra, 0), datetime.now(timezone.utc).isoformat()))
+                if source:
+                    row = sql("SELECT id, amount FROM entry WHERE id=? AND amount>0", (source,)).fetchone()
+                    if not row:
+                        raise ValueError("Choose a deposit (money coming in).")
+                    sql("INSERT INTO fund_item VALUES (?, ?, 'source') ON CONFLICT (entry) DO NOTHING", (source, fund_id))
+                    if request.form.get("label_gift"):
+                        sql("UPDATE entry SET category='Gift received' WHERE id=?", (source,))
+                audit("Fund created", name)
+                db().commit()
+                return redirect(url_for("fund_page", fund_id=fund_id))
+            except ValueError as exc:
+                db().rollback()
+                flash(str(exc), "error")
+                return redirect(url_for("funds"))
+        rows = []
+        for fund in sql("SELECT * FROM fund ORDER BY created DESC"):
+            rows.append(dict(fund, **fund_summary(fund, fund_lines(fund["id"]))))
+        taken = fund_map()
+        deposits = [dict(row) for row in sql(
+            """SELECT entry.id, entry.posted, entry.memo, entry.amount, entry.category, account.name AS account_name
+               FROM entry JOIN account ON account.id=entry.account
+               LEFT JOIN excluded_entry ON entry.id=excluded_entry.entry
+               WHERE excluded_entry.entry IS NULL AND entry.amount>=50000 AND entry.posted>=?
+               ORDER BY entry.amount DESC LIMIT 40""", ((date.today() - timedelta(days=365)).isoformat(),))
+            if row["id"] not in taken and account_kind(row) != "transfer-in"]
+        return show("funds.html", funds=rows, deposits=deposits)
+
+    def account_kind(row):
+        # The receiving side of a move between your own accounts isn't new money.
+        memo = row["memo"].casefold()
+        return "transfer-in" if ("transfer from" in memo or "online transfer" in memo) and row["category"] == "Transfer" else ""
+
+    @app.get("/funds/<fund_id>")
+    def fund_page(fund_id):
+        fund = get_fund(fund_id)
+        lines = fund_lines(fund_id)
+        summary = fund_summary(fund, lines)
+        taken = fund_map()
+        candidates = [dict(row) for row in sql(
+            """SELECT entry.id, entry.posted, entry.memo, entry.amount, entry.category, account.name AS account_name
+               FROM entry JOIN account ON account.id=entry.account
+               LEFT JOIN excluded_entry ON entry.id=excluded_entry.entry
+               WHERE excluded_entry.entry IS NULL AND entry.amount<0 AND entry.posted>=?
+               ORDER BY entry.amount, entry.posted DESC LIMIT 150""", (summary["since"],))
+            if row["id"] not in taken and row["category"] not in NON_SPENDING]
+        return show("fund.html", fund=fund, lines=lines, summary=summary, candidates=candidates[:60])
+
+    @app.post("/funds/<fund_id>/<action>")
+    def fund_action(fund_id, action):
+        fund = get_fund(fund_id)
+
+        def save():
+            if action == "add":
+                ids = request.form.getlist("entry")[:200]
+                if not ids:
+                    raise ValueError("Tick the purchases paid with this money.")
+                added = 0
+                for entry_id in ids:
+                    if sql("SELECT 1 FROM entry WHERE id=? AND amount<0", (entry_id,)).fetchone():
+                        added += sql("INSERT INTO fund_item VALUES (?, ?, 'spend') ON CONFLICT (entry) DO NOTHING",
+                                     (entry_id, fund_id)).rowcount
+                audit("Fund updated", f"{fund['name']} · {added} purchases")
+                flash(f"{added} purchase{'s' if added != 1 else ''} marked as paid from {fund['name']}. "
+                      "They no longer count in your regular spending and cash flow.", "success")
+            elif action == "remove":
+                sql("DELETE FROM fund_item WHERE entry=? AND fund=?", (request.form.get("entry", ""), fund_id))
+            elif action == "edit":
+                extra = cents(request.form["extra"]) if request.form.get("extra", "").strip() else 0
+                sql("UPDATE fund SET name=?, notes=?, extra=? WHERE id=?",
+                    (label(request.form.get("name", ""), 80), request.form.get("notes", "").strip()[:500], max(extra, 0), fund_id))
+                flash("Fund saved.", "success")
+            elif action == "delete":
+                sql("DELETE FROM fund_item WHERE fund=?", (fund_id,))
+                sql("DELETE FROM fund WHERE id=?", (fund_id,))
+                audit("Fund deleted", fund["name"])
+                flash("Fund deleted. Its transactions count as regular spending again.", "success")
+            else:
+                abort(404)
+
+        return mutation(save, "funds" if action == "delete" else "fund_page", **({} if action == "delete" else {"fund_id": fund_id}))
+
+    # ------------------------------------------------------------------ inbox
+    def dismissed(kind):
+        return {row["key"] for row in sql("SELECT key FROM dismissal WHERE kind=?", (kind,))}
+
+    def inbox_items(full=True):
+        today = date.today()
+        items = {}
+        groups = uncategorized_groups()
+        items["uncategorized"] = groups[:40]
+        items["uncategorized_groups"] = len(groups)
+        items["review"] = list(sql("SELECT * FROM receipt WHERE status='review' ORDER BY uploaded DESC"))
+        skip = dismissed("receipt")
+        items["unmatched"] = [row for row in sql(
+            """SELECT * FROM receipt WHERE status='confirmed' AND entry IS NULL AND purchased<=?
+               ORDER BY purchased""", ((today - timedelta(days=10)).isoformat(),)) if row["id"] not in skip]
+        items["bills"] = list(sql(
+            """SELECT bill.*, account.name AS account_name FROM bill JOIN account ON bill.account=account.id
+               WHERE active=1 AND due<=? ORDER BY due""", ((today + timedelta(days=7)).isoformat(),)))
+        stale = (today - timedelta(days=3)).isoformat()
+        items["connections"] = [
+            row for row in sql("SELECT * FROM bank_connection")
+            if (row["last_status"] and not row["last_status"][:1].isdigit() and not row["last_status"].startswith("No bank"))
+            or (row["last_sync"] and row["last_sync"][:10] < stale)]
+        items["fsa"] = []
+        for row in sql("""SELECT benefit_account.id, benefit_account.name, benefit_account.deadline,
+                                 benefit_account.ends, COUNT(*) AS n, SUM(benefit_item.amount) AS total
+                          FROM benefit_item JOIN benefit_account ON benefit_item.account=benefit_account.id
+                          WHERE benefit_item.status='to_submit'
+                          GROUP BY benefit_account.id, benefit_account.name, benefit_account.deadline, benefit_account.ends"""):
+            last_day = row["deadline"] or row["ends"]
+            days_left = (date.fromisoformat(last_day) - today).days
+            missing = sum(1 for l in benefit_lines(row["id"]) if l["status"] == "to_submit" and not l["receipt"])
+            items["fsa"].append(dict(id=row["id"], name=row["name"], deadline=row["deadline"], count=row["n"],
+                                     total=row["total"], missing=missing, days_left=days_left,
+                                     urgent=days_left <= 30))
+        first, last = month_range()
+        budgets_now, _, _ = budget_rows(first, last)
+        items["budgets"] = [b for b in budgets_now if b["status"] in ("over", "close")]
+        if full:
+            charges = recurring_charges()
+            found = [r for r in charges if r["active"] and r["state"] is None]
+            skip = dismissed("increase")
+            items["increases"] = [r for r in charges if r["active"] and r["increase"]
+                                  and f"{r['key']}:{r['last_date']}" not in skip]
+            items["suggestions"] = [r for r in found if r["bill_cadence"]][:8]
+        return items
+
+    def attention_count(items):
+        return (sum(1 for b in items.get("fsa", []) if b["urgent"])  # only nag near the claim deadline
+                + len(items["uncategorized"]) + len(items["review"]) + len(items["unmatched"]) + len(items["bills"])
+                + len(items["connections"]) + len(items["budgets"]) + len(items.get("increases", [])))
+
+    @app.get("/inbox")
+    def inbox():
+        items = inbox_items()
+        return show("inbox.html", items=items, total=attention_count(items), month_start=month_range()[0].isoformat(),
+                    ai_name=(text_service() or {}).get("name"),
+                    unsuggested=sum(1 for u in items["uncategorized"] if not u["suggested"]),
+                    categories=[c for c in CATEGORIES if c != "Uncategorized"])
+
+    def uncategorized_groups():
+        """Uncategorized transactions grouped by merchant, so the same store across months is one row."""
+        groups = {}
+        for row in sql("""SELECT entry.memo, COUNT(*) AS n, SUM(entry.amount) AS total, MAX(entry.posted) AS latest,
+                                 MAX(category_suggestion.category) AS suggested, MAX(category_suggestion.merchant) AS merchant,
+                                 MAX(account.kind) AS kind
+                          FROM entry JOIN account ON account.id=entry.account
+                          LEFT JOIN excluded_entry ON entry.id=excluded_entry.entry
+                          LEFT JOIN category_suggestion ON category_suggestion.memo=entry.memo
+                          WHERE excluded_entry.entry IS NULL AND entry.category='Uncategorized'
+                          GROUP BY entry.memo"""):
+            key = merchant_key(row["memo"]).casefold()
+            group = groups.setdefault(key, dict(key=key, label=merchant_key(row["memo"]), memos=[], n=0, total=0,
+                                                latest="", suggested=None, merchant=None, memo=row["memo"], kind=row["kind"]))
+            group["memos"].append(row["memo"])
+            group["n"] += row["n"]
+            group["total"] += row["total"]
+            if row["latest"] > group["latest"]:
+                group["latest"], group["memo"] = row["latest"], row["memo"]
+            if row["suggested"] and not group["suggested"]:
+                group["suggested"], group["merchant"] = row["suggested"], row["merchant"]
+        for group in groups.values():
+            group["label"] = group["merchant"] or group["label"]
+            if group["suggested"] == "Income" and group["kind"] in ai_helpers.LOCKED_SAVINGS:
+                group["suggested"] = "Transfer"  # also corrects suggestions made before the AI knew account types
+            group["rule"] = rule_pattern(group["memo"])
+        return sorted(groups.values(), key=lambda g: g["latest"], reverse=True)
+
+    def apply_user_rules():
+        """Apply the household's own rules to every uncategorized transaction, in any month."""
+        rules_list, changed = household_rules(), 0
+        for row in list(sql("SELECT id, memo FROM entry WHERE category='Uncategorized'")):
+            guessed = guess_category(row["memo"], rules_list, builtin=False)
+            if guessed:
+                changed += sql("UPDATE entry SET category=? WHERE id=?", (guessed, row["id"])).rowcount
+        return changed
+
+    def categorize_group(group, category, remember):
+        """Set every transaction in a merchant group; with ``remember``, save a rule and apply it retroactively."""
+        changed = 0
+        for memo in group["memos"]:
+            changed += sql("UPDATE entry SET category=? WHERE memo=? AND category='Uncategorized'",
+                           (category, memo)).rowcount
+        rule = None
+        if remember and group["rule"]:
+            rule = group["rule"]
+            sql("""INSERT INTO category_rule VALUES (?, ?, ?) ON CONFLICT (pattern)
+                   DO UPDATE SET category=excluded.category""", (uuid4().hex, rule, category))
+        return changed, rule
+
+    @app.post("/inbox/categorize")
+    def inbox_categorize():
+        def save():
+            category = request.form.get("category")
+            if category not in CATEGORIES or category == "Uncategorized":
+                raise ValueError("Choose a category.")
+            key = request.form.get("group") or merchant_key(request.form.get("memo", "")).casefold()
+            group = next((g for g in uncategorized_groups() if g["key"] == key), None)
+            if not group:
+                raise ValueError("Those transactions were already categorized.")
+            changed, rule = categorize_group(group, category, bool(request.form.get("remember")))
+            if rule:
+                changed += apply_user_rules()
+            audit("Category changed", f"{changed} × {group['label'][:60]} → {category}" + (f" · rule “{rule}”" if rule else ""))
+            note = ""
+            if request.form.get("remember"):
+                note = (f" Future and past transactions containing “{rule}” will be {category} too." if rule else
+                        " That description is too generic to make a rule from, so only these were changed.")
+            flash(f"{changed} transaction{'s' if changed != 1 else ''} set to {category}.{note}", "success")
+
+        return mutation(save, "inbox")
+
+    @app.post("/inbox/suggest")
+    def inbox_suggest():
+        if not text_service():
+            flash("Add an AI service under Admin → AI services first.", "error")
+            return redirect(url_for("inbox"))
+        found = refresh_suggestions()
+        db().commit()
+        flash(f"{found} suggestion{'s' if found != 1 else ''} ready. Check each one and tap Save." if found
+              else "The AI service didn't return suggestions. Check it under Admin → AI services.",
+              "success" if found else "error")
+        return redirect(url_for("inbox"))
+
+    @app.post("/inbox/accept-all")
+    def inbox_accept_all():
+        remember = bool(request.form.get("remember"))
+        changed = merchants = 0
+        rules = []
+        for group in uncategorized_groups():
+            if not group["suggested"]:
+                continue
+            count, rule = categorize_group(group, group["suggested"], remember)
+            changed += count
+            merchants += 1
+            if rule:
+                rules.append(rule)
+        if rules:
+            changed += apply_user_rules()
+        audit("AI suggestions accepted", f"{changed} transactions · {merchants} merchants · {len(rules)} rules")
+        db().commit()
+        flash(f"{changed} transaction{'s' if changed != 1 else ''} from {merchants} merchant{'s' if merchants != 1 else ''} categorized."
+              + (f" {len(rules)} rule{'s' if len(rules) != 1 else ''} saved, so these merchants are automatic from now on." if rules else ""),
+              "success")
+        return redirect(url_for("inbox"))
+
+    @app.post("/inbox/dismiss")
+    def inbox_dismiss():
+        kind, key = request.form.get("kind", ""), request.form.get("key", "")
+        if kind in ("receipt", "increase") and key:
+            sql("INSERT INTO dismissal VALUES (?, ?, ?) ON CONFLICT (kind, key) DO NOTHING",
+                (kind, key[:300], datetime.now(timezone.utc).isoformat()))
+            audit("Inbox item dismissed", kind)
+            db().commit()
+        return redirect(url_for("inbox"))
+
+    # ------------------------------------------------------------------ users & access
+    ROLES = {"admin": "Admin", "member": "Full access", "viewer": "View only"}
+
+    def check_code(user, code):
+        """Verify a current authenticator code for a signed-in user and burn it so it can't be reused."""
+        if not user["secret"] or not re.fullmatch(r"[0-9]{6}", code or ""):
+            return False
+        totp = pyotp.TOTP(cipher.decrypt(user["secret"].encode()).decode())
+        current = int(time.time()) // 30
+        for step in (current, current - 1, current + 1):
+            if hmac.compare_digest(totp.at(step * 30), code):
+                return bool(sql("UPDATE app_user SET last_step=? WHERE id=? AND last_step<?",
+                                (step, user["id"], step)).rowcount)
+        return False
+
+    def temporary_password():
+        alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+        return "-".join("".join(secrets.choice(alphabet) for _ in range(5)) for _ in range(4))
+
+    def active_admins(excluding=None):
+        return sql("SELECT COUNT(*) AS n FROM app_user WHERE role='admin' AND active=1 AND id<>?",
+                   (excluding or "",)).fetchone()["n"]
+
+    def get_user(user_id):
+        row = sql("SELECT * FROM app_user WHERE id=?", (user_id,)).fetchone()
+        if not row:
+            abort(404)
+        return row
+
+    def slot_value(raw, user_id=None):
+        if raw in ("", None):
+            return None
+        if raw not in ("1", "2"):
+            raise ValueError("Choose a household member slot.")
+        taken = sql("SELECT id, name FROM app_user WHERE slot=? AND id<>?", (int(raw), user_id or "")).fetchone()
+        if taken:
+            raise ValueError(f"{taken['name']} is already household member {raw}. Change them first.")
+        return int(raw)
+
+    @app.route("/admin/verify", methods=["GET", "POST"])
+    def admin_verify():
+        if request.method == "POST":
+            rate_limit(f"admin:{g.user['id']}", 10)
+            if check_code(g.user, request.form.get("code", "")):
+                session["admin_until"] = int(time.time()) + 15 * 60
+                audit("Admin area unlocked", "Authenticator confirmed")
+                db().commit()
+                return redirect(url_for("admin_users"))
+            db().commit()
+            flash("Enter a current authenticator code that has not been used.", "error")
+        return show("admin_verify.html")
+
+    @app.get("/admin")
+    def admin_users():
+        users = list(sql("SELECT * FROM app_user ORDER BY active DESC, slot IS NULL, slot, name"))
+        free_slots = [s for s in (1, 2) if not any(u["slot"] == s for u in users)]
+        log = list(sql("""SELECT * FROM audit WHERE action LIKE ? OR action LIKE ?
+                          ORDER BY happened DESC LIMIT 15""", ("User %", "Admin %")))
+        return show("admin_users.html", users=users, roles=ROLES, free_slots=free_slots, log=log,
+                    unlocked_until=datetime.fromtimestamp(session.get("admin_until", 0)).strftime("%-I:%M %p"))
+
+    def show_credential(user, password, created):
+        return show("admin_credential.html", person=user, password=password, created=created)
+
+    @app.post("/admin/users")
+    def admin_create_user():
+        form = request.form
+        try:
+            username = form.get("username", "").strip().lower()
+            if not re.fullmatch(USERNAME, username):
+                raise ValueError("Use a username of 3–40 lowercase letters, digits, dots, dashes or underscores.")
+            if sql("SELECT 1 FROM app_user WHERE username=?", (username,)).fetchone():
+                raise ValueError("That username is taken.")
+            role = form.get("role")
+            if role not in ROLES:
+                raise ValueError("Choose a role.")
+            name = label(form.get("name", ""), 60)
+            slot = slot_value(form.get("slot"))
+            password = temporary_password()
+            user_id = uuid4().hex
+            sql("""INSERT INTO app_user (id, username, name, password, role, slot, must_change, created)
+                   VALUES (?, ?, ?, ?, ?, ?, 1, ?)""",
+                (user_id, username, name, hash_password(password), role, slot, datetime.now(timezone.utc).isoformat()))
+            audit("User created", f"{username} · {ROLES[role]}")
+            db().commit()
+            return show_credential(get_user(user_id), password, True)
+        except ValueError as exc:
+            db().rollback()
+            flash(str(exc), "error")
+            return redirect(url_for("admin_users"))
+
+    @app.post("/admin/users/<user_id>/edit")
+    def admin_edit_user(user_id):
+        person = get_user(user_id)
+
+        def save():
+            role = request.form.get("role")
+            if role not in ROLES:
+                raise ValueError("Choose a role.")
+            if person["id"] == g.user["id"] and role != person["role"]:
+                raise ValueError("You can't change your own role. Ask another admin.")
+            if person["role"] == "admin" and role != "admin" and not active_admins(excluding=person["id"]):
+                raise ValueError("Keep at least one active admin.")
+            slot = slot_value(request.form.get("slot"), person["id"])
+            name = label(request.form.get("name", ""), 60)
+            bump = role != person["role"]
+            sql(f"UPDATE app_user SET name=?, role=?, slot=?{', version=version+1' if bump else ''} WHERE id=?",
+                (name, role, slot, person["id"]))
+            audit("User updated", f"{person['username']} · {ROLES[role]}")
+            flash(f"{name} saved." + (" Their sessions were signed out so the new role applies." if bump else ""), "success")
+
+        return mutation(save, "admin_users")
+
+    @app.post("/admin/users/<user_id>/password")
+    def admin_reset_password(user_id):
+        person = get_user(user_id)
+        if person["id"] == g.user["id"]:
+            flash("Change your own password on the My account page.", "error")
+            return redirect(url_for("admin_users"))
+        password = temporary_password()
+        sql("UPDATE app_user SET password=?, must_change=1, version=version+1 WHERE id=?",
+            (hash_password(password), person["id"]))
+        audit("User password reset", person["username"])
+        db().commit()
+        return show_credential(person, password, False)
+
+    @app.post("/admin/users/<user_id>/mfa")
+    def admin_reset_mfa(user_id):
+        person = get_user(user_id)
+
+        def save():
+            if person["id"] == g.user["id"]:
+                raise ValueError("You can't reset your own authenticator here. Use the server console if it's lost.")
+            sql("UPDATE app_user SET secret=NULL, last_step=-1, version=version+1 WHERE id=?", (person["id"],))
+            audit("User authenticator reset", person["username"])
+            flash(f"{person['name']} will scan a new QR code at their next sign-in.", "success")
+
+        return mutation(save, "admin_users")
+
+    @app.post("/admin/users/<user_id>/active")
+    def admin_toggle_user(user_id):
+        person = get_user(user_id)
+
+        def save():
+            if person["id"] == g.user["id"]:
+                raise ValueError("You can't deactivate yourself.")
+            if person["active"] and person["role"] == "admin" and not active_admins(excluding=person["id"]):
+                raise ValueError("Keep at least one active admin.")
+            sql("UPDATE app_user SET active=?, version=version+1 WHERE id=?", (0 if person["active"] else 1, person["id"]))
+            audit("User " + ("deactivated" if person["active"] else "reactivated"), person["username"])
+            flash(f"{person['name']} {'can no longer sign in' if person['active'] else 'can sign in again'}.", "success")
+
+        return mutation(save, "admin_users")
+
+    @app.post("/admin/users/<user_id>/delete")
+    def admin_delete_user(user_id):
+        person = get_user(user_id)
+
+        def save():
+            if person["id"] == g.user["id"]:
+                raise ValueError("You can't delete yourself.")
+            if person["role"] == "admin" and not active_admins(excluding=person["id"]):
+                raise ValueError("Keep at least one active admin.")
+            if person["slot"]:
+                raise ValueError("Household members own accounts. Move them out of the household slot first, or deactivate them.")
+            sql("DELETE FROM mail_preference WHERE user_id=?", (person["id"],))
+            sql("DELETE FROM mail_log WHERE user_id=?", (person["id"],))
+            sql("DELETE FROM app_user WHERE id=?", (person["id"],))
+            audit("User deleted", person["username"])
+            flash(f"{person['name']} was deleted. Their activity history is kept.", "success")
+
+        return mutation(save, "admin_users")
+
+    # ------------------------------------------------------------------ AI services
+    AI_KINDS = {"ollama": "Your own AI server (Ollama)", "claude": "Claude (Anthropic cloud)"}
+
+    def ai_rows():
+        return list(sql("SELECT * FROM ai_service ORDER BY priority, created"))
+
+    def service_secret(row):
+        return cipher.decrypt(row["secret"].encode()).decode() if row["secret"] else None
+
+    def service_engine(row):
+        secret = service_secret(row)
+        if row["kind"] == "claude":
+            return lambda payload, mime: receipt_ocr.ocr_claude(payload, mime, api_key=secret, model=row["model"])
+        return lambda payload, mime: receipt_ocr.ocr_ollama(payload, mime, row["url"], row["model"], token=secret)
+
+    def ai_engines():
+        """Receipt engines in priority order: the admin's AI services, else environment settings."""
+        rows = ai_rows()
+        if not rows:
+            return receipt_ocr.env_engines()
+        return [(row["name"], service_engine(row)) for row in rows if row["enabled"]]
+
+    def clean_url(raw):
+        from urllib.parse import urlparse
+
+        raw = raw.strip().rstrip("/")
+        parsed = urlparse(raw)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.query or parsed.fragment:
+            raise ValueError("Enter the server address like http://192.168.1.50:11434")
+        return raw
+
+    def service_fields(form, existing=None):
+        kind = existing["kind"] if existing else form.get("kind")
+        if kind not in AI_KINDS:
+            raise ValueError("Choose a kind of AI service.")
+        name = label(form.get("name", "") or AI_KINDS[kind].split(" (")[0], 60)
+        model = form.get("model", "").strip() or (receipt_ocr.DEFAULT_OLLAMA_MODEL if kind == "ollama"
+                                                 else receipt_ocr.DEFAULT_CLAUDE_MODEL)
+        if not re.fullmatch(r"[A-Za-z0-9._:/@-]{1,100}", model):
+            raise ValueError("Enter a model name such as qwen2.5vl:7b or claude-opus-5-5.")
+        url = clean_url(form.get("url", "")) if kind == "ollama" else ""
+        key = form.get("key", "").strip()
+        if len(key) > 500 or any(ord(c) < 33 for c in key):
+            raise ValueError("That key doesn't look right.")
+        if kind == "claude" and not key and not (existing and existing["secret"]):
+            raise ValueError("Paste the Anthropic API key for this service.")
+        secret = cipher.encrypt(key.encode()).decode() if key else (existing["secret"] if existing else None)
+        return kind, name, url, model, secret
+
+    def run_test(row):
+        secret = service_secret(row)
+        try:
+            if row["kind"] == "claude":
+                status = receipt_ocr.test_claude(secret, row["model"])
+            else:
+                status = receipt_ocr.test_ollama(row["url"], row["model"], secret)
+            ok = True
+        except RuntimeError as exc:
+            status, ok = str(exc)[:300], False
+        sql("UPDATE ai_service SET last_status=?, last_checked=? WHERE id=?",
+            (("✓ " if ok else "✗ ") + status, datetime.now().astimezone().isoformat(), row["id"]))
+        return ok, status
+
+    @app.get("/admin/ai")
+    def admin_ai():
+        rows = [dict(row, key_hint=("…" + service_secret(row)[-4:]) if row["secret"] else "") for row in ai_rows()]
+        return show("admin_ai.html", services=rows, kinds=AI_KINDS, search=search_config(),
+                    search_login=(search_auth() or (None,))[0], env=[name for name, _ in receipt_ocr.env_engines()],
+                    tesseract=receipt_ocr.tesseract_enabled(), defaults=dict(
+                        ollama=receipt_ocr.DEFAULT_OLLAMA_MODEL, claude=receipt_ocr.DEFAULT_CLAUDE_MODEL),
+                    unlocked_until=datetime.fromtimestamp(session.get("admin_until", 0)).strftime("%-I:%M %p"))
+
+    @app.post("/admin/search")
+    def admin_search():
+        def save():
+            if request.form.get("action") == "remove":
+                sql("DELETE FROM search_settings WHERE id=1")
+                sql("DELETE FROM search_credential WHERE id=1")
+                audit("Admin removed web search", "")
+                flash("Web search removed.", "success")
+                return
+            url = (request.form.get("url") or "").strip().rstrip("/")
+            parsed = urllib.parse.urlparse(url)
+            if parsed.scheme not in ("http", "https") or not parsed.hostname:
+                raise ValueError("Enter the SearXNG address, such as http://192.168.1.20:8080.")
+            username = (request.form.get("username") or "").strip()[:200]
+            password = request.form.get("password") or ""
+            if not username:
+                sql("DELETE FROM search_credential WHERE id=1")
+            elif password:
+                sql("""INSERT INTO search_credential VALUES (1, ?, ?) ON CONFLICT (id) DO UPDATE SET
+                       username=excluded.username, secret=excluded.secret""", (username, cipher.encrypt(password.encode()).decode()))
+            elif not sql("SELECT 1 FROM search_credential WHERE id=1").fetchone():
+                raise ValueError("Enter the password for that username.")
+            else:
+                sql("UPDATE search_credential SET username=? WHERE id=1", (username,))
+            now = datetime.now(timezone.utc).isoformat()
+            try:
+                results = websearch.search(url, "python programming language", auth=search_auth())
+                status = f"✓ Connected · {len(results)} results for a test search"
+                ok = True
+            except websearch.SearchError as exc:
+                status, ok = "✗ " + str(exc), False
+            sql("""INSERT INTO search_settings VALUES (1, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET
+                   url=excluded.url, last_status=excluded.last_status, last_checked=excluded.last_checked""", (url, status, now))
+            audit("Admin saved web search", url)
+            flash(f"Web search saved. {status}", "success" if ok else "error")
+
+        return mutation(save, "admin_ai")
+
+    @app.post("/admin/ai")
+    def admin_ai_add():
+        def save():
+            kind, name, url, model, secret = service_fields(request.form)
+            priority = (sql("SELECT COALESCE(MAX(priority),0) AS p FROM ai_service").fetchone()["p"] or 0) + 1
+            service_id = uuid4().hex
+            sql("""INSERT INTO ai_service (id, kind, name, url, model, secret, priority, created)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (service_id, kind, name, url, model, secret, priority, datetime.now(timezone.utc).isoformat()))
+            audit("Admin added AI service", f"{name} · {AI_KINDS[kind]}")
+            ok, status = run_test(sql("SELECT * FROM ai_service WHERE id=?", (service_id,)).fetchone())
+            flash(f"{name} added. {status}", "success" if ok else "error")
+
+        return mutation(save, "admin_ai")
+
+    def get_service(service_id):
+        row = sql("SELECT * FROM ai_service WHERE id=?", (service_id,)).fetchone()
+        if not row:
+            abort(404)
+        return row
+
+    @app.post("/admin/ai/<service_id>/<action>")
+    def admin_ai_action(service_id, action):
+        row = get_service(service_id)
+
+        def save():
+            if action == "edit":
+                kind, name, url, model, secret = service_fields(request.form, row)
+                sql("UPDATE ai_service SET name=?, url=?, model=?, secret=? WHERE id=?", (name, url, model, secret, row["id"]))
+                audit("Admin updated AI service", name)
+                ok, status = run_test(get_service(row["id"]))
+                flash(f"{name} saved. {status}", "success" if ok else "error")
+            elif action == "test":
+                ok, status = run_test(row)
+                flash(f"{row['name']}: {status}", "success" if ok else "error")
+            elif action == "toggle":
+                sql("UPDATE ai_service SET enabled=? WHERE id=?", (0 if row["enabled"] else 1, row["id"]))
+                audit("Admin " + ("paused" if row["enabled"] else "resumed") + " AI service", row["name"])
+            elif action in ("up", "down"):
+                rows = ai_rows()
+                index = next(i for i, r in enumerate(rows) if r["id"] == row["id"])
+                other = index - 1 if action == "up" else index + 1
+                if 0 <= other < len(rows):
+                    rows[index], rows[other] = rows[other], rows[index]
+                    for position, r in enumerate(rows, start=1):
+                        sql("UPDATE ai_service SET priority=? WHERE id=?", (position, r["id"]))
+            elif action == "delete":
+                sql("DELETE FROM ai_service WHERE id=?", (row["id"],))
+                audit("Admin removed AI service", row["name"])
+                flash(f"{row['name']} removed.", "success")
+            else:
+                abort(404)
+
+        return mutation(save, "admin_ai")
+
+    # ------------------------------------------------------------------ email
+    def mail_config():
+        return sql("SELECT * FROM mail_settings WHERE id=1").fetchone()
+
+    def app_link(path):
+        hosts = [h.strip() for h in os.environ.get("PUBLIC_HOST", "").split(",") if h.strip()]
+        return f"https://{hosts[0]}{path}" if hosts else path
+
+    def send_mail(to, subject, body, html=None):
+        """Send through the configured server. Raises mailer.MailError; records the outcome for Admin → Email."""
+        config = mail_config()
+        if not config or not config["enabled"]:
+            raise mailer.MailError("Email isn't set up yet. An admin can set it up under Admin → Email.")
+        password = cipher.decrypt(config["secret"].encode()).decode() if config["secret"] else ""
+        now = datetime.now(timezone.utc).isoformat()
+        try:
+            mailer.send(config, password, to, subject, body, html=html)
+        except mailer.MailError as exc:
+            sql("UPDATE mail_settings SET last_status=?, last_checked=? WHERE id=1", ("✗ " + str(exc)[:300], now))
+            db().commit()
+            raise
+        sql("UPDATE mail_settings SET last_status=?, last_checked=? WHERE id=1", ("✓ Sent", now))
+        db().commit()
+
+    def reminder_lines():
+        """What needs attention now, as dicts (key, kind, title, detail, text). The key makes each reminder go out once."""
+        items = inbox_items(full=False)
+        today = date.today()
+        lines = []
+
+        def add(key, kind, title, detail, text=None):
+            lines.append(dict(key=key, kind=kind, title=title, detail=detail, text=text or f"{title}: {detail}"))
+
+        nice = lambda iso: date.fromisoformat(iso).strftime("%a, %b %-d")
+        for bill in items["bills"]:
+            if bill["due"] <= (today + timedelta(days=3)).isoformat():
+                when = "overdue since" if bill["due"] < today.isoformat() else "due"
+                add(f"bill:{bill['id']}:{bill['due']}", "overdue" if when.startswith("overdue") else "bill", bill["name"],
+                    f"{money(bill['amount'])} {when} {nice(bill['due'])} · {bill['account_name']}",
+                    f"{bill['name']}: {money(bill['amount'])} {when} {bill['due']} ({bill['account_name']})")
+        for conn in items["connections"]:
+            problem = conn["last_status"] if not conn["last_status"][:1].isdigit() else "no sync for 3 days"
+            add(f"sync:{conn['id']}:{problem[:80]}", "sync", f"Bank sync problem ({conn['label']})", problem)
+        month = today.strftime("%Y-%m")
+        for budget in items["budgets"]:
+            if budget["status"] == "over":
+                add(f"budget:{budget['category']}:{month}", "budget", budget["category"],
+                    f"{money(budget['spent'])} spent of a {money(budget['amount'])} budget, "
+                    f"{money(budget['spent'] - budget['amount'])} over",
+                    f"Budget over: {budget['category']}, {money(budget['spent'])} of {money(budget['amount'])}")
+        for claim in items["fsa"]:
+            if claim["urgent"]:
+                add(f"fsa:{claim['id']}:{today.isocalendar()[1]}", "fsa", claim["name"],
+                    f"{claim['count']} claim(s) for {money(claim['total'])} to submit, {claim['days_left']} days left")
+        cards, _, _ = card_rows()
+        for card in cards:
+            if card["used_pct"] is not None and card["used_pct"] >= 90:
+                add(f"card:{card['id']}:{month}", "card", card["name"],
+                    f"{card['used_pct']}% of its limit ({money(card['owed'])} owed)")
+        return lines
+
+    def status_data():
+        """Everything the weekly status shows: balances, cards, the month so far, budgets, bills and the Inbox."""
+        today = date.today()
+        accounts = attach_card_styles([dict(row) for row in sql("SELECT * FROM account ORDER BY name")])
+        for account in accounts:
+            account["balance"] = balance(account, today.isoformat()) if account["opened"] <= today.isoformat() else 0
+            account["bank"] = bank_view(account, account["balance"])
+            account["available"] = (account["bank"]["available"] if account["bank"] and account["bank"]["show_available"]
+                                    and account["bank"]["available"] != account["balance"] else None)
+        groups = []
+        for title, kinds in KIND_GROUPS:
+            members = [a for a in accounts if a["kind"] in kinds]
+            if members:
+                groups.append(dict(title=title, total=sum(a["balance"] for a in members), accounts=members))
+        cards, card_summary, _ = card_rows()
+        first, last = month_range()
+        rows = activity_rows(first.isoformat(), today.isoformat())
+        spent = -sum(r["amount"] for r in rows if is_spending(r))
+        income = sum(r["amount"] for r in rows if r["category"] == "Income")
+        budgets_now, _, _ = budget_rows(first, last)
+        for b in budgets_now:
+            b["pct"] = min(100, round(b["spent"] * 100 / b["amount"])) if b["amount"] else 0
+        bills = [dict(b) for b in sql("""SELECT bill.*, account.name AS account_name FROM bill JOIN account ON bill.account=account.id
+                                         WHERE active=1 AND due<=? ORDER BY due""", ((today + timedelta(days=7)).isoformat(),))]
+        for b in bills:
+            b["day"] = date.fromisoformat(b["due"]).strftime("%a %b %-d")
+        return dict(
+            today=today, date_label=today.strftime("%A, %B %-d, %Y"), month_name=today.strftime("%B"),
+            net_worth=sum(a["balance"] for a in accounts),
+            assets=sum(a["balance"] for a in accounts if a["balance"] > 0),
+            owed=-sum(a["balance"] for a in accounts if a["balance"] < 0),
+            groups=groups, cards=cards, card_summary=card_summary, income=income, spent=spent,
+            kept=(income - spent) if income else None, budgets=budgets_now, bills=bills,
+            inbox=attention_count(inbox_items(full=False)))
+
+    def status_text(data=None):
+        """The weekly status as plain text (the copy inside every status email)."""
+        d = data or status_data()
+        out = [f"Household Finance status for {d['date_label']}", "", f"Net worth: {money(d['net_worth'])}", ""]
+        for group in d["groups"]:
+            out.append(f"{group['title']}: {money(group['total'])}")
+            for a in group["accounts"]:
+                extra = f" ({money(a['available'])} available at the bank)" if a["available"] is not None else ""
+                out.append(f"  {a['name']}: {money(a['balance'])}{extra}")
+            out.append("")
+        summary = d["card_summary"]
+        if d["cards"] and summary["limit"]:
+            out += [f"Card credit: {money(summary['available'])} available of {money(summary['limit'])} in limits"
+                    f" ({summary['used_pct']}% used)", ""]
+        out += [f"{d['month_name']} so far: {money(d['income'])} in, {money(d['spent'])} spent", ""]
+        if d["budgets"]:
+            out.append("Budgets:")
+            for b in d["budgets"]:
+                note = {"over": " (over)", "close": " (close to the limit)"}.get(b["status"], "")
+                out.append(f"  {b['category']}: {money(b['spent'])} of {money(b['amount'])}{note}")
+            out.append("")
+        if d["bills"]:
+            out.append("Bills in the next 7 days:")
+            out += [f"  {b['due']}  {b['name']}: {money(b['amount'])}" for b in d["bills"]]
+            out.append("")
+        out.append(f"Inbox: {d['inbox']} item{'s' if d['inbox'] != 1 else ''} waiting. {app_link('/inbox')}")
+        return "\n".join(out)
+
+    def status_email(title="Weekly status"):
+        """(text, html) for the status email."""
+        data = status_data()
+        return status_text(data), render_template("email/status.html", d=data, title=title, link=app_link)
+
+    def mail_footer_text():
+        return (f"\n\nOpen the Inbox: {app_link('/inbox')}\n"
+                f"Change what you receive under My account: {app_link('/account/settings')}\n")
+
+    def recipients(kind):
+        return list(sql(f"""SELECT mail_preference.*, app_user.name FROM mail_preference
+                            JOIN app_user ON app_user.id=mail_preference.user_id
+                            WHERE app_user.active=1 AND mail_preference.{kind}=1 ORDER BY app_user.name"""))
+
+    def send_notifications(weekly):
+        """Email new reminders to everyone who wants them, and the weekly status when ``weekly``.
+        Returns a list of (address, what) that were sent."""
+        sent = []
+        lines = reminder_lines()
+        footer = mail_footer_text()
+        for person in recipients("reminders"):
+            done = {row["item"] for row in sql("SELECT item FROM mail_log WHERE user_id=?", (person["user_id"],))}
+            new = [item for item in lines if item["key"] not in done]
+            if not new:
+                continue
+            heading = f"{len(new)} thing{'s' if len(new) != 1 else ''} to look at"
+            send_mail(person["email"], f"Household Finance: {heading}",
+                      "\n".join("• " + item["text"] for item in new) + footer,
+                      html=render_template("email/reminders.html", items=new, heading=heading, name=person["name"],
+                                           link=app_link))
+            now = datetime.now(timezone.utc).isoformat()
+            for key in [item["key"] for item in new]:
+                sql("INSERT INTO mail_log VALUES (?, ?, ?) ON CONFLICT (user_id, item) DO NOTHING",
+                    (person["user_id"], key, now))
+            db().commit()
+            sent.append((person["email"], f"{len(new)} reminder(s)"))
+        if weekly:
+            week = "weekly:{}-{:02d}".format(*date.today().isocalendar()[:2])
+            email = None
+            for person in recipients("weekly"):
+                if sql("SELECT 1 FROM mail_log WHERE user_id=? AND item=?", (person["user_id"], week)).fetchone():
+                    continue
+                email = email or status_email(f"Week of {date.today().strftime('%B %-d')}")
+                send_mail(person["email"], f"Household Finance: week of {date.today().strftime('%B %-d')}",
+                          email[0] + footer, html=email[1])
+                sql("INSERT INTO mail_log VALUES (?, ?, ?)", (person["user_id"], week, datetime.now(timezone.utc).isoformat()))
+                db().commit()
+                sent.append((person["email"], "weekly status"))
+        # Forget reminders older than 120 days so the log stays small.
+        sql("DELETE FROM mail_log WHERE sent < ?", ((datetime.now(timezone.utc) - timedelta(days=120)).isoformat(),))
+        db().commit()
+        return sent
+
+    @app.cli.command("notify")
+    @click.option("--weekly/--no-weekly", default=None, help="Send the weekly status (default: on Mondays).")
+    def notify_cli(weekly):
+        """Email reminders and, on Mondays, the weekly status (run daily from cron)."""
+        if not mail_config():
+            click.echo("Email isn't set up; nothing sent.")
+            return
+        weekly = date.today().weekday() == 0 if weekly is None else weekly
+        try:
+            sent = send_notifications(weekly)
+        except mailer.MailError as exc:
+            click.echo(f"Email failed: {exc}", err=True)
+            raise SystemExit(1)
+        for address, what in sent:
+            click.echo(f"{address}: {what}")
+        if not sent:
+            click.echo("Nothing new to send.")
+
+    @app.route("/admin/email", methods=["GET", "POST"])
+    def admin_email():
+        config = mail_config()
+        if request.method == "POST":
+            def save():
+                form = request.form
+                if form.get("action") == "test":
+                    pref = sql("SELECT email FROM mail_preference WHERE user_id=?", (g.user["id"],)).fetchone()
+                    to = pref["email"] if pref else None
+                    if not to:
+                        raise ValueError("Add your email address under My account first; the test goes there.")
+                    try:
+                        send_mail(to, "Household Finance test email",
+                                  "This is a test from Household Finance. Email is working.\n",
+                                  html=render_template("email/message.html", title="Email is working",
+                                                       message="This is a test from Household Finance. Reminders and the "
+                                                               "weekly status will look like this.", link=app_link))
+                    except mailer.MailError as exc:
+                        raise ValueError(str(exc)) from exc
+                    audit("Admin sent test email", to)
+                    flash(f"Test email sent to {to}.", "success")
+                    return
+                if form.get("action") == "toggle" and config:
+                    sql("UPDATE mail_settings SET enabled=? WHERE id=1", (0 if config["enabled"] else 1,))
+                    audit("Admin " + ("paused" if config["enabled"] else "resumed") + " email", "")
+                    return
+                host = form.get("host", "").strip()
+                if not re.fullmatch(r"[A-Za-z0-9.-]{1,253}", host):
+                    raise ValueError("Enter the mail server's name, such as smtp.gmail.com.")
+                try:
+                    port = int(form.get("port", ""))
+                except ValueError:
+                    port = 0
+                if not 1 <= port <= 65535:
+                    raise ValueError("Enter the port, usually 587 or 465.")
+                security = form.get("security")
+                if security not in mailer.SECURITY:
+                    raise ValueError("Choose how to secure the connection.")
+                sender = mailer.valid_address(form.get("sender"))
+                if not sender:
+                    raise ValueError("Enter the address emails come from.")
+                username = form.get("username", "").strip()[:254]
+                new_password = form.get("password", "")
+                secret = cipher.encrypt(new_password.encode()).decode() if new_password else (config["secret"] if config else None)
+                sql("""INSERT INTO mail_settings (id, host, port, security, username, secret, sender) VALUES (1, ?, ?, ?, ?, ?, ?)
+                       ON CONFLICT (id) DO UPDATE SET host=excluded.host, port=excluded.port, security=excluded.security,
+                       username=excluded.username, secret=excluded.secret, sender=excluded.sender""",
+                    (host, port, security, username, secret, sender))
+                audit("Admin saved email settings", f"{host}:{port}")
+                flash("Email settings saved. Send a test to check them.", "success")
+
+            return mutation(save, "admin_email")
+        people = list(sql("""SELECT app_user.name, app_user.username, mail_preference.email, mail_preference.reminders,
+                                    mail_preference.weekly FROM app_user
+                             LEFT JOIN mail_preference ON mail_preference.user_id=app_user.id
+                             WHERE app_user.active=1 ORDER BY app_user.name"""))
+        return show("admin_email.html", config=config, security=mailer.SECURITY, people=people,
+                    unlocked_until=datetime.fromtimestamp(session.get("admin_until", 0)).strftime("%-I:%M %p"))
+
+    @app.route("/account/settings", methods=["GET", "POST"])
+    def my_account():
+        if request.method == "POST":
+            action = request.form.get("action")
+            if action == "password":
+                rate_limit(f"password:{g.user['id']}", 10)
+                current = request.form.get("current", "")
+                new = request.form.get("new", "")
+                if len(current) > 256 or not check_password_hash(g.user["password"], current):
+                    flash("Your current password didn't match.", "error")
+                elif problem := password_problem(new):
+                    flash(problem, "error")
+                elif new != request.form.get("confirm", ""):
+                    flash("The new passwords don't match.", "error")
+                elif new == current:
+                    flash("Choose a password different from the current one.", "error")
+                else:
+                    sql("UPDATE app_user SET password=?, must_change=0, version=version+1 WHERE id=?",
+                        (hash_password(new), g.user["id"]))
+                    session["version"] = g.user["version"] + 1  # keep this session, sign out the others
+                    audit("User changed password", g.user["username"])
+                    db().commit()
+                    flash("Password changed. Other devices were signed out.", "success")
+                    return redirect(url_for("dashboard"))
+            elif action == "email":
+                address = request.form.get("email", "").strip()
+                if not address:
+                    sql("DELETE FROM mail_preference WHERE user_id=?", (g.user["id"],))
+                    audit("User turned off email", g.user["username"])
+                    db().commit()
+                    flash("You won't receive emails.", "success")
+                elif not mailer.valid_address(address):
+                    flash("That doesn't look like an email address.", "error")
+                else:
+                    reminders, weekly = int(bool(request.form.get("reminders"))), int(bool(request.form.get("weekly")))
+                    sql("""INSERT INTO mail_preference VALUES (?, ?, ?, ?) ON CONFLICT (user_id) DO UPDATE SET
+                           email=excluded.email, reminders=excluded.reminders, weekly=excluded.weekly""",
+                        (g.user["id"], address, reminders, weekly))
+                    audit("User saved email choices", g.user["username"])
+                    db().commit()
+                    flash("Email choices saved.", "success")
+            elif action == "email-now":
+                rate_limit(f"email-now:{g.user['id']}", 5)
+                pref = sql("SELECT email FROM mail_preference WHERE user_id=?", (g.user["id"],)).fetchone()
+                if not pref:
+                    flash("Add your email address first.", "error")
+                else:
+                    try:
+                        text, html = status_email("Your status")
+                        send_mail(pref["email"], "Household Finance status", text + mail_footer_text(), html=html)
+                        flash(f"Status email sent to {pref['email']}.", "success")
+                    except mailer.MailError as exc:
+                        flash(str(exc), "error")
+            elif action == "signout-others":
+                sql("UPDATE app_user SET version=version+1 WHERE id=?", (g.user["id"],))
+                session["version"] = g.user["version"] + 1
+                audit("User signed out other sessions", g.user["username"])
+                db().commit()
+                flash("Every other device was signed out.", "success")
+            return redirect(url_for("my_account"))
+        return show("account_settings.html", roles=ROLES, mail_pref=sql(
+            "SELECT * FROM mail_preference WHERE user_id=?", (g.user["id"],)).fetchone(), mail_ready=bool(mail_config()))
+
+    @app.context_processor
+    def constants():
+        review = attention = 0
+        if getattr(g, "user", None) and session.get("verified") and request.endpoint not in {"static", "receipt_file"}:
+            review = sql("SELECT COUNT(*) AS n FROM receipt WHERE status='review'").fetchone()["n"]
+            attention = attention_count(inbox_items(full=False))
+        return dict(kinds=KINDS, institutions=INSTITUTIONS, review_count=review, attention_count=attention)
+
+    return app

@@ -1,0 +1,94 @@
+{% extends "base.html" %}
+{% from "forms.html" import csrf %}
+{% from "icons.html" import icon %}
+{% block title %}AI services{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div><p class="eyebrow">Admin · unlocked until {{ unlocked_until }}</p><h1>AI services</h1></div>
+  <nav class="segmented" aria-label="Admin sections"><a href="{{ url_for('admin_users') }}">People</a><a href="{{ url_for('admin_ai') }}" aria-current="true">AI services</a><a href="{{ url_for('admin_email') }}">Email</a></nav>
+</div>
+<section class="panel">
+  <div class="section-head"><h2>Reading receipts</h2><small>Tried in this order; if one fails the next is used</small></div>
+  {% for s in services %}
+  <div class="service-row {{ 'inactive' if not s.enabled }}">
+    <span class="avatar-mark {{ 'k-asset' if s.kind == 'ollama' else 'k-card' }}" aria-hidden="true">{{ loop.index }}</span>
+    <div class="who-what">
+      <strong>{{ s.name }}</strong>
+      <small>{{ kinds[s.kind] }} · <code>{{ s.model }}</code>{% if s.url %} · {{ s.url }}{% endif %}{% if s.key_hint %} · key {{ s.key_hint }}{% endif %}</small>
+      <small>{% if not s.enabled %}<span class="tag">Paused</span>{% endif %}
+        {% if s.last_status %}<span class="tag {{ 'ok' if s.last_status.startswith('✓') else 'bad' }}">{{ s.last_status }}</span>{% if s.last_checked %} <span class="muted">checked {{ s.last_checked[:16]|replace('T', ' ') }}</span>{% endif %}{% endif %}</small>
+    </div>
+    <div class="inline wrap row-actions">
+      <form method="post" action="{{ url_for('admin_ai_action', service_id=s.id, action='test') }}">{{ csrf() }}<button data-busy="Testing…">Test</button></form>
+      {% if not loop.first %}<form method="post" action="{{ url_for('admin_ai_action', service_id=s.id, action='up') }}">{{ csrf() }}<button class="quiet" title="Try earlier" aria-label="Move {{ s.name }} up">{{ icon('up') }}</button></form>{% endif %}
+      {% if not loop.last %}<form method="post" action="{{ url_for('admin_ai_action', service_id=s.id, action='down') }}">{{ csrf() }}<button class="quiet" title="Try later" aria-label="Move {{ s.name }} down">{{ icon('down') }}</button></form>{% endif %}
+    </div>
+    <details class="user-manage"><summary>Edit</summary>
+      <form class="form-grid compact" method="post" action="{{ url_for('admin_ai_action', service_id=s.id, action='edit') }}">{{ csrf() }}
+        <label>Name<input name="name" maxlength="60" value="{{ s.name }}" required></label>
+        {% if s.kind == 'ollama' %}<label>Server address<input name="url" value="{{ s.url }}" required></label>{% endif %}
+        <label>Model<input name="model" value="{{ s.model }}" required></label>
+        <label>{{ 'API key' if s.kind == 'claude' else 'Access token (optional)' }}<input name="key" type="password" autocomplete="off" placeholder="{{ 'Leave blank to keep the current one' if s.key_hint else '' }}"></label>
+        <div><button class="primary">Save and test</button></div>
+      </form>
+      <div class="inline wrap manage-actions">
+        <form method="post" action="{{ url_for('admin_ai_action', service_id=s.id, action='toggle') }}">{{ csrf() }}<button>{{ 'Pause' if s.enabled else 'Resume' }}</button></form>
+        <form method="post" action="{{ url_for('admin_ai_action', service_id=s.id, action='delete') }}" data-confirm="Remove {{ s.name }}?">{{ csrf() }}<button class="danger">Remove</button></form>
+      </div>
+    </details>
+  </div>
+  {% else %}
+  <p class="muted">No AI services set up yet.{% if env %} Using {{ env|join(' and ') }} from the server's settings file until you add one here.{% endif %}</p>
+  {% endfor %}
+  <div class="service-row fallback">
+    <span class="avatar-mark" aria-hidden="true">{{ icon('check') if tesseract else '–' }}</span>
+    <div class="who-what"><strong>Built-in text recognition (Tesseract)</strong>
+      <small>{{ 'Always tried last. Runs on this server; reads clean photos, less reliable on faded receipts.' if tesseract else 'Not installed on this machine. It is included in the Docker image.' }}</small></div>
+  </div>
+</section>
+
+<div class="columns">
+  <section class="panel">
+    <h2>{{ icon('house') }} Add your own AI server</h2>
+    <p class="muted small-note">Runs on your network with <a href="https://ollama.com" target="_blank" rel="noopener noreferrer">Ollama</a>, so receipt photos never leave your home. It needs a vision model (for example <code>{{ defaults.ollama }}</code>). A computer with a graphics card or an Apple Silicon Mac answers in a few seconds; on CPU only it can take a minute or more.</p>
+    <form class="form-grid compact" method="post" action="{{ url_for('admin_ai_add') }}">{{ csrf() }}<input type="hidden" name="kind" value="ollama">
+      <label>Name<input name="name" maxlength="60" value="Home AI server" required></label>
+      <label>Server address<input name="url" placeholder="http://192.168.1.50:11434" required></label>
+      <label>Model<input name="model" placeholder="A model name from ollama list" required spellcheck="false" autocomplete="off"></label>
+      <label>Access token (optional)<input name="key" type="password" autocomplete="off" placeholder="Only if behind a proxy"></label>
+      <div class="wide"><button class="primary" data-busy="Connecting…">{{ icon('plus') }} Add and test</button></div>
+    </form>
+    <details class="small-note"><summary>Setting up Ollama</summary>
+      <ol class="steps">
+        <li>Install Ollama on the machine that will do the work.</li>
+        <li>Download a vision model, for example: <code>ollama pull {{ defaults.ollama }}</code></li>
+        <li>Let other machines reach it: set <code>OLLAMA_HOST=0.0.0.0</code> for the Ollama service and restart it.</li>
+        <li>Allow port 11434 from this server only, then add its address above.</li>
+      </ol>
+    </details>
+  </section>
+  <section class="panel">
+    <h2>{{ icon('sync') }} Add a cloud AI service</h2>
+    <p class="muted small-note">Claude reads crumpled, faded or angled receipts and PDFs most accurately. Receipt images are sent to Anthropic's API, typically a few cents per receipt on your Anthropic account.</p>
+    <form class="form-grid compact" method="post" action="{{ url_for('admin_ai_add') }}">{{ csrf() }}<input type="hidden" name="kind" value="claude">
+      <label>Name<input name="name" maxlength="60" value="Claude" required></label>
+      <label>Model<input name="model" value="{{ defaults.claude }}" required></label>
+      <label class="wide">Anthropic API key<input name="key" type="password" autocomplete="off" required placeholder="sk-ant-…"></label>
+      <div class="wide"><button class="primary" data-busy="Connecting…">{{ icon('plus') }} Add and test</button></div>
+    </form>
+    <p class="muted small-note">Keys are stored encrypted and never shown again; only the last four characters are displayed.</p>
+  </section>
+</div>
+<section class="panel" id="web-search">
+  <div class="section-head"><h2>Web search</h2>
+    {% if search and search.last_status %}<small><span class="tag {{ 'ok' if search.last_status.startswith('✓') else 'bad' }}">{{ search.last_status }}</span></small>{% endif %}</div>
+  <p class="muted">Used to look up today's value of a home or vehicle on the Assets page: the app searches through your own SearXNG server, reads the top public pages, and the first AI service above proposes a value from them. Enable the JSON format in SearXNG's settings.yml (<code>search: formats: [html, json]</code>).</p>
+  <form class="form-grid compact" method="post" action="{{ url_for('admin_search') }}">{{ csrf() }}
+    <label class="wide">SearXNG address<input name="url" value="{{ search.url if search else '' }}" placeholder="http://192.168.1.20:8080" required spellcheck="false" autocomplete="off"><small>Use the address on your home network, not one behind a sign-in page on your proxy.</small></label>
+    <label>Username (if it asks for a login)<input name="username" value="{{ search_login or '' }}" autocomplete="off" spellcheck="false"></label>
+    <label>Password<input type="password" name="password" autocomplete="new-password" placeholder="{{ 'Leave blank to keep the current one' if search_login else '' }}"><small>Stored encrypted.</small></label>
+    <div><button class="primary" data-busy="Testing…">Save and test</button></div>
+  </form>
+  {% if search %}<form method="post" action="{{ url_for('admin_search') }}" class="form-top" data-confirm="Remove web search?">{{ csrf() }}<input type="hidden" name="action" value="remove"><button class="quiet">Remove</button></form>{% endif %}
+</section>
+{% endblock %}

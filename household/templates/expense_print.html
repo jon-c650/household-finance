@@ -1,0 +1,55 @@
+{% from "icons.html" import icon %}
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ report.name }} · Expense report</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='print.css') }}">
+  <script src="{{ url_for('static', filename='app.js') }}" defer></script>
+</head>
+<body class="print-page">
+  <div class="print-toolbar no-print">
+    <a href="{{ url_for('expense_report', report_id=report.id) }}">← Back to report</a>
+    <button class="primary" type="button" data-print>Print or save as PDF</button>
+  </div>
+  <main class="sheet-page">
+    <header class="print-head">
+      <div><p class="eyebrow">Expense report</p><h1>{{ report.name }}</h1>
+        <p>{{ report.starts }} to {{ report.ends }}{% if report.purpose %}<br>{{ report.purpose }}{% endif %}</p></div>
+      <dl class="print-facts">
+        <div><dt>Submitted by</dt><dd>{{ g.user.name }}</dd></div>
+        <div><dt>Prepared</dt><dd>{{ printed }}</dd></div>
+        <div><dt>Total</dt><dd>{{ summary.total|money }}</dd></div>
+      </dl>
+    </header>
+    <section>
+      <h2>Summary by category</h2>
+      <table><tbody>
+        {% for name, total in summary.categories %}<tr><td>{{ name }}</td><td class="end amount">{{ total|money }}</td></tr>{% endfor %}
+        <tr class="total-row"><td>Total</td><td class="end amount">{{ summary.total|money }}</td></tr>
+      </tbody></table>
+    </section>
+    <section>
+      <h2>Itemized expenses</h2>
+      <table><thead><tr><th>#</th><th>Date</th><th>Merchant</th><th>Category</th><th>Paid with</th><th class="end">Amount</th><th>Receipt</th></tr></thead>
+      <tbody>{% for l in lines %}<tr><td>{{ loop.index }}</td><td>{{ l.posted }}</td><td>{{ l.merchant }}</td><td>{{ l.category }}</td><td>{{ l.account }}</td><td class="end amount">{{ l.amount|money }}</td><td>{{ 'Attached' if l.receipt else 'None' }}</td></tr>{% endfor %}
+      <tr class="total-row"><td colspan="5">Total</td><td class="end amount">{{ summary.total|money }}</td><td></td></tr></tbody></table>
+    </section>
+    {% set with_images = lines|selectattr('receipt')|list %}
+    {% if with_images %}
+    <section class="receipt-pages">
+      <h2>Receipts</h2>
+      {% for l in with_images %}
+      <figure class="receipt-print">
+        {% if l.mime == 'application/pdf' %}<p class="muted">PDF receipt: download it from the app to attach it.</p>
+        {% else %}<img src="{{ url_for('receipt_file', receipt_id=l.receipt) }}" alt="Receipt from {{ l.merchant }}">{% endif %}
+        <figcaption>#{{ lines.index(l) + 1 }} · {{ l.posted }} · {{ l.merchant }} · {{ l.amount|money }}</figcaption>
+      </figure>
+      {% endfor %}
+    </section>
+    {% endif %}
+  </main>
+</body>
+</html>

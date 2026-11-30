@@ -1,0 +1,90 @@
+{% extends "base.html" %}
+{% from "forms.html" import csrf, scope_picker %}
+{% from "icons.html" import icon %}
+{% from "charts.html" import bar, column_chart %}
+{% macro goal_form(goal=None) %}
+  <form class="form-grid" method="post" action="{{ url_for('savings') }}">{{ csrf() }}
+    {% if goal %}<input type="hidden" name="goal" value="{{ goal.id }}">{% endif %}
+    <label>Goal<input name="name" maxlength="80" required value="{{ goal.name if goal else '' }}" placeholder="Emergency fund"></label>
+    <label>Target ($)<input name="target" inputmode="decimal" required value="{{ '%.2f'|format(goal.target / 100) if goal else '' }}"></label>
+    <label>Target date (optional)<input type="date" name="target_date" value="{{ goal.target_date or '' if goal else '' }}"></label>
+    <label>Counts money in<select name="account"><option value="">Track the amount myself</option>
+      {% for a in all_accounts %}<option value="{{ a.id }}" {% if goal and goal.account == a.id %}selected{% endif %}>{{ a.name }} ({{ a.kind }})</option>{% endfor %}</select></label>
+    <label>Saved so far ($, if tracking yourself)<input name="saved" inputmode="decimal" value="{{ '%.2f'|format(goal.saved / 100) if goal and not goal.account else '' }}"></label>
+    <label>Priority<select name="priority">{% for v, t in [('1','High'),('2','Medium'),('3','Low')] %}<option value="{{ v }}" {% if goal and goal.priority|string == v %}selected{% endif %}>{{ t }}</option>{% endfor %}</select></label>
+    <div class="wide"><button class="primary">{{ 'Save goal' if goal else 'Add goal' }}</button></div>
+  </form>
+{% endmacro %}
+{% block title %}Savings{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div><p class="eyebrow">Savings, money market, CDs, investment and retirement accounts</p><h1>Savings</h1></div>
+  <div class="inline wrap"><a class="button-link" href="{{ url_for('savings_plan_page') }}">{{ icon('target') }} How much can we save?</a>{{ scope_picker('savings', scope) }}</div>
+</div>
+<div class="metrics four">
+  <section class="tile featured"><span class="tile-icon">{{ icon('bank') }}</span><h2>Total saved</h2><p class="figure">{{ total|money }}</p><small>{{ accounts|length }} account{{ 's' if accounts|length != 1 }}</small></section>
+  <section class="tile"><span class="tile-icon good">{{ icon('down') }}</span><h2>Added this month</h2><p class="figure {{ 'negative' if added_month < 0 }}">{{ added_month|money }}</p><small>Deposits and interest, minus withdrawals</small></section>
+  <section class="tile"><span class="tile-icon violet">{{ icon('calendar') }}</span><h2>Average per month</h2><p class="figure {{ 'negative' if added_avg < 0 }}">{{ added_avg|money }}</p><small>Over the last 6 full months</small></section>
+  <section class="tile"><span class="tile-icon orange">{{ icon('target') }}</span><h2>Goals</h2><p class="figure">{{ goals|selectattr('done')|list|length }} of {{ goals|length }}</p><small>reached</small></section>
+</div>
+
+<div class="columns">
+  <section class="panel">
+    <div class="section-head"><h2>Accounts</h2><a href="{{ url_for('accounts_index') }}#new-account">Add account →</a></div>
+    {% for a in accounts %}
+    <div class="account-row">
+      <span class="avatar-mark k-asset" aria-hidden="true">{{ a.institution[:2] }}</span>
+      <div><a class="strong" href="{{ url_for('account_page', account_id=a.id) }}">{{ a.name }}</a><small>{{ a.kind }} · {{ owners[a.owner] }} · {{ 'added' if a.added_month >= 0 else 'withdrew' }} {{ a.added_month|abs|money }} this month</small></div>
+      <strong class="amount">{{ a.balance|money }}</strong>
+    </div>
+    {% else %}<p class="muted empty">No savings accounts yet. Add one on the <a href="{{ url_for('accounts_index') }}#new-account">Accounts</a> page with the type Savings, Money market, CD, Investment or Retirement, or <a href="{{ url_for('connections') }}">connect your bank</a>.</p>{% endfor %}
+  </section>
+  <section class="panel">
+    <h2>Total savings over time</h2>
+    {% if trend %}{{ column_chart(trend, 'Total savings balance at each month end') }}{% else %}<p class="muted empty">The trend appears after a month of history.</p>{% endif %}
+  </section>
+</div>
+
+<section class="panel">
+  <div class="section-head"><h2>Goals</h2><small>Goals linked to an account fill from its balance, highest priority first</small></div>
+  {% for g in goals %}
+  <div class="goal-row">
+    <div class="section-head">
+      <span><strong>{{ g.name }}</strong> <small class="inline-small">{{ {1:'High',2:'Medium',3:'Low'}[g.priority] }} priority{% if g.target_date %} · by {{ g.target_date }}{% endif %}</small></span>
+      <span class="budget-figures">
+        {% if g.done %}<span class="tag ok">{{ icon('check') }} Reached</span>
+        {% elif g.late %}<span class="tag bad">{{ icon('alert') }} Past target date</span>
+        {% elif g.monthly %}<span class="tag info">{{ g.monthly|money }} a month for {{ g.months }} month{{ 's' if g.months != 1 }}</span>{% endif %}
+        <strong class="amount">{{ g.progress|money }}</strong><small class="inline-small">of {{ g.target|money }}</small></span>
+    </div>
+    {{ bar(g.progress, g.target, 's-ok' if not g.done else 'goal-done') }}
+    <details class="budget-edit"><summary>Edit</summary>{{ goal_form(g) }}
+      <form method="post" action="{{ url_for('delete_goal', goal_id=g.id) }}" data-confirm="Delete this goal? Your accounts are not affected.">{{ csrf() }}<button class="quiet">Delete goal</button></form></details>
+  </div>
+  {% else %}<p class="muted">No goals yet. Add one below. Common first goals are an emergency fund, a vacation, a car, or a home down payment.</p>{% endfor %}
+</section>
+
+{% if essentials %}
+<section class="panel">
+  <h2>Emergency fund guide</h2>
+  <p class="muted">Your essential spending (housing, utilities, groceries, insurance, health, transport and similar) averages <strong>{{ essentials|money }}</strong> a month. A common guideline is to keep 3 to 6 months of essentials in an easy-to-reach savings account.</p>
+  <div class="suggest-grid">
+    {% for n in (3, 6) %}
+    <form class="suggest-card" method="post" action="{{ url_for('savings') }}">{{ csrf() }}
+      <input type="hidden" name="name" value="Emergency fund ({{ n }} months)"><input type="hidden" name="target" value="{{ '%.2f'|format(essentials * n / 100) }}"><input type="hidden" name="priority" value="1">
+      {% if accounts %}<input type="hidden" name="account" value="{{ accounts[0].id }}">{% endif %}
+      <span class="eyebrow">{{ n }} months of essentials</span>
+      <strong class="amount">{{ (essentials * n)|money }}</strong>
+      <small>{% if accounts %}Counts money in {{ accounts[0].name }}{% else %}You track the amount{% endif %}</small>
+      <button>{{ icon('plus') }} Make this a goal</button>
+    </form>
+    {% endfor %}
+  </div>
+</section>
+{% endif %}
+
+<section class="panel">
+  <h2>Add a goal</h2>
+  {{ goal_form() }}
+</section>
+{% endblock %}

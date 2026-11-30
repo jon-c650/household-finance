@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% from "forms.html" import csrf, csv_fields, owner, pagination, scope_picker %}
+{% block title %}Amazon orders{% endblock %}
+{% block content %}
+<div class="page-head"><h1>Amazon orders</h1>{{ scope_picker('shopping', scope) }}</div>
+<section class="panel">
+  <h2>Order history</h2>
+  <p class="muted">Orders are purchase references. Import Amazon card and financing statements under Accounts to include those balances and payments in the ledger.</p>
+  {% if orders %}
+  <div class="table-scroll"><table><thead><tr><th>Date</th><th>Order ID</th><th>Description</th><th>Owner</th><th class="end">Total</th></tr></thead>
+  <tbody>{% for order in orders %}<tr><td>{{ order.ordered }}</td><td>{{ order.id }}</td><td>{{ order.memo }}</td><td>{{ owners[order.owner] }}</td><td class="end amount">{{ order.amount|money }}</td></tr>{% endfor %}</tbody></table></div>
+  {{ pagination('shopping', page, more, {'view': scope}) }}
+  {% else %}<p class="muted">No orders in this view yet.</p>{% endif %}
+</section>
+<section class="panel">
+  <h2>Import orders</h2>
+  <p class="muted">Use one row per order or provide a unique ID for each order line. Positive totals represent purchases.</p>
+  <form method="post" enctype="multipart/form-data" class="form-grid">
+    {{ csrf() }}{{ csv_fields(true) }}
+    <label>Owner{{ owner(owners) }}</label><div class="wide"><button class="primary">Import orders</button></div>
+  </form>
+</section>
+{% endblock %}

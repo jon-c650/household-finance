@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+{% from "forms.html" import csrf %}
+{% from "icons.html" import icon %}
+{% from "charts.html" import catlink %}
+{% block title %}{{ fund.name }}{% endblock %}
+{% block content %}
+<a class="back" href="{{ url_for('funds') }}">← Funds</a>
+<div class="page-head"><div><p class="eyebrow">Fund · since {{ summary.since }}{% if fund.notes %} · {{ fund.notes }}{% endif %}</p><h1>{{ fund.name }}</h1></div></div>
+<div class="metrics">
+  <section class="tile"><span class="tile-icon good">{{ icon('down') }}</span><h2>Received</h2><p class="figure">{{ summary.received|money }}</p><small>Where the money came from</small></section>
+  <section class="tile"><span class="tile-icon orange">{{ icon('up') }}</span><h2>Spent from it</h2><p class="figure">{{ summary.spent|money }}</p><small>{{ lines|selectattr('role', 'equalto', 'spend')|list|length }} purchases</small></section>
+  <section class="tile featured"><span class="tile-icon">{{ icon('wallet') }}</span><h2>Left</h2><p class="figure">{{ summary.left|money }}</p><small>{% if summary.received %}{{ '%.0f'|format(summary.spent * 100 / summary.received) }}% used{% endif %}</small></section>
+</div>
+<section class="panel">
+  <h2>Money in and out</h2>
+  {% for l in lines %}
+  <div class="transaction-row">
+    <span class="flow-mark {{ 'inflow' if l.role == 'source' else 'outflow' }}">{{ icon('down' if l.role == 'source' else 'up') }}</span>
+    <div class="transaction-description"><a href="{{ url_for('account_page', account_id=l.account_id) }}">{{ l.memo|truncate(70, true, '…') }}</a>
+      <small>{{ 'Arrived in' if l.role == 'source' else catlink(l.category) ~ ' · paid from' }} {{ l.account_name }} · {{ l.posted }}</small></div>
+    <div class="inline"><strong class="amount {{ 'inflow-text' if l.amount > 0 }}">{{ l.amount|money }}</strong>
+      <form method="post" action="{{ url_for('fund_action', fund_id=fund.id, action='remove') }}">{{ csrf() }}<input type="hidden" name="entry" value="{{ l.id }}"><button class="quiet small-button" title="Remove from this fund">Remove</button></form></div>
+  </div>
+  {% else %}<p class="muted">Nothing linked yet.</p>{% endfor %}
+  {% if fund.extra %}<p class="muted small-note">Includes {{ fund.extra|money }} entered by hand.</p>{% endif %}
+</section>
+{% if candidates %}
+<section class="panel">
+  <div class="section-head"><h2>What did this money pay for?</h2><small>Since {{ summary.since }}, largest first</small></div>
+  <form method="post" action="{{ url_for('fund_action', fund_id=fund.id, action='add') }}">{{ csrf() }}
+    <div class="table-scroll"><table class="pick-table"><thead><tr><th><span class="sr-only">Paid from fund</span></th><th>Date</th><th>Description</th><th>Category</th><th>Account</th><th class="end">Amount</th></tr></thead>
+    <tbody>{% for c in candidates %}<tr>
+      <td class="pick"><input type="checkbox" name="entry" value="{{ c.id }}" id="f{{ loop.index }}" aria-label="Paid from fund: {{ c.memo }}"></td>
+      <td class="nowrap"><label class="plain" for="f{{ loop.index }}">{{ c.posted }}</label></td><td>{{ c.memo|truncate(60, true, '…') }}</td>
+      <td>{{ catlink(c.category) }}</td><td>{{ c.account_name }}</td><td class="end amount">{{ c.amount|money }}</td>
+    </tr>{% endfor %}</tbody></table></div>
+    <div class="inline wrap form-actions"><button class="primary">{{ icon('plus') }} Paid from this fund</button></div>
+  </form>
+</section>
+{% endif %}
+<section class="panel tools">
+  <details><summary>Edit fund</summary>
+    <form class="form-grid" method="post" action="{{ url_for('fund_action', fund_id=fund.id, action='edit') }}">{{ csrf() }}
+      <label>Name<input name="name" maxlength="80" value="{{ fund.name }}" required></label>
+      <label>Extra amount entered by hand ($)<input name="extra" inputmode="decimal" value="{{ '%.2f'|format(fund.extra / 100) if fund.extra else '' }}"></label>
+      <label class="wide">Notes<input name="notes" maxlength="500" value="{{ fund.notes }}"></label>
+      <div><button class="primary">Save</button></div>
+    </form>
+  </details>
+  <details><summary>Delete fund</summary>
+    <form method="post" action="{{ url_for('fund_action', fund_id=fund.id, action='delete') }}" data-confirm="Delete this fund? Its purchases will count as regular spending again.">{{ csrf() }}<p class="muted">Its transactions stay in your ledger and count as regular spending again.</p><button class="danger">Delete fund</button></form>
+  </details>
+</section>
+{% endblock %}

@@ -1,0 +1,51 @@
+{% extends "base.html" %}
+{% from "cardart.html" import card_art %}
+{% from "forms.html" import scope_picker %}
+{% from "icons.html" import icon %}
+{% from "charts.html" import bar %}
+{% block title %}Credit cards{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div><p class="eyebrow">What's owed, the credit left, and what each card was used for</p><h1>Credit cards</h1></div>
+  {{ scope_picker('credit_cards', scope) }}
+</div>
+{% if cards %}
+<div class="metrics four">
+  <section class="tile featured"><span class="tile-icon critical">{{ icon('card') }}</span><h2>Owed on cards</h2><p class="figure">{{ summary.owed|money }}</p><small>{{ cards|length }} card{{ 's' if cards|length != 1 }}</small></section>
+  <section class="tile"><span class="tile-icon good">{{ icon('check') }}</span><h2>Credit available</h2><p class="figure">{{ summary.available|money }}</p><small>{% if summary.limit %}of {{ summary.limit|money }} in total limits{% else %}Add credit limits to see this{% endif %}</small></section>
+  <section class="tile"><span class="tile-icon violet">{{ icon('scale') }}</span><h2>Share of limits used</h2><p class="figure">{{ summary.used_pct ~ '%' if summary.used_pct is not none else '—' }}</p><small>{% if summary.used_pct is not none %}Lenders generally look for under 30%{% else %}Needs at least one credit limit{% endif %}</small></section>
+  <section class="tile"><span class="tile-icon orange">{{ icon('cart') }}</span><h2>Charged this month</h2><p class="figure">{{ summary.charged|money }}</p><small>Purchases since {{ month }}, not counting payments</small></section>
+</div>
+{% if summary.unknown %}
+<div class="notice warn">{{ icon('alert') }}<p>{{ summary.unknown|length }} card{{ ' doesn’t' if summary.unknown|length == 1 else 's don’t' }} report a credit limit:
+  {% for c in summary.unknown %}<a href="{{ url_for('account_page', account_id=c.id) }}">{{ c.name }}</a>{{ ', ' if not loop.last }}{% endfor %}.
+  Open the card and add its limit under “Edit account details” to include it in the totals above.</p></div>
+{% endif %}
+<div class="card-list">
+  {% for c in cards %}
+  <section class="panel credit-card">
+    <div class="card-head">
+      <a href="{{ url_for('account_page', account_id=c.id) }}" aria-label="Open {{ c.name }}">{{ card_art(c) }}</a>
+      <div class="card-title"><a class="strong" href="{{ url_for('account_page', account_id=c.id) }}">{{ c.name }}</a><small>{{ c.institution }} · {{ owners[c.owner] }}</small>
+        <strong class="amount {{ 'negative' if c.owed }}">{{ c.owed|money }} owed</strong></div>
+    </div>
+    {% if c.limit %}
+    {{ bar(c.owed, c.limit, 's-over' if c.used_pct >= 90 else 's-close' if c.used_pct >= 30 else 's-ok') }}
+    <p class="card-usage"><span>{{ c.used_pct }}% of the limit used</span><span>{{ c.credit|money }} available of {{ c.limit|money }}</span></p>
+    {% if c.bank.credit_source == 'bank' %}<small>Limit worked out from what the bank reports.</small>{% endif %}
+    {% else %}
+    <p class="muted card-note">No credit limit yet. <a href="{{ url_for('account_page', account_id=c.id) }}">Add it</a> to see how much is available.</p>
+    {% endif %}
+    <dl class="card-facts">
+      <div><dt>Charged this month</dt><dd>{{ c.charged|money }}{% if c.purchases %} <small>{{ c.purchases }} purchase{{ 's' if c.purchases != 1 }}</small>{% endif %}</dd></div>
+      <div><dt>Paid this month</dt><dd>{{ c.paid|money }}</dd></div>
+      <div><dt>Pending</dt><dd>{% if c.pending_count %}{{ c.pending_total|money }} <small>{{ c.pending_count }} item{{ 's' if c.pending_count != 1 }}</small>{% else %}None{% endif %}</dd></div>
+    </dl>
+    {% if c.top %}<p class="card-top"><span class="muted">Mostly used for</span> {% for name, total in c.top %}<a class="cat c{{ name|cat }}" href="{{ url_for('reports', category=name, start=month, account=c.id) }}" title="See this card's {{ name }} purchases">{{ name }}</a> {{ total|money }}{{ ' · ' if not loop.last }}{% endfor %}</p>{% endif %}
+  </section>
+  {% endfor %}
+</div>
+{% else %}
+<section class="panel"><h2>No credit cards in this view</h2><p class="muted">Cards appear here when an account's type is Credit card. <a href="{{ url_for('connections') }}">Connect a card</a> or change an account's type under “Edit account details”.</p></section>
+{% endif %}
+{% endblock %}

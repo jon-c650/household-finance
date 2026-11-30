@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% from "forms.html" import csrf %}
+{% from "icons.html" import icon %}
+{% block title %}Expense reports{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div><p class="eyebrow">{{ outstanding|money }} not yet reimbursed</p><h1>Expense reports</h1></div>
+</div>
+<section class="panel">
+  <h2>Start a report for a trip</h2>
+  <p class="muted">Give the trip a name and dates. The report then lists every charge from those dates so you can tick the work ones. While you travel, choose the trip when you snap a receipt and it's added automatically.</p>
+  <form class="form-grid" method="post">{{ csrf() }}
+    <label class="wide">Trip name<input name="name" maxlength="120" required placeholder="Chicago client visit"></label>
+    <label>First day<input type="date" name="starts" value="{{ today }}" required></label>
+    <label>Last day<input type="date" name="ends" value="{{ today }}" required></label>
+    <label class="wide">Business purpose (optional)<input name="purpose" maxlength="500" placeholder="Quarterly review with Acme Corp"></label>
+    <div><button class="primary">{{ icon('plus') }} Create report</button></div>
+  </form>
+</section>
+<section class="panel">
+  <h2>Reports</h2>
+  {% for r in reports %}
+  <a class="report-row" href="{{ url_for('expense_report', report_id=r.id) }}">
+    <span class="avatar-mark k-card" aria-hidden="true">{{ icon('briefcase') }}</span>
+    <span class="who-what"><strong>{{ r.name }}</strong><small>{{ r.starts }} to {{ r.ends }} · {{ r.count }} item{{ 's' if r.count != 1 }}{% if r.missing %} · {{ r.missing }} without receipt{% endif %}</small></span>
+    <span class="end"><strong class="amount">{{ r.total|money }}</strong>
+      <small>{% if r.status == 'reimbursed' %}<span class="tag ok">{{ icon('check') }} Reimbursed</span>{% elif r.status == 'submitted' %}<span class="tag info">Submitted</span>{% else %}<span class="tag">Open</span>{% endif %}</small></span>
+  </a>
+  {% else %}<p class="muted">No expense reports yet.</p>{% endfor %}
+</section>
+{% endblock %}

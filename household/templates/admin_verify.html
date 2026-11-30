@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% from "forms.html" import csrf %}
+{% from "icons.html" import icon %}
+{% block title %}Confirm it's you{% endblock %}
+{% block content %}
+<section class="panel narrow-panel">
+  <span class="big-check lock">{{ icon('lock') }}</span>
+  <h1>Confirm it's you</h1>
+  <p class="muted">Managing users needs a fresh code from your authenticator app. The admin area then stays unlocked for 15 minutes.</p>
+  <form class="stack" method="post">{{ csrf() }}
+    <label>Six-digit code<input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required autofocus></label>
+    <button class="primary">Unlock admin area</button>
+  </form>
+</section>
+{% endblock %}

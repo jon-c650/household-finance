@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ account.name }} · Claim packet</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='print.css') }}">
+  <script src="{{ url_for('static', filename='app.js') }}" defer></script>
+</head>
+<body class="print-page">
+  <div class="print-toolbar no-print">
+    <a href="{{ url_for('benefit_account', account_id=account.id) }}">← Back to account</a>
+    <span class="inline wrap">
+      {% for key, text in [('to_submit','To submit'),('submitted','Submitted'),('all','Everything')] %}<a href="{{ url_for('benefit_print', account_id=account.id, status=key) }}">{% if key == wanted %}<strong>{{ text }}</strong>{% else %}{{ text }}{% endif %}</a>{% endfor %}
+      <button class="primary" type="button" data-print>Print or save as PDF</button>
+    </span>
+  </div>
+  <main class="sheet-page">
+    <header class="print-head">
+      <div><p class="eyebrow">{{ account.kind }} claim</p><h1>{{ account.name }}</h1>
+        <p>Plan year {{ account.starts }} to {{ account.ends }}{% if account.provider %}<br>Administrator: {{ account.provider }}{% endif %}</p></div>
+      <dl class="print-facts">
+        <div><dt>Account holder</dt><dd>{{ owners[account.owner] }}</dd></div>
+        <div><dt>Prepared</dt><dd>{{ printed }}</dd></div>
+        <div><dt>Total claimed</dt><dd>{{ total|money }}</dd></div>
+      </dl>
+    </header>
+    <section>
+      <h2>{{ 'Expenses to submit' if wanted == 'to_submit' else 'Submitted expenses' if wanted == 'submitted' else 'All expenses' }}</h2>
+      {% if lines %}
+      <table><thead><tr><th>#</th><th>Date</th><th>Provider or store</th><th>Category</th><th class="end">Amount</th><th>Receipt</th></tr></thead>
+      <tbody>{% for l in lines %}<tr><td>{{ loop.index }}</td><td>{{ l.posted }}</td><td>{{ l.merchant }}</td><td>{{ l.category }}</td><td class="end amount">{{ l.amount|money }}</td><td>{{ 'Attached' if l.receipt else 'None' }}</td></tr>{% endfor %}
+      <tr class="total-row"><td colspan="4">Total</td><td class="end amount">{{ total|money }}</td><td></td></tr></tbody></table>
+      {% else %}<p>Nothing in this list.</p>{% endif %}
+    </section>
+    {% set with_images = lines|selectattr('receipt')|list %}
+    {% if with_images %}
+    <section class="receipt-pages">
+      <h2>Receipts</h2>
+      {% for l in with_images %}
+      <figure class="receipt-print">
+        {% if l.mime == 'application/pdf' %}<p class="muted">PDF receipt: download it from the app to attach it.</p>
+        {% else %}<img src="{{ url_for('receipt_file', receipt_id=l.receipt) }}" alt="Receipt from {{ l.merchant }}">{% endif %}
+        <figcaption>#{{ lines.index(l) + 1 }} · {{ l.posted }} · {{ l.merchant }} · {{ l.amount|money }}</figcaption>
+      </figure>
+      {% endfor %}
+    </section>
+    {% endif %}
+  </main>
+</body>
+</html>

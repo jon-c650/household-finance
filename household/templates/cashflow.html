@@ -1,0 +1,105 @@
+{% extends "base.html" %}
+{% from "forms.html" import scope_picker %}
+{% from "icons.html" import icon %}
+{% from "charts.html" import catlink %}
+{% macro flow_tag(r) %}
+  {% if r.status == 'none' %}<span class="tag">No income</span>
+  {% elif r.status == 'negative' %}<span class="tag bad">{{ icon('alert') }} Spent more than earned</span>
+  {% elif r.status == 'tight' %}<span class="tag warn">Tight</span>
+  {% elif r.status == 'healthy' %}<span class="tag ok">{{ icon('check') }} Healthy</span>
+  {% else %}<span class="tag info">OK</span>{% endif %}
+{% endmacro %}
+{% macro pct(v) %}{{ '%.0f'|format(v * 100) }}%{% endmacro %}
+{% block title %}Cash flow{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div><p class="eyebrow">{{ start }} to {{ end }} · {{ totals.months }} month{{ 's' if totals.months != 1 }}</p><h1>Money in vs money out</h1></div>
+  <div class="inline wrap">
+    <nav class="segmented" aria-label="Period">
+      {% for key, text in [('month','This month'),('last-month','Last month'),('ytd','Year to date'),('12-months','12 months'),('last-year','Last year')] %}
+      <a href="{{ url_for('cashflow', preset=key, view=scope if scope != 'all' else None) }}" {% if preset == key %}aria-current="true"{% endif %}>{{ text }}</a>
+      {% endfor %}
+    </nav>
+    {{ scope_picker('cashflow', scope) }}
+  </div>
+</div>
+{% if totals.unsorted_count %}<p class="notice warn">{{ icon('alert') }}<span>{{ totals.unsorted_count }} deposit{{ 's' if totals.unsorted_count != 1 }} ({{ totals.unsorted|money }}) {{ 'are' if totals.unsorted_count != 1 else 'is' }} uncategorized, so {{ 'they are' if totals.unsorted_count != 1 else 'it is' }} not counted as income. <a href="{{ url_for('inbox') }}">Categorize in the Inbox</a>: paychecks as Income, card payments and moves between accounts as Transfer.</span></p>{% endif %}
+
+<div class="metrics four">
+  <section class="tile featured"><span class="tile-icon">{{ icon('scale') }}</span><h2>Savings rate</h2>
+    <p class="figure">{{ pct(totals.savings_rate) if totals.savings_rate is not none else '—' }}</p>
+    <small>{% if totals.ratio is none %}No income recorded in this period{% elif totals.ratio <= 1 %}You kept {{ '%.0f'|format(totals.savings_rate * 100) }}¢ of every $1 that came in{% else %}You spent ${{ '%.2f'|format(totals.ratio) }} for every $1 that came in{% endif %}</small></section>
+  <section class="tile"><span class="tile-icon good">{{ icon('down') }}</span><h2>Money in</h2><p class="figure">{{ totals.income|money }}</p><small>{{ totals.avg_income|money }} a month on average</small></section>
+  <section class="tile"><span class="tile-icon orange">{{ icon('up') }}</span><h2>Money out</h2><p class="figure">{{ totals.spending|money }}</p><small>{{ totals.avg_spending|money }} a month · excludes transfers</small></section>
+  <section class="tile"><span class="tile-icon {{ 'critical' if totals.net < 0 else 'violet' }}">{{ icon('wallet') }}</span><h2>{{ 'Shortfall' if totals.net < 0 else 'Left over' }}</h2><p class="figure {{ 'negative' if totals.net < 0 }}">{{ totals.net|money }}</p><small>Money in minus money out</small></section>
+</div>
+
+<section class="panel">
+  <div class="section-head"><h2>Where each dollar of income went</h2>{{ flow_tag(totals) }}</div>
+  {% if totals.ratio is not none %}
+  {% set spent_pct = [(totals.ratio * 100)|round|int, 100]|min %}
+  <div class="ratio-bar" role="img" aria-label="Spent {{ pct(totals.ratio) }} of income{% if totals.ratio < 1 %}, kept {{ pct(totals.savings_rate) }}{% endif %}">
+    <span class="ratio-out w{{ spent_pct }}"></span>{% if spent_pct < 100 %}<span class="ratio-in w{{ 100 - spent_pct }}"></span>{% endif %}
+  </div>
+  <div class="ratio-legend">
+    <span><span class="swatch flow-out"></span> Spent <strong>{{ pct(totals.ratio) }}</strong> ({{ totals.spending|money }})</span>
+    {% if totals.ratio < 1 %}<span><span class="swatch flow-in"></span> Kept <strong>{{ pct(totals.savings_rate) }}</strong> ({{ totals.net|money }})</span>
+    {% else %}<span class="negative">{{ icon('alert') }} Over income by {{ (-totals.net)|money }}</span>{% endif %}
+  </div>
+  {% if funds_paid %}<p class="small-note">{{ icon('gift') }} {{ funds_paid|money }} was paid from <a href="{{ url_for('funds') }}">funds</a> (gifts and other set-aside money) and isn't counted here.</p>{% endif %}
+  <p class="muted small-note">A common guideline is to spend no more than 80% of what comes in. Healthy means 80% or less, OK 80–90%, tight 90–100%.</p>
+  {% else %}<p class="muted">No income has been categorized in this period yet.</p>{% endif %}
+</section>
+
+{% if chart %}
+<section class="panel">
+  <div class="section-head"><h2>Income vs spending by month</h2>
+    <span class="chart-legend"><span><span class="swatch flow-in"></span> Money in</span><span><span class="swatch flow-out"></span> Money out</span></span></div>
+  <svg class="chart" viewBox="0 0 {{ chart.width }} {{ chart.height }}" role="img" aria-label="Monthly money in and money out">
+    {% for t in chart.ticks %}
+    <line class="{{ 'axis' if loop.first else 'grid' }}" x1="{{ chart.left }}" x2="{{ chart.width }}" y1="{{ t.y }}" y2="{{ t.y }}"></line>
+    <text class="tick" x="{{ chart.left - 8 }}" y="{{ t.y + 4 }}">{{ t.value|short_money }}</text>
+    {% endfor %}
+    {% for grp in chart.groups %}
+    <g class="flow-group">
+      <title>{{ grp.label }}: in {{ grp.income|money }}, out {{ grp.spending|money }}, {{ 'saved' if grp.net >= 0 else 'short' }} {{ grp.net|abs|money }}</title>
+      <rect class="hit" x="{{ grp.x0 }}" y="0" width="{{ grp.band }}" height="{{ chart.base }}"></rect>
+      {% for b in grp.bars %}{% if b.h > 0 %}<path class="flow-{{ b.kind }}" d="M{{ b.x }},{{ chart.base }} V{{ b.y + b.r }} q0,-{{ b.r }} {{ b.r }},-{{ b.r }} h{{ b.w - 2 * b.r }} q{{ b.r }},0 {{ b.r }},{{ b.r }} V{{ chart.base }} Z"></path>{% endif %}{% endfor %}
+      {% if grp.show %}<text class="xlabel" x="{{ grp.cx }}" y="{{ chart.label_y }}">{{ grp.label }}</text>{% endif %}
+    </g>
+    {% endfor %}
+  </svg>
+</section>
+{% endif %}
+
+<section class="panel">
+  <h2>Month by month</h2>
+  <div class="table-scroll"><table><thead><tr><th>Month</th><th class="end">Money in</th><th class="end">Money out</th><th class="end">Left over</th><th class="end">Spent of income</th><th>Status</th></tr></thead>
+  <tbody>{% for r in rows|reverse %}<tr>
+    <td class="nowrap"><a href="{{ url_for('reports', start=r.first, end=r.last) }}">{{ r.label }}</a></td>
+    <td class="end amount inflow-text">{{ r.income|money }}</td>
+    <td class="end amount">{{ r.spending|money }}</td>
+    <td class="end amount {{ 'negative' if r.net < 0 }}">{{ r.net|money }}</td>
+    <td class="end amount">{{ pct(r.ratio) if r.ratio is not none else '—' }}</td>
+    <td>{{ flow_tag(r) }}</td>
+  </tr>{% endfor %}
+  <tr class="total-row"><td>Total</td><td class="end amount">{{ totals.income|money }}</td><td class="end amount">{{ totals.spending|money }}</td><td class="end amount {{ 'negative' if totals.net < 0 }}">{{ totals.net|money }}</td><td class="end amount">{{ pct(totals.ratio) if totals.ratio is not none else '—' }}</td><td></td></tr>
+  </tbody></table></div>
+  {% if best and worst and best != worst %}<p class="muted small-note">Best month: <strong>{{ best.label }}</strong> (spent {{ pct(best.ratio) }} of income). Toughest: <strong>{{ worst.label }}</strong> ({{ pct(worst.ratio) }}).</p>{% endif %}
+</section>
+
+<div class="columns">
+  <section class="panel">
+    <div class="section-head"><h2>Where money came from</h2><a href="{{ url_for('reports', category='Income', start=start, end=end) }}">All income →</a></div>
+    {% for name, value in sources %}
+    <div class="list-row"><span>{{ name }}</span><span><strong class="amount inflow-text">{{ value|money }}</strong> <small class="inline-small">{{ '%.0f'|format(value * 100 / totals.income) }}%</small></span></div>
+    {% else %}<p class="muted empty">No income categorized in this period.</p>{% endfor %}
+  </section>
+  <section class="panel">
+    <div class="section-head"><h2>Where money went</h2><a href="{{ url_for('reports', start=start, end=end) }}">Full report →</a></div>
+    {% for name, value in categories %}
+    <div class="list-row">{{ catlink(name, start, end) }}<span><strong class="amount">{{ value|money }}</strong>{% if totals.income %} <small class="inline-small">{{ '%.0f'|format(value * 100 / totals.income) }}% of income</small>{% endif %}</span></div>
+    {% else %}<p class="muted empty">No spending in this period.</p>{% endfor %}
+  </section>
+</div>
+{% endblock %}

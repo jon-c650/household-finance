@@ -1,0 +1,83 @@
+{% extends "base.html" %}
+{% from "forms.html" import csrf, scope_picker, owner %}
+{% from "icons.html" import icon %}
+{% block title %}Assets{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div><p class="eyebrow">Your home, vehicles and other things of value</p><h1>Assets</h1></div>
+  {{ scope_picker('assets', scope) }}
+</div>
+<div class="metrics">
+  <section class="tile featured"><span class="tile-icon">{{ icon('house') }}</span><h2>Worth today</h2><p class="figure">{{ total|money }}</p><small>{{ assets|length }} asset{{ 's' if assets|length != 1 }}, counted in net worth</small></section>
+  <section class="tile"><span class="tile-icon good">{{ icon('scale') }}</span><h2>Equity</h2><p class="figure">{{ equity|money }}</p><small>Value minus the loans linked to them</small></section>
+</div>
+{% if not search_ready or not ai_ready %}
+<div class="notice warn">{{ icon('alert') }}<p>To look up today's values automatically, {% if g.user.role == 'admin' %}add your SearXNG address under <a href="{{ url_for('admin_ai') }}#web-search">Admin → AI services</a>{% else %}an admin needs to set up web search{% endif %}. You can always update values by hand.</p></div>
+{% endif %}
+{% for a in assets %}
+<section class="panel asset" id="asset-{{ a.id }}">
+  <div class="section-head">
+    <div><a class="strong" href="{{ url_for('account_page', account_id=a.id) }}">{{ a.name }}</a><small>{{ a.kind }} · {{ owners[a.owner] }} · value as of {{ a.valued }}</small></div>
+    <strong class="amount">{{ a.value|money }}</strong>
+  </div>
+  {% if a.loan %}
+  <dl class="asset-facts">
+    <div><dt>Worth</dt><dd>{{ a.value|money }}</dd></div>
+    <div><dt>Owed ({{ a.loan.name }})</dt><dd class="negative">{{ (-a.loan.balance)|money }}</dd></div>
+    <div><dt>Equity</dt><dd>{{ a.equity|money }}</dd></div>
+  </dl>
+  {% endif %}
+  {% if a.detail.purchase_price %}<p class="muted small-note">Bought for {{ a.detail.purchase_price|money }}{% if a.detail.purchase_date %} on {{ a.detail.purchase_date }}{% endif %}{% if a.value and a.detail.purchase_price %} · {{ 'up' if a.value >= a.detail.purchase_price else 'down' }} {{ (a.value - a.detail.purchase_price)|abs|money }} since{% endif %}</p>{% endif %}
+
+  {% if a.estimate %}
+  <div class="statement-review">
+    <h3>Estimate to check: {{ a.estimate.value|money }}</h3>
+    <p class="muted">Range {{ a.estimate.low|money }} – {{ a.estimate.high|money }} · looked up {{ a.estimate.requested[:10] }}. {{ a.estimate.summary }}</p>
+    <ul class="sources">{% for s in a.estimate.sources %}<li><a href="{{ s.url }}" rel="noopener noreferrer" target="_blank">{{ s.title or s.url }}</a>: {{ s.value|money }}</li>{% endfor %}</ul>
+    <p class="muted small-note">Every figure above was found on the page it links to. Open them to check they're for this {{ 'home' if a.kind == 'Property' else 'vehicle' if a.kind == 'Vehicle' else 'item' }}.</p>
+    <div class="inline wrap">
+      <form method="post" action="{{ url_for('asset_estimate_action', estimate_id=a.estimate.id, action='accept') }}">{{ csrf() }}<button class="primary">Use {{ a.estimate.value|money }}</button></form>
+      <form method="post" action="{{ url_for('asset_estimate_action', estimate_id=a.estimate.id, action='dismiss') }}">{{ csrf() }}<button class="quiet">Dismiss</button></form>
+    </div>
+  </div>
+  {% endif %}
+
+  <div class="inline wrap asset-actions">
+    {% if can_lookup %}<form method="post" action="{{ url_for('asset_lookup', account_id=a.id) }}">{{ csrf() }}<button data-busy="Looking it up… (up to a minute)">{{ icon('sync') }} Look up today's value</button></form>{% endif %}
+  </div>
+  <details><summary>Update the value by hand</summary>
+    <form class="form-grid compact" method="post" action="{{ url_for('asset_value', account_id=a.id) }}">{{ csrf() }}
+      <label>Worth today ($)<input name="value" inputmode="decimal" required value="{{ '%.2f'|format(a.value / 100) }}"></label>
+      <label>Where it's from (optional)<input name="note" maxlength="120" placeholder="{{ 'Zillow, appraisal…' if a.kind == 'Property' else 'Kelley Blue Book…' }}"></label>
+      <div><button class="primary">Save value</button></div>
+    </form>
+    <p class="muted small-note">{% if a.kind == 'Property' %}Compare: <a href="https://www.zillow.com/" rel="noopener noreferrer" target="_blank">Zillow</a> · <a href="https://www.redfin.com/" rel="noopener noreferrer" target="_blank">Redfin</a> · <a href="https://www.realtor.com/" rel="noopener noreferrer" target="_blank">Realtor.com</a>{% elif a.kind == 'Vehicle' %}Compare: <a href="https://www.kbb.com/" rel="noopener noreferrer" target="_blank">Kelley Blue Book</a> · <a href="https://www.edmunds.com/tmv.html" rel="noopener noreferrer" target="_blank">Edmunds</a>{% endif %}</p>
+  </details>
+  <details><summary>Details</summary>
+    <form class="form-grid compact" method="post" action="{{ url_for('asset_details', account_id=a.id) }}">{{ csrf() }}
+      <label class="wide">{{ 'Full address' if a.kind == 'Property' else 'Year, make, model, trim and mileage' if a.kind == 'Vehicle' else 'Description' }}<input name="description" maxlength="300" value="{{ a.detail.description }}" placeholder="{{ '123 Main St, Springfield, IL 62701' if a.kind == 'Property' else '2021 Honda Civic EX, 42,000 miles' if a.kind == 'Vehicle' else '' }}"><small>Used for the value lookup. It's sent as a web search through your SearXNG server.</small></label>
+      <label>Linked loan<select name="loan"><option value="">None</option>{% for l in loans %}<option value="{{ l.id }}" {% if a.detail.loan == l.id %}selected{% endif %}>{{ l.name }}</option>{% endfor %}</select></label>
+      <label>Purchase price ($)<input name="purchase_price" inputmode="decimal" value="{{ '%.2f'|format(a.detail.purchase_price / 100) if a.detail.purchase_price else '' }}"></label>
+      <label>Purchase date<input type="date" name="purchase_date" value="{{ a.detail.purchase_date or '' }}" max="{{ today }}"></label>
+      <div><button>Save details</button></div>
+    </form>
+  </details>
+</section>
+{% else %}
+<section class="panel"><h2>No assets yet</h2><p class="muted">Add your home, vehicles and anything else of value so net worth counts what you own, not just what you owe.</p></section>
+{% endfor %}
+<section class="panel" id="new-asset">
+  <h2>Add an asset</h2>
+  <form class="form-grid" method="post" action="{{ url_for('add_asset') }}">{{ csrf() }}
+    <label>Name<input name="name" maxlength="120" required placeholder="Our house"></label>
+    <label>Kind<select name="kind">{% for k in asset_kinds %}<option value="{{ k }}">{{ 'Home or property' if k == 'Property' else k }}</option>{% endfor %}</select></label>
+    <label>Owner{{ owner(owners) }}</label>
+    <label>Worth today ($)<input name="value" inputmode="decimal" required placeholder="Your best guess; you can look it up after"></label>
+    <label class="wide">Address, or year/make/model/trim/mileage<input name="description" maxlength="300"></label>
+    <label>Linked loan<select name="loan"><option value="">None</option>{% for l in loans %}<option value="{{ l.id }}">{{ l.name }}</option>{% endfor %}</select></label>
+    <label>Purchase price ($)<input name="purchase_price" inputmode="decimal"></label>
+    <label>Purchase date<input type="date" name="purchase_date" max="{{ today }}"></label>
+    <div class="wide"><button class="primary">Add asset</button></div>
+  </form>
+</section>
+{% endblock %}

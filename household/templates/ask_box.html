@@ -1,0 +1,9 @@
+{% from "icons.html" import icon %}
+{% macro ask_box(value='', autofocus=False) %}
+<form class="ask-box" method="get" action="{{ url_for('ask') }}" role="search" data-ask>
+  <span class="ask-icon">{{ icon('sparkle') }}</span>
+  <label class="sr-only" for="ask-q">Ask about your money</label>
+  <input id="ask-q" name="q" value="{{ value }}" maxlength="300" placeholder="Ask about your money, e.g. “dining this summer”" autocomplete="off" {% if autofocus %}autofocus{% endif %} required>
+  <button class="primary" type="submit">Ask</button>
+</form>
+{% endmacro %}

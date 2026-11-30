@@ -1,0 +1,67 @@
+{% extends "base.html" %}
+{% from "forms.html" import csrf %}
+{% from "icons.html" import icon %}
+{% block title %}Users & access{% endblock %}
+{% macro role_select(selected, disabled=False) %}<select name="role" {% if disabled %}disabled{% endif %}>{% for key, text in roles.items() %}<option value="{{ key }}" {% if key == selected %}selected{% endif %}>{{ text }}</option>{% endfor %}</select>{% if disabled %}<input type="hidden" name="role" value="{{ selected }}">{% endif %}{% endmacro %}
+{% macro slot_select(current) %}<select name="slot"><option value="">Not a household member</option>{% for s in (1, 2) %}{% if s == current or s in free_slots %}<option value="{{ s }}" {% if s == current %}selected{% endif %}>Household member {{ s }}</option>{% endif %}{% endfor %}</select>{% endmacro %}
+{% block content %}
+<div class="page-head">
+  <div><p class="eyebrow">Admin · unlocked until {{ unlocked_until }}</p><h1>Users & access</h1></div>
+  <nav class="segmented" aria-label="Admin sections"><a href="{{ url_for('admin_users') }}" aria-current="true">People</a><a href="{{ url_for('admin_ai') }}">AI services</a><a href="{{ url_for('admin_email') }}">Email</a></nav>
+</div>
+<section class="panel">
+  <div class="section-head"><h2>People who can sign in</h2><small>{{ users|selectattr('active')|list|length }} active</small></div>
+  <div class="role-key">
+    <span><span class="tag info">Admin</span> Everything, plus this page</span>
+    <span><span class="tag">Full access</span> Everything except managing users</span>
+    <span><span class="tag">View only</span> Can look at everything, change nothing</span>
+  </div>
+  {% for u in users %}
+  <div class="user-row {{ 'inactive' if not u.active }}">
+    <span class="avatar user-avatar" aria-hidden="true">{{ u.name[:1] }}</span>
+    <div class="who-what">
+      <strong>{{ u.name }}{% if u.id == g.user.id %} <small class="inline-small">(you)</small>{% endif %}</strong>
+      <small><code>{{ u.username }}</code> · {% if u.slot %}Household member {{ u.slot }} · {% endif %}{% if u.last_login %}last signed in {{ u.last_login[:10] }}{% else %}never signed in{% endif %}</small>
+      <small>
+        <span class="tag {{ 'info' if u.role == 'admin' }}">{{ roles[u.role] }}</span>
+        {% if not u.active %}<span class="tag bad">Deactivated</span>{% endif %}
+        {% if not u.secret %}<span class="tag warn">Authenticator not set up</span>{% else %}<span class="tag ok">{{ icon('check') }} Authenticator</span>{% endif %}
+        {% if u.must_change %}<span class="tag warn">Must choose a password</span>{% endif %}
+      </small>
+    </div>
+    <details class="user-manage"><summary>Manage</summary>
+      <form class="form-grid compact" method="post" action="{{ url_for('admin_edit_user', user_id=u.id) }}">{{ csrf() }}
+        <label>Display name<input name="name" maxlength="60" value="{{ u.name }}" required></label>
+        <label>Role{{ role_select(u.role, u.id == g.user.id) }}</label>
+        <label>Household{{ slot_select(u.slot) }}</label>
+        <div><button class="primary">Save</button></div>
+      </form>
+      {% if u.id != g.user.id %}
+      <div class="inline wrap manage-actions">
+        <form method="post" action="{{ url_for('admin_reset_password', user_id=u.id) }}" data-confirm="Create a new temporary password for {{ u.name }}? Their current password stops working and they're signed out.">{{ csrf() }}<button>{{ icon('lock') }} Reset password</button></form>
+        <form method="post" action="{{ url_for('admin_reset_mfa', user_id=u.id) }}" data-confirm="Reset {{ u.name }}'s authenticator? They'll scan a new QR code at next sign-in.">{{ csrf() }}<button>Reset authenticator</button></form>
+        <form method="post" action="{{ url_for('admin_toggle_user', user_id=u.id) }}">{{ csrf() }}<button>{{ 'Deactivate' if u.active else 'Reactivate' }}</button></form>
+        {% if not u.slot %}<form method="post" action="{{ url_for('admin_delete_user', user_id=u.id) }}" data-confirm="Delete {{ u.name }}? This can't be undone. Their activity history is kept.">{{ csrf() }}<button class="danger">Delete</button></form>{% endif %}
+      </div>
+      {% else %}<p class="muted small-note">Change your own password on <a href="{{ url_for('my_account') }}">My account</a>.</p>{% endif %}
+    </details>
+  </div>
+  {% endfor %}
+</section>
+<section class="panel">
+  <h2>Add a person</h2>
+  <p class="muted">You'll get a temporary password to pass on. At first sign-in they set up an authenticator app and choose their own password. Household members (at most two) own accounts and get the “My accounts / Spouse's accounts” views; everyone else sees the combined household.</p>
+  <form class="form-grid" method="post" action="{{ url_for('admin_create_user') }}">{{ csrf() }}
+    <label>Display name<input name="name" maxlength="60" required placeholder="Jordan"></label>
+    <label>Username<input name="username" maxlength="40" pattern="[a-z0-9._\-]{3,40}" autocapitalize="none" spellcheck="false" required placeholder="jordan"></label>
+    <label>Role{{ role_select('member') }}</label>
+    <label>Household{{ slot_select(None) }}</label>
+    <div class="wide"><button class="primary">{{ icon('plus') }} Create user</button></div>
+  </form>
+</section>
+<section class="panel">
+  <h2>Recent access changes</h2>
+  {% for l in log %}<div class="list-row"><div><strong>{{ l.action }}</strong><small>{{ l.detail }}</small></div><small>{{ l.happened[:16]|replace('T', ' ') }} · {{ l.actor }}</small></div>
+  {% else %}<p class="muted empty">No changes yet.</p>{% endfor %}
+</section>
+{% endblock %}
