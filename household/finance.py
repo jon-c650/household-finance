@@ -436,6 +436,11 @@ _PLATFORMS = ((re.compile(r"\bDOOR\s?DASH\b|\bDD \*", re.I), "DoorDash"),
               (re.compile(r"\bINSTACART\b", re.I), "Instacart"))
 
 
+# Bank transfers start with the same words ("Online Transfer to …", "ONLINE TRANSFER REF #IB03… TO …"), so
+# the name comes from where the money went: "Transfer to Venmo", "Transfer to Wells Fargo Reflect".
+_TRANSFER = re.compile(r"^\s*(?:online\s+)?transfer\s+(?:ref\s+#?\S+\s+)?(?P<dir>to|from)\s+(?P<rest>.+)$", re.I)
+
+
 def merchant_key(memo):
     """A short, stable merchant name shared by every transaction from the same place:
     'PURCHASE AUTHORIZED ON 10/04 WONDER WASH 541-683… CARD 1190' -> 'Wonder Wash',
@@ -443,6 +448,17 @@ def merchant_key(memo):
     for pattern, name in _PLATFORMS:
         if pattern.search(memo):
             return name
+    found = _TRANSFER.match(memo)
+    if found:
+        rest = re.split(r",|\s+on\s+\d|\s+ref\b|\s+x+\d|\s+card\b|\s+\d", found.group("rest"), maxsplit=1, flags=re.I)[0]
+        words = []
+        for w in re.split(r"\s+", rest):
+            if w and re.search(r"[A-Za-z]", w) and w.casefold() not in _NOISE_WORDS and \
+                    (not words or w.casefold() != words[-1].casefold()):
+                words.append(w)
+        words = words[:3]
+        if words:
+            return f"Transfer {found.group('dir').lower()} " + " ".join(words).title()
     text = memo
     for pattern in _BANK_NOISE:
         text = pattern.sub(" ", text)

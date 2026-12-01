@@ -1536,6 +1536,12 @@ class AskTest(AIBase):
         self.assertEqual(merchant_key("UBER *EATS PENDING"), "Uber Eats")
         self.assertEqual(merchant_key("UBER *TRIP HELP.UBER.COM"), "Uber Trip")  # rides aren't food delivery
         self.assertNotEqual(merchant_key("ADD *PAYMENT 4421"), "DoorDash")
+        # Bank transfers are named by where the money went, so they can be told apart.
+        self.assertEqual(merchant_key("Transfer to Venmo VENMO PAYMENT 261020 1234567890 ALEX"), "Transfer to Venmo")
+        self.assertEqual(merchant_key("ONLINE TRANSFER REF #IB03R9HGKM TO WELLS FARGO REFLECT VISA CARD XXXXX1234 ON 10/22"),
+                         "Transfer to Wells Fargo Reflect")
+        self.assertEqual(merchant_key("Online Transfer to Campbell J, On 11/27/26 ONLINE TRANSFER TO CAMPBELL J"),
+                         "Transfer to Campbell J")
 
     def test_compare_and_errors(self):
         self.load()
