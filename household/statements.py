@@ -17,6 +17,7 @@ logging.getLogger("pypdf").setLevel(logging.ERROR)  # font-encoding notices are 
 
 MAX_STATEMENT = 50_000_000
 PAGES = 3  # the summary box is always near the start
+TERMS_PAGES = 6  # the interest-rate table and promo list can be a few pages in
 
 _AMOUNT = r"(-|\()?\s*\$?\s*(-)?\s*([0-9]{1,3}(?:,[0-9]{3})*|[0-9]+)(\.[0-9]{2})\)?\s*(CR\b)?"
 _DATE = (r"([0-9]{1,2}/[0-9]{1,2}/(?:[0-9]{4}|[0-9]{2}))"
@@ -32,7 +33,7 @@ PERIOD_LABELS = ("Billing Period", "Billing Cycle", "Statement Period", "Account
 LIMIT_LABELS = ("Credit Limit", "Total Credit Line", "Credit Line", "Total Credit Limit")
 
 
-def pdf_text(payload):
+def pdf_text(payload, pages=PAGES):
     if not payload.startswith(b"%PDF-"):
         raise ValueError("Upload the statement as a PDF.")
     if len(payload) > MAX_STATEMENT:
@@ -41,7 +42,7 @@ def pdf_text(payload):
         reader = PdfReader(io.BytesIO(payload))
         if reader.is_encrypted and not reader.decrypt(""):
             raise ValueError("This PDF is password-protected. Save an unprotected copy and upload that.")
-        return "\n".join((page.extract_text() or "") for page in reader.pages[:PAGES])
+        return "\n".join((page.extract_text() or "") for page in reader.pages[:pages])
     except (PdfReadError, ValueError) as exc:
         if isinstance(exc, ValueError) and "password" in str(exc):
             raise
@@ -96,4 +97,51 @@ def read_statement(payload):
         result["credit_limit"] = int(whole.replace(",", "")) * 100 + (int(frac[1:]) if frac else 0)
     if result["ending"] and result["ending"] > date.today().isoformat():
         result["ending"] = None
+    return result
+
+
+# --- Terms for the debt payoff plan ------------------------------------------------------
+MINIMUM_LABELS = ("Total Minimum Payment Due", "Minimum Payment Due", "Minimum Amount Due", "Minimum Payment")
+DUE_LABELS = ("Payment Due Date", "Due Date")
+# The purchase rate in the "Interest Charge Calculation" table, e.g. "Purchases 29.99% (v)".
+_APR = (r"(?:Standard Purchases?|Purchases?(?: APR)?|Annual Percentage Rate(?: \(APR\))?(?: for Purchases)?)"
+        r"[^%\n]{0,60}?(?<![0-9.])([0-9]{1,2}\.[0-9]{2})\s?%")
+# Promo end dates: "Expires 06/15/2027", "Promotion Expiration Date: Jun 15, 2027", "Pay in full by 06/15/2027".
+_PROMO_END = (r"(?:Expir(?:es|ation Date|ation)|Promo(?:tion(?:al)?)? (?:End|Expiration) Date|Promotion Ends"
+              r"|Pay(?: the promotional balance)? in full by|Must be paid in full by)")
+_DEFERRED = re.compile(r"deferred interest|no interest if paid in full|if paid in full", re.I)
+
+
+def read_terms(payload):
+    """Return dict(apr_bp, minimum, due, promos, deferred) from a card or loan statement.
+
+    ``apr_bp`` is the purchase APR in hundredths of a percent (29.99% = 2999), ``minimum`` the
+    minimum payment in cents, ``due`` the payment due date, and ``promos`` lists dict(ends, balance)
+    for promotional balances found next to an end date. Anything not found is None or empty; like
+    the balance, every value is shown to a person to check before it's used."""
+    text = re.sub(r"[ \t\u00a0]+", " ", pdf_text(payload, TERMS_PAGES))
+    result = dict(apr_bp=None, minimum=None, due=None, promos=[], deferred=bool(_DEFERRED.search(text)))
+    found = _after(text, MINIMUM_LABELS, f"(?P<v>{_AMOUNT})")
+    if found:
+        result["minimum"] = max(0, _cents(re.match(_AMOUNT, found.group("v"))))
+    found = _after(text, DUE_LABELS, f"(?P<v>{_DATE})")
+    if found:
+        result["due"] = _date(found.group("v"))
+    found = re.search(_APR, text, re.I)
+    if found and 0 < float(found.group(1)) < 80:
+        result["apr_bp"] = round(float(found.group(1)) * 100)
+    seen = set()
+    for line in text.splitlines():
+        ends = re.search(_PROMO_END + _GAP + f"(?P<v>{_DATE})", line, re.I)
+        if not ends or not _date(ends.group("v")):
+            continue
+        rest = line[:ends.start()] + " " + line[ends.end():]
+        amounts = [_cents(m) for m in re.finditer(_AMOUNT, rest) if m.group(0).strip().startswith(("$", "-", "("))
+                   or "$" in m.group(0)]
+        balance = amounts[-1] if amounts else None
+        key = (_date(ends.group("v")), balance)
+        if key not in seen and balance and balance > 0:
+            seen.add(key)
+            result["promos"].append(dict(ends=key[0], balance=balance))
+    result["promos"] = result["promos"][:8]
     return result

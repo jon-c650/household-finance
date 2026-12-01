@@ -1,0 +1,132 @@
+{% extends "base.html" %}
+{% from "forms.html" import csrf %}
+{% from "icons.html" import icon %}
+{% from "cardart.html" import account_mark %}
+{% from "charts.html" import bar %}
+{% block title %}Pay off debt{% endblock %}
+{% block content %}
+{% set owing = rows|selectattr('owed', 'gt', 0)|list %}
+{% set plan = view.results[view.chosen] if view else none %}
+<div class="page-head"><div><p class="eyebrow">Plans worked out from your balances, interest rates and minimum payments</p><h1>Pay off debt</h1></div></div>
+{% if not owing %}
+<section class="panel"><h2>Nothing owed right now</h2><p class="muted">Credit cards, loans and financing with a balance appear here, with plans for paying them off.</p></section>
+{% else %}
+{% set missing = rows|selectattr('included')|selectattr('apr_bp', 'none')|list %}
+{% set no_minimum = rows|selectattr('included')|selectattr('minimum', 'none')|list %}
+{% if missing or no_minimum %}
+<div class="notice warn">{{ icon('alert') }}<p>
+  {% if missing %}No interest rate yet for {% for d in missing %}<a href="#debt-{{ d.id }}">{{ d.name }}</a>{{ ', ' if not loop.last }}{% endfor %}, so {{ 'it counts' if missing|length == 1 else 'they count' }} as 0% in the plans. {% endif %}
+  {% if no_minimum %}Minimum payments are estimated (1% of the balance plus interest, at least $25) for {% for d in no_minimum %}<a href="#debt-{{ d.id }}">{{ d.name }}</a>{{ ', ' if not loop.last }}{% endfor %}. {% endif %}
+  Upload a statement PDF on the account to fill these in, or type them below.</p></div>
+{% endif %}
+{% if plan %}
+{% if not plan.finished %}
+<div class="notice error">{{ icon('alert') }}<p>At {{ plan.budget|money }} a month the debts in the plan won't be paid off: interest adds about {{ plan.first_interest|money }} a month{% if plan.estimated %}, and some minimum payments are only estimates{% endif %}. Check the minimum payments below, or add more extra each month under <a href="#plan">Your plan</a>.</p></div>
+{% endif %}
+<div class="metrics four">
+  <section class="tile featured"><span class="tile-icon critical">{{ icon('scale') }}</span><h2>Owed in the plan</h2><p class="figure">{{ total|money }}</p><small>{{ rows|selectattr('included')|list|length }} debt{{ 's' if rows|selectattr('included')|list|length != 1 }}</small></section>
+  <section class="tile"><span class="tile-icon good">{{ icon('flag') }}</span><h2>Debt-free by</h2><p class="figure">{{ plan.date or 'Not at this amount' }}</p><small>{{ strategies[view.chosen][0] }} plan{% if plan.months %}, {{ plan.months }} months{% else %}: balances grow{% endif %}</small></section>
+  <section class="tile"><span class="tile-icon orange">{{ icon('up') }}</span>{% if plan.finished %}<h2>Interest along the way</h2><p class="figure">{{ plan.interest|money }}</p><small>{% if view.results.minimum.finished %}vs {{ view.results.minimum.interest|money }} paying only minimums{% else %}Minimums alone never pay it off{% endif %}</small>{% else %}<h2>Interest this month</h2><p class="figure">{{ plan.first_interest|money }}</p><small>More than the {{ plan.budget|money }} a month going to debts</small>{% endif %}</section>
+  <section class="tile"><span class="tile-icon violet">{{ icon('target') }}</span><h2>Paid down</h2>{% if progress %}<p class="figure">{{ progress.down|money }}</p>{{ bar(progress.pct, 100, 's-ok') }}<small>{{ progress.pct }}% since {{ progress.started }}</small>{% else %}<p class="figure">—</p><small>Save a plan to start tracking</small>{% endif %}</section>
+</div>
+
+<section class="panel">
+  <div class="section-head"><h2>Compare plans</h2><small class="muted">{{ plan.budget|money }} a month: {{ (plan.budget - settings.extra)|money }} in minimums plus {{ settings.extra|money }} extra</small></div>
+  <div class="plan-options">
+    {% for key, info in strategies.items() %}{% set r = view.results[key] %}
+    <article class="plan-option {{ 'chosen' if key == view.chosen }}">
+      <h3>{{ info[0] }} {% if key == view.best %}<span class="tag ok">Lowest cost</span>{% endif %}{% if key == view.chosen %}<span class="tag info">Your plan</span>{% endif %}</h3>
+      <p class="muted">{{ info[1] }}</p>
+      <dl class="card-facts">
+        <div><dt>Debt-free</dt><dd>{{ r.date or 'Not at this amount' }}{% if r.months %} <small>{{ r.months }} months</small>{% endif %}</dd></div>
+        <div><dt>Interest</dt><dd>{{ r.interest|money if r.finished else '—' }}</dd></div>
+        <div><dt>Paid off first</dt><dd>{{ r.first or '—' }}</dd></div>
+      </dl>
+      {% for p in r.promos if p.left %}<p class="promo-warning">{{ icon('alert') }} Leaves {{ p.left|money }} of the {{ p.debt }} promo unpaid when it ends {{ p.ends }}{% if p.deferred %}. With deferred interest, the card then charges interest back to the purchase date{% endif %}.</p>{% endfor %}
+    </article>
+    {% endfor %}
+  </div>
+  {% if view.more.date and plan.finished %}<p class="muted small-note">With $100 more a month, the {{ strategies[view.chosen][0] }} plan finishes in {{ view.more.date }}, {{ plan.months - view.more.months }} month{{ 's' if plan.months - view.more.months != 1 }} sooner, and saves {{ (plan.interest - view.more.interest)|money }} in interest.</p>{% endif %}
+</section>
+
+<section class="panel" id="explain">
+  <div class="section-head"><h2>{{ icon('sparkle') }} In plain words</h2>
+    {% if can_explain %}<form method="post" action="{{ url_for('debt_explain') }}">{{ csrf() }}<button class="quiet">{{ 'Explain again' if explanation else 'Explain these plans' }}</button></form>{% endif %}</div>
+  {% if explanation and explanation.fresh %}
+  <p class="summary-text">{{ explanation.text }}</p>
+  <small class="muted">Written by {{ explanation.source }} from the figures above; every number in it was checked against them.</small>
+  {% elif explanation %}
+  <p class="muted">Your balances or plan have changed since the last explanation. Ask for a new one to match today's figures.</p>
+  {% elif can_explain %}
+  <p class="muted">Your AI service can explain these plans: which one the numbers favor, any promo at risk, and where extra money might come from. It only uses the figures on this page.</p>
+  {% else %}
+  <p class="muted">Set up an AI service under Admin to get a plain-words explanation of these plans.</p>
+  {% endif %}
+</section>
+
+{% if view.this_month %}
+<section class="panel">
+  <h2>This month on your plan</h2>
+  <ul class="plain-list">
+    {% for p in view.this_month %}<li><span>{{ p.name }}</span><strong>{{ p.amount|money }}</strong>{% if p.minimum and p.amount > p.minimum %}<small class="muted">minimum {{ p.minimum|money }} + {{ (p.amount - p.minimum)|money }} extra</small>{% elif not p.minimum %}<small class="muted">minimum estimated</small>{% endif %}</li>{% endfor %}
+  </ul>
+</section>
+{% endif %}
+{% endif %}
+
+<section class="panel" id="plan">
+  <h2>Your plan</h2>
+  <form class="form-grid" method="post" action="{{ url_for('debt_plan_save') }}">{{ csrf() }}
+    <label>Extra each month, on top of minimums ($)<input name="extra" inputmode="decimal" value="{{ '%.2f'|format(settings.extra / 100) }}"></label>
+    <div class="wide muted small-note">
+      {% if spare.months %}From {{ spare.first }} to {{ spare.last }}, income averaged {{ spare.income|money }} a month and spending {{ spare.spending|money }}{% if spare.loans %}; loan minimums of {{ spare.loans|money }} aren't counted as spending, so they're taken off{% endif %}.
+      {% if spare.spare > 0 %}That leaves about {{ spare.spare|money }} a month. Half of it, {{ spare.suggestion|money }}, is a comfortable starting point.{% else %}There wasn't money left over on average, so any extra would need to come from spending less.{% endif %}
+      {% else %}Once a few months of income and spending are in, a starting point for the extra payment appears here.{% endif %}
+    </div>
+    <fieldset class="wide plan-choice"><legend>Plan</legend>
+      {% for key, info in strategies.items() %}<label class="check plan-radio"><input type="radio" name="strategy" value="{{ key }}" {% if key == settings.strategy %}checked{% endif %}><span><strong>{{ info[0] }}</strong> <span class="muted">{{ info[1] }}</span></span></label>{% endfor %}
+    </fieldset>
+    <fieldset class="wide plan-choice"><legend>Debts in the plan</legend>
+      {% for d in owing %}<label class="check"><input type="checkbox" name="include_{{ d.id }}" value="1" {% if d.included %}checked{% endif %}> {{ d.name }} <span class="muted">{{ d.owed|money }}{% if d.kind in long_loans %} · {{ d.kind }}, usually paid on schedule{% endif %}</span></label>{% endfor %}
+    </fieldset>
+    {% if settings.started %}<label class="check wide"><input type="checkbox" name="restart" value="1"> Start tracking progress again from today's balances</label>{% endif %}
+    <div class="wide"><button class="primary">Save plan</button></div>
+  </form>
+</section>
+
+<section class="panel">
+  <h2>Debts</h2>
+  {% for d in owing %}
+  <article class="debt-row" id="debt-{{ d.id }}">
+    <div class="section-head">
+      <div class="inline">{{ account_mark(d) }}<div><a class="strong" href="{{ url_for('account_page', account_id=d.id) }}">{{ d.name }}</a>
+        <small class="muted">{{ d.kind }} · {{ d.apr_bp / 100 if d.apr_bp is not none else '—' }}{{ '%' if d.apr_bp is not none }} APR · minimum {{ d.minimum|money if d.minimum else 'not entered' }}{% if d.due_day %} · due on the {{ d.due_day }}{{ {1:'st',2:'nd',3:'rd',21:'st',22:'nd',23:'rd',31:'st'}.get(d.due_day, 'th') }}{% endif %}{% if d.terms_source == 'statement' %} · from a statement{% endif %}</small></div></div>
+      <div class="amount-stack"><strong class="amount negative">{{ d.owed|money }}</strong>
+        {% if plan %}{% for o in plan.order if o.id == d.id %}<small class="muted">{{ 'Paid off ' ~ o.date if o.date else 'Not paid off in 50 years' }}</small>{% else %}<small class="muted">Not in the plan</small>{% endfor %}{% endif %}</div>
+    </div>
+    {% for p in d.promos %}
+    <div class="promo-line"><span class="tag {{ 'warn' if p.months <= 3 else 'info' }}">0% promo</span> {{ p.balance|money }} until {{ p.ends }}{% if p.deferred %}, deferred interest{% endif %}{% if p.note %} · {{ p.note }}{% endif %}
+      <small class="muted">{{ p.per_month|money }} a month clears it in time</small>
+      <form method="post" action="{{ url_for('debt_promo_remove', promo_id=p.id) }}" data-confirm="Remove this promo?">{{ csrf() }}<button class="quiet">Remove</button></form></div>
+    {% endfor %}
+    <details><summary>Interest rate, minimum payment and promos</summary>
+      <form class="form-grid compact" method="post" action="{{ url_for('debt_terms_save', account_id=d.id) }}">{{ csrf() }}
+        <label>Interest rate (APR %)<input name="apr" inputmode="decimal" value="{{ '%.2f'|format(d.apr_bp / 100) if d.apr_bp is not none else '' }}" placeholder="e.g. 29.99"></label>
+        <label>Minimum payment ($)<input name="minimum" inputmode="decimal" value="{{ '%.2f'|format(d.minimum / 100) if d.minimum else '' }}"></label>
+        <label>Due day of the month<input name="due_day" inputmode="numeric" value="{{ d.due_day or '' }}" placeholder="1 to 31"></label>
+        <div><button class="primary">Save</button></div>
+      </form>
+      <form class="form-grid compact" method="post" action="{{ url_for('debt_promo_add', account_id=d.id) }}">{{ csrf() }}
+        <label>Promo balance ($)<input name="balance" inputmode="decimal" required></label>
+        <label>Ends<input type="date" name="ends" min="{{ today }}" required></label>
+        <label>Note<input name="note" maxlength="120" placeholder="e.g. Furniture, 18 months"></label>
+        <label class="check"><input type="checkbox" name="deferred" value="1" checked> Deferred interest if not paid in full</label>
+        <div><button class="quiet">Add promo</button></div>
+      </form>
+    </details>
+  </article>
+  {% endfor %}
+</section>
+<p class="muted small-note">These plans are arithmetic on your own figures, not financial advice. Interest is worked out monthly, so it will differ a little from what your cards charge. Interest added back when a deferred-interest promo isn't paid in full isn't included in the totals.</p>
+{% endif %}
+{% endblock %}

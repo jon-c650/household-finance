@@ -314,6 +314,35 @@ def write_summary(service, fact_lines):
     return text
 
 
+DEBT_PROMPT = """A household's budget app has worked out debt payoff plans from their real balances.
+Explain the results to them in plain English, in 3 to 5 sentences: friendly and matter-of-fact,
+no greeting, no headings, no bullet points.
+- Say which plan the numbers favor and why (less interest, or clearing a promo before it ends).
+- If a deferred-interest promo would be left unpaid under some plan, warn about it clearly.
+- If the household chose a different plan from the lowest-cost one, say what that choice costs or gains.
+- You may mention one spending category from the facts as a place extra money could come from,
+  and what paying $100.00 more a month would do, if those facts are given.
+Copy every dollar amount, percentage, number of months and date exactly as written in the facts.
+Do not calculate, round, estimate or invent any number, and do not mention anything not in the facts.
+Don't promise outcomes, and don't give investment or tax advice.
+
+Facts:
+{facts}"""
+
+
+def explain_debt_plan(service, fact_lines):
+    facts = "\n".join(f"- {line}" for line in fact_lines)
+    answer = call_json(service, DEBT_PROMPT.format(facts=facts), SUMMARY_SCHEMA, timeout=120, max_tokens=400)
+    text = " ".join(str(answer.get("summary") or "").split())[:1200]
+    if not text:
+        raise RuntimeError("The AI returned an empty explanation.")
+    bad = unsupported_numbers(text, facts)
+    if bad:
+        raise RuntimeError(f"The AI's explanation used numbers that aren't in your plan ({', '.join(bad[:3])}), "
+                           "so it wasn't shown. Try again.")
+    return text
+
+
 # --- Today's value of a house, vehicle or other asset -----------------------------------
 ASSET_SCHEMA = {
     "type": "object",

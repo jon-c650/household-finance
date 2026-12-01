@@ -1558,3 +1558,158 @@ class PublicHostTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PayoffMathTest(unittest.TestCase):
+    START = date(2026, 12, 1)
+
+    def debts(self):
+        from household import payoff  # noqa: F401
+        return [dict(id="a", name="Store card", kind="Credit card", balance=300000, apr_bp=2999, minimum=9000,
+                     promos=[dict(id="p1", balance=200000, ends="2027-06-15", deferred=True)]),
+                dict(id="b", name="Visa", kind="Credit card", balance=80000, apr_bp=2199, minimum=3500, promos=[]),
+                dict(id="c", name="Loan", kind="Other debt", balance=500000, apr_bp=899, minimum=15000, promos=[])]
+
+    def test_plans_pay_every_cent_and_differ_as_expected(self):
+        from household import payoff
+        results = payoff.compare(self.debts(), 30000, self.START)
+        for key, r in results.items():
+            self.assertTrue(r["finished"], key)
+            self.assertEqual(r["paid"], 880000 + r["interest"], key)  # every payment is balance or interest
+        # Snowball clears the smallest debt first; avalanche pays the 29.99% part of the store card
+        # before the 21.99% Visa, but never pays the 0% promo ahead of it.
+        self.assertEqual(results["snowball"]["first"] if "first" in results["snowball"] else
+                         results["snowball"]["order"][0]["name"], "Visa")
+        first_month = results["avalanche"]["schedule"][0]
+        self.assertEqual(first_month["b"], 3500)  # Visa gets only its minimum in month one
+        self.assertGreater(first_month["a"], 9000)
+        # Promo-first clears the deferred-interest promo in time; avalanche doesn't.
+        self.assertEqual([p["left"] for p in results["promo"]["promos"]], [0])
+        self.assertGreater(results["avalanche"]["promos"][0]["left"], 0)
+        self.assertEqual(payoff.best_plan(results), "promo")
+        self.assertGreater(results["minimum"]["months"], results["promo"]["months"])
+        self.assertGreater(results["minimum"]["interest"], results["promo"]["interest"])
+
+    def test_estimates_and_plans_that_never_finish(self):
+        from household import payoff
+        debt = dict(id="x", name="Card", kind="Credit card", balance=500000, apr_bp=2400, minimum=None, promos=[])
+        result = payoff.simulate([debt], 0, "avalanche", self.START)
+        self.assertEqual(result["estimated"], ["Card"])
+        self.assertEqual(result["budget"], 500000 // 100 + 500000 * 2400 // 120000)  # 1% plus the month's interest
+        stuck = dict(debt, minimum=5000, apr_bp=2400)  # $50 a month never covers $100 of interest
+        never = payoff.simulate([stuck], 0, "avalanche", self.START)
+        self.assertFalse(never["finished"])
+        self.assertIsNone(payoff.best_plan({k: never for k in list(payoff.STRATEGIES) + ["minimum"]}))
+        self.assertEqual(payoff.month_label(self.START, 13), "January 2028")
+
+    def test_statement_terms_are_read_from_pdf_text(self):
+        from household.statements import read_terms
+        terms = read_terms(statement_pdf([
+            "New Balance $3,000.00", "Minimum Payment Due $90.00", "Payment Due Date 12/01/2026",
+            "Interest Charge Calculation", "Purchases 29.99% (v) $25.00",
+            "Promotional Purchase 01/15/2026 No Interest if Paid in Full Expires 06/15/2027 $2,000.00"]))
+        self.assertEqual(terms, dict(apr_bp=2999, minimum=9000, due="2026-12-01",
+                                     promos=[dict(ends="2027-06-15", balance=200000)], deferred=True))
+        self.assertEqual(read_terms(statement_pdf(["New Balance $3,000.00"])),
+                         dict(apr_bp=None, minimum=None, due=None, promos=[], deferred=False))
+
+
+class DebtPageTest(AdminBase):
+    cli_output = EmailTest.cli_output
+
+    def setUp(self):
+        super().setUp()
+        self.enroll(self.alex, "alex")
+        self.ids = {}
+        for name, kind, opening in (("Store card", "Credit card", "-3000.00"), ("Visa", "Credit card", "-800.00"),
+                                    ("House", "Mortgage", "-200000.00")):
+            self.post(self.alex, "/accounts", name=name, owner="0", kind=kind, institution="Citi",
+                      opened=D(30), opening=opening)
+            self.ids[name] = self.app_rows("SELECT id FROM account WHERE name=?", (name,))[0]["id"]
+
+    def test_plan_terms_promos_and_progress(self):
+        html = self.get(self.alex, "/debt").data.decode()
+        self.assertIn("Pay off debt", html)
+        self.assertIn("No interest rate yet", html)
+        self.assertIn(f'name="include_{self.ids["House"]}" value="1" >', html)  # mortgages start outside the plan
+        store, visa = self.ids["Store card"], self.ids["Visa"]
+        self.post(self.alex, f"/debt/{store}/terms", apr="29.99", minimum="90", due_day="15")
+        self.post(self.alex, f"/debt/{visa}/terms", apr="21.99%", minimum="35", due_day="")
+        self.assertEqual(self.app_rows("SELECT apr_bp, minimum, due_day FROM debt_terms WHERE account=?", (store,))[0],
+                         dict(apr_bp=2999, minimum=9000, due_day=15))
+        self.post(self.alex, f"/debt/{visa}/terms", apr="abc")
+        self.assertIn("as a percentage", self.get(self.alex, "/debt").data.decode())
+        ends = (TODAY + timedelta(days=200)).isoformat()
+        self.post(self.alex, f"/debt/{store}/promo", balance="2000", ends=ends, deferred="1", note="Sofa")
+        self.post(self.alex, f"/debt/{store}/promo", balance="50", ends=D(5))
+        self.assertIn("already ended", self.get(self.alex, "/debt").data.decode())
+        self.post(self.alex, "/debt/plan", extra="300", strategy="promo",
+                  **{f"include_{store}": "1", f"include_{visa}": "1"})
+        plan = self.app_rows("SELECT * FROM debt_plan")[0]
+        self.assertEqual((plan["extra"], plan["strategy"], plan["start_total"]), (30000, "promo", 380000))
+        html = self.get(self.alex, "/debt").data.decode()
+        self.assertIn("Your plan", html)
+        self.assertIn("Sofa", html)
+        self.assertIn("This month on your plan", html)
+        self.assertNotIn("No interest rate yet", html)
+        promo_id = self.app_rows("SELECT id FROM debt_promo")[0]["id"]
+        self.post(self.alex, f"/debt/promo/{promo_id}/remove")
+        self.assertEqual(self.app_rows("SELECT * FROM debt_promo"), [])
+        self.assertEqual(self.post(self.alex, f"/debt/{self.ids['House']}x/terms", apr="1").status_code, 404)
+
+    def test_statement_terms_feed_the_plan(self):
+        store = self.ids["Store card"]
+        ends = (TODAY + timedelta(days=300)).strftime("%m/%d/%Y")
+        pdf = statement_pdf([f"Statement Closing Date {TODAY.strftime('%m/%d/%Y')}", "New Balance $3,000.00",
+                             "Minimum Payment Due $90.00", "Purchases 26.99% (v)",
+                             f"No Interest if Paid in Full Expires {ends} $1,500.00"])
+        self.post(self.alex, f"/accounts/{store}/statement/upload", file=(io.BytesIO(pdf), "dec.pdf"))
+        html = self.get(self.alex, f"/accounts/{store}").data.decode()
+        self.assertIn('name="apr" inputmode="decimal" value="26.99"', html)
+        self.assertIn('value="1500.00"', html)
+        file_id = re.search(r'/statements/([a-f0-9]+)/record', html).group(1)
+        self.post(self.alex, f"/statements/{file_id}/record", ending=TODAY.isoformat(), closing="3000.00",
+                  apr="26.99", minimum="90.00", due="", save_terms="1", promo_0="1", promo_balance_0="1500.00",
+                  promo_ends_0=(TODAY + timedelta(days=300)).isoformat(), promo_deferred_0="1")
+        self.assertEqual(self.app_rows("SELECT apr_bp, minimum, source FROM debt_terms")[0],
+                         dict(apr_bp=2699, minimum=9000, source="statement"))
+        self.assertEqual(self.app_rows("SELECT balance, deferred, source FROM debt_promo")[0],
+                         dict(balance=150000, deferred=1, source="statement"))
+
+    def test_ai_explanation_must_use_the_plans_numbers(self):
+        self.post(self.alex, f"/debt/{self.ids['Visa']}/terms", apr="21.99", minimum="35")
+        self.post(self.alex, "/debt/plan", extra="100", strategy="avalanche", **{f"include_{self.ids['Visa']}": "1"})
+        with mock.patch.dict(os.environ, {"OLLAMA_URL": "http://ollama.lan:11434"}), \
+                mock.patch.object(ai_helpers, "call_json", return_value={"summary": "It would cost $12,345.67."}):
+            self.post(self.alex, "/debt/explain")
+            html = self.get(self.alex, "/debt").data.decode()
+        self.assertIn("numbers that aren", html)
+        self.assertEqual(self.app_rows("SELECT * FROM debt_explanation"), [])
+        with mock.patch.dict(os.environ, {"OLLAMA_URL": "http://ollama.lan:11434"}), \
+                mock.patch.object(ai_helpers, "call_json", return_value={"summary": "Avalanche clears the Visa at 21.99%."}) as asked:
+            self.post(self.alex, "/debt/explain")
+            html = self.get(self.alex, "/debt").data.decode()
+        self.assertIn("Avalanche clears the Visa at 21.99%.", html)
+        self.assertIn("Visa (Credit card): $800.00 owed, 21.99% APR, minimum payment $35.00.", asked.call_args[0][1])
+        # A change to the figures marks the explanation as out of date.
+        self.post(self.alex, "/debt/plan", extra="200", strategy="avalanche", **{f"include_{self.ids['Visa']}": "1"})
+        self.assertIn("have changed since the last explanation", self.get(self.alex, "/debt").data.decode())
+
+    def test_weekly_status_and_promo_reminder(self):
+        store = self.ids["Store card"]
+        self.post(self.alex, f"/debt/{store}/terms", apr="29.99", minimum="90")
+        self.post(self.alex, f"/debt/{store}/promo", balance="500", ends=(TODAY + timedelta(days=20)).isoformat(), deferred="1")
+        self.post(self.alex, "/debt/plan", extra="50", strategy="avalanche", **{f"include_{store}": "1"})
+        self.post(self.alex, "/account/settings", action="email", email="alex@example.com", reminders="1", weekly="1")
+        self.unlock_admin(self.alex, "alex")
+        self.post(self.alex, "/admin/email", host="smtp.example.com", port="587", security="starttls",
+                  sender="finance@example.com", username="finance@example.com", password="app-pass-123456")
+        with mock.patch.object(mailer, "send") as send:
+            self.cli_output("notify", "--no-weekly")
+            self.assertIn("Store card: 0% promo of $500.00 ends", send.call_args[0][4])
+            self.assertIn("Promo ending", send.call_args.kwargs["html"])
+            self.cli_output("notify", "--weekly")
+            body, html = send.call_args[0][4], send.call_args.kwargs["html"]
+        self.assertIn("Debt plan (Avalanche): $3,000.00 owed", body)
+        self.assertIn("This month: $140.00 to Store card", body)
+        self.assertIn("Paying off debt", html)

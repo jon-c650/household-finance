@@ -397,3 +397,50 @@ CREATE TABLE IF NOT EXISTS project_advice (
     sources TEXT NOT NULL DEFAULT '[]',
     status TEXT NOT NULL DEFAULT 'review' CHECK (status IN ('review','accepted','dismissed'))
 );
+-- Pay off debt: each debt's interest rate and minimum payment, from a statement or typed in.
+CREATE TABLE IF NOT EXISTS debt_terms (
+    account TEXT PRIMARY KEY REFERENCES account(id),
+    apr_bp INTEGER,
+    minimum BIGINT,
+    due_day INTEGER,
+    source TEXT NOT NULL DEFAULT 'manual',
+    updated TEXT NOT NULL
+);
+-- A promotional balance (e.g. "no interest if paid in full by ...") that is part of a debt's balance.
+CREATE TABLE IF NOT EXISTS debt_promo (
+    id TEXT PRIMARY KEY,
+    account TEXT NOT NULL REFERENCES account(id),
+    balance BIGINT NOT NULL,
+    ends TEXT NOT NULL,
+    deferred INTEGER NOT NULL DEFAULT 1,
+    note TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'manual',
+    updated TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS debt_promo_account ON debt_promo(account);
+-- Terms read from an uploaded statement, waiting for review with it.
+CREATE TABLE IF NOT EXISTS statement_terms (
+    file TEXT PRIMARY KEY REFERENCES statement_file(id) ON DELETE CASCADE,
+    apr_bp INTEGER,
+    minimum BIGINT,
+    due TEXT,
+    promos TEXT NOT NULL DEFAULT '[]'
+);
+-- The household's chosen plan: extra paid each month, which plan, which debts are in it.
+CREATE TABLE IF NOT EXISTS debt_plan (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    extra BIGINT NOT NULL DEFAULT 0,
+    strategy TEXT NOT NULL DEFAULT 'avalanche',
+    choices TEXT NOT NULL DEFAULT '{}',
+    started TEXT,
+    start_total BIGINT,
+    updated TEXT NOT NULL
+);
+-- The AI's plain-words explanation of the current plans, kept until the figures change.
+CREATE TABLE IF NOT EXISTS debt_explanation (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    digest TEXT NOT NULL,
+    text TEXT NOT NULL,
+    source TEXT NOT NULL,
+    created TEXT NOT NULL
+);

@@ -49,6 +49,15 @@
   {% for b in d.bills %}{{ row(b.name, b.amount|money, b.day ~ ' · ' ~ b.account_name) }}{% endfor %}
   {% endif %}
 
+  {# Debt plan #}
+  {% if d.debt %}
+  {{ section('Paying off debt', d.debt.owed|money ~ ' owed') }}
+  <div style="color:#4a5a70;font-size:14px;margin-top:8px;">{{ d.debt.name }} plan · debt-free by <strong style="color:#1c2430;">{{ d.debt.date or 'not in 50 years' }}</strong> · {{ d.debt.down|money }} paid down since {{ d.debt.started }}</div>
+  {% for p in d.debt.payments %}{{ row(p.name, p.amount|money, 'This month') }}{% endfor %}
+  {% for p in d.debt.at_risk %}<div style="margin-top:8px;padding:8px 10px;border-radius:8px;background:#fdf3dc;color:#8a5a00;font-size:14px;">{{ p.left|money }} of the {{ p.debt }} promo would be left when it ends {{ p.ends }}.</div>{% endfor %}
+  <div style="margin-top:8px;font-size:14px;"><a href="{{ link('/debt') }}" style="color:#2f6fd6;font-weight:700;">Open the plan →</a></div>
+  {% endif %}
+
   {# Credit cards #}
   {% if d.cards %}
   {{ section('Credit cards', d.card_summary.owed|money ~ ' owed') }}

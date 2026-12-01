@@ -117,6 +117,22 @@
       <label>Credit limit ($)<input name="credit_limit" inputmode="decimal" value="{{ '%.2f'|format(review.credit_limit / 100) if review.credit_limit is not none else '' }}"></label>
       <label class="check"><input type="checkbox" name="save_limit" value="1" {% if review.credit_limit is not none %}checked{% endif %}> Use this as the card's credit limit</label>
       {% endif %}
+      {% if account.kind in debts %}
+      {% set t = review_terms or {} %}
+      <h4 class="wide">For the debt payoff plan</h4>
+      <label>Purchase interest rate (APR %)<input name="apr" inputmode="decimal" value="{{ '%.2f'|format(t.apr_bp / 100) if t.apr_bp is not none else '' }}" placeholder="e.g. 29.99"></label>
+      <label>Minimum payment ($)<input name="minimum" inputmode="decimal" value="{{ '%.2f'|format(t.minimum / 100) if t.minimum is not none else '' }}"></label>
+      <label>Payment due date<input type="date" name="due" value="{{ t.due or '' }}"></label>
+      {% for p in t.promos or [] %}
+      <div class="wide promo-found">
+        <label class="check"><input type="checkbox" name="promo_{{ loop.index0 }}" value="1" checked> Promotional balance</label>
+        <label>Balance ($)<input name="promo_balance_{{ loop.index0 }}" inputmode="decimal" value="{{ '%.2f'|format(p.balance / 100) }}"></label>
+        <label>Ends<input type="date" name="promo_ends_{{ loop.index0 }}" value="{{ p.ends }}"></label>
+        <label class="check"><input type="checkbox" name="promo_deferred_{{ loop.index0 }}" value="1" {% if p.deferred %}checked{% endif %}> Deferred interest if not paid in full</label>
+      </div>
+      {% endfor %}
+      <label class="check wide"><input type="checkbox" name="save_terms" value="1" {% if t.apr_bp is not none or t.minimum is not none or t.promos %}checked{% endif %}> Use these for the payoff plan{% if t.promos %} (replaces promos taken from earlier statements){% endif %}</label>
+      {% endif %}
       <div class="wide inline wrap">
         {% if too_early %}<button class="primary" name="keep_only" value="1">Keep the PDF without comparing</button>
         {% else %}<button class="primary">Record statement</button>
