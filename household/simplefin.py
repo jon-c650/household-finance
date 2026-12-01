@@ -115,6 +115,9 @@ def fetch(access_url, start, end=None):
             account["balance"] = _to_cents(raw.get("balance"))
             account["available"] = _to_cents(raw.get("available-balance"))
             account["balance_date"] = _iso(raw["balance-date"]) if raw.get("balance-date") else end.isoformat()
+            # When SimpleFIN last got this account's data from the bank (it refreshes about once a day).
+            account["refreshed"] = (datetime.fromtimestamp(int(raw["balance-date"]), tz=timezone.utc).isoformat()
+                                    if raw.get("balance-date") else None)
             for txn in raw.get("transactions", []):
                 amount = _to_cents(txn.get("amount"))
                 if amount is None or not txn.get("id"):

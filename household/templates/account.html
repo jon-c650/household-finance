@@ -1,6 +1,7 @@
 {% extends "base.html" %}
 {% from "cardart.html" import card_art %}
 {% from "forms.html" import csrf, choices, owner, csv_fields, pagination %}
+{% from "icons.html" import icon %}
 {% block title %}{{ account.name }}{% endblock %}
 {% block content %}
 <a class="back" href="{{ url_for('accounts_index') }}">← Accounts</a>
@@ -75,7 +76,8 @@
 {% if pending %}
 <section class="panel" id="pending">
   <div class="section-head"><h2>Pending at the bank</h2><span class="group-total {{ 'negative' if bank.pending_total < 0 }}">{{ bank.pending_total|money }}</span></div>
-  <p class="muted">These haven’t posted yet, so they aren’t in the recorded balance, reports or budgets. They move to Transactions once the bank posts them. Last checked {{ bank.as_of[:10] }}.</p>
+  <p class="muted">These haven’t posted yet, so they aren’t in the recorded balance, reports or budgets. They move to Transactions once the bank posts them.</p>
+  {% if bank.as_of_label %}<p class="{{ 'notice warn' if bank.stale else 'muted' }}">{% if bank.stale %}{{ icon('alert') }}<span>{% endif %}SimpleFIN last got this list from the bank on {{ bank.as_of_label }}.{% if bank.stale %} It updates from the bank about once a day, so anything the bank has posted since then still shows here until the next update.</span>{% endif %}</p>{% endif %}
   <div class="table-scroll"><table class="pending-table"><thead><tr><th>Date</th><th>Description</th><th class="end">Amount</th></tr></thead>
     <tbody>{% for item in pending %}<tr><td>{{ item.seen or '—' }}</td><td>{{ item.memo }}</td><td class="end amount">{{ item.amount|money }}</td></tr>{% endfor %}</tbody>
   </table></div>

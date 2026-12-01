@@ -126,6 +126,7 @@ class ParsingTest(unittest.TestCase):
         self.assertEqual((account["balance"], account["available"]), (101951, 340935))
         self.assertEqual(account["transactions"], [("p1", D(2), "WINCO FOODS", -4711)])
         self.assertEqual(account["pending"], [("q2", D(0), "TRADER JOE S", -8652), ("q1", None, "PAYROLL", 293878)])
+        self.assertTrue(account["refreshed"].endswith("+00:00"))  # when SimpleFIN last got data from the bank
         payload["accounts"][0].pop("available-balance")
         with mock.patch.object(simplefin, "_get", return_value=payload):
             (account,), _ = simplefin.fetch("https://u:p@bridge.example/simplefin", TODAY - timedelta(days=5))
@@ -269,6 +270,16 @@ class FeatureTest(HouseholdCase):
         self.assertIn("Bank shows $1,280.00 available, including pending", page)
         self.assertIn("ACME PAYROLL PENDING", page)
         self.assertIn("$280.00", page)  # pending total
+        self.assertIn("SimpleFIN last got this list from the bank on", page)
+        self.assertNotIn("about once a day", page)  # fresh: no warning
+
+        # SimpleFIN's data is a day old: say so, since the bank may have posted items since.
+        from datetime import datetime as dt, timezone as tz
+        remote.update(refreshed=(dt.now(tz.utc) - timedelta(hours=22)).isoformat())
+        with mock.patch.object(simplefin, "fetch", return_value=([remote], [])):
+            self.cli("sync")
+        self.assertIn("about once a day", self.get(self.alex, f"/accounts/{account_id}").data.decode())
+        del remote["refreshed"]
         self.assertNotIn("PENDING", self.get(self.alex, f"/reports?start={D(30)}&end={D(0)}").data.decode())
 
         # Once they post (or drop), the pending list is replaced on the next sync.
@@ -755,9 +766,11 @@ class SavingsPageTest(PlanningBase):
         page = self.get(self.alex, "/accounts").data
         self.assertIn(b"Savings &amp; investments", page)
         savings_acct = re.search(rb'href="/accounts/([a-f0-9]+)">Ally Savings', page).group(1).decode()
-        for n in range(3, 0, -1):
-            self.importing([(months_ago(n, 1), "ACME PAYROLL", "6000.00"), (months_ago(n, 2), "SAFEWAY 1", "-900.00"),
-                            (months_ago(n, 3), "PG&E WEB", "-200.00")])
+        # Everyday spending only: grocery totals vary a lot and the power bill lands on uneven days, so neither
+        # looks like a fixed bill however many months fall in the recurring-charge lookback (it depends on today).
+        for n, grocery, power_day in ((3, "-700.00", 3), (2, "-900.00", 25), (1, "-1100.00", 3)):
+            self.importing([(months_ago(n, 1), "ACME PAYROLL", "6000.00"), (months_ago(n, 2), "SAFEWAY 1", grocery),
+                            (months_ago(n, power_day), "PG&E WEB", "-200.00")])
         page = self.get(self.alex, "/savings").data
         self.assertIn(b"Ally Savings", page)
         self.assertIn(b"$5,000.00", page)

@@ -363,6 +363,11 @@ def create_app(config=None):
             return None
         view = dict(row) if row else dict(available=None, pending_total=0, pending_count=0, as_of=None)
         view["show_available"] = view["available"] is not None and account["kind"] not in DEBTS
+        view["as_of_label"] = view["stale"] = None
+        if view.get("as_of"):  # when the bank's figures are from (SimpleFIN's own refresh time)
+            when = datetime.fromisoformat(view["as_of"])
+            view["as_of_label"] = when.astimezone().strftime("%a %b %-d, %-I:%M %p")
+            view["stale"] = datetime.now(timezone.utc) - when > timedelta(hours=12)
         view["limit"] = limit["amount"] if limit else None
         view["credit"] = view["credit_source"] = None
         if account["kind"] == "Credit card":
@@ -2382,7 +2387,7 @@ def create_app(config=None):
                available=excluded.available, pending_total=excluded.pending_total,
                pending_count=excluded.pending_count, as_of=excluded.as_of""",
             (account_id, remote.get("available"), sum(item[3] for item in pending), len(pending),
-             datetime.now(timezone.utc).isoformat()))
+             remote.get("refreshed") or datetime.now(timezone.utc).isoformat()))
 
     def forget_unlinked_pending():
         linked = "SELECT account FROM bank_link WHERE account IS NOT NULL"
