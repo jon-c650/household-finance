@@ -756,3 +756,9 @@ form[data-autosave] select { min-width: 10.5rem; }
 .report-email-box { position: absolute; right: 0; top: calc(100% + .4rem); z-index: 20; width: min(22rem, 90vw); padding: .9rem 1rem; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-sm); box-shadow: 0 10px 30px rgba(15, 23, 42, .14); }
 .report-email-box form { display: grid; gap: .6rem; }
 @media (max-width: 900px) { .report-head-tools { align-items: flex-start; } .report-share { justify-content: flex-start; } .report-email-box { left: 0; right: auto; } }
+
+/* Transfers to accounts not in the app */
+.transfer-row { align-items: flex-start; }
+.transfer-row .memo-sample { display: block; font-size: .78rem; margin-top: .15rem; overflow-wrap: anywhere; }
+.transfer-choice { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: .45rem; }
+.transfer-choice form { display: inline-flex; gap: .3rem; }

@@ -22,7 +22,7 @@
 {% set nav = [
   ('', [('dashboard','Overview','home'),('ask','Ask','sparkle'),('inbox','Inbox','inbox'),('accounts_index','Accounts','wallet'),('credit_cards','Credit cards','card'),('assets','Assets','house'),('receipts','Receipts','receipt'),('reports','Reports','chart'),('cashflow','Cash flow','flow')]),
   ('Planning', [('budgets','Budgets','target'),('savings','Savings','bank'),('savings_plan_page','Savings planner','scale'),('debt_plan','Pay off debt','flag'),('funds','Funds','gift'),('bills','Bills','calendar'),('recurring','Recurring charges','sync'),('expenses','Work expenses','briefcase'),('benefits','FSA & HRA','health'),('projects','Projects','hammer')]),
-  ('Data & settings', [('connections','Bank connections','bank'),('rules','Category rules','tag'),('shopping','Amazon orders','cart'),('activity','Activity log','activity'),('admin_users','Admin','users')]),
+  ('Data & settings', [('connections','Bank connections','bank'),('rules','Category rules','tag'),('transfers','Transfers','sync'),('shopping','Amazon orders','cart'),('activity','Activity log','activity'),('admin_users','Admin','users')]),
 ] %}
 {% set scoped = ('dashboard','accounts_index','credit_cards','assets','bills','shopping','reports','budgets','cashflow','savings') %}
 {% set nav_active = {'admin_verify':'admin_users','admin_ai':'admin_users','admin_email':'admin_users','account_page':'accounts_index','receipt_page':'receipts','receipt_capture':'receipts','expense_report':'expenses','benefit_account':'benefits','fund_page':'funds','project_page':'projects'}.get(ep, ep) %}

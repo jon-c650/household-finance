@@ -1762,6 +1762,39 @@ class DebtPageTest(AdminBase):
         self.post(self.alex, f"/debt/promo/{promo['id']}/remove")
         self.assertEqual(self.app_rows("SELECT * FROM debt_promo_whole"), [])
 
+    def test_transfers_to_accounts_not_in_the_app_count_as_spending(self):
+        self.post(self.alex, "/accounts", name="Checking", owner="2", kind="Checking", institution="Wells Fargo",
+                  opened=D(60), opening="5000.00")
+        self.post(self.alex, "/accounts", name="Savings", owner="0", kind="Savings", institution="Wells Fargo",
+                  opened=D(60), opening="0")
+        ids = {r["name"]: r["id"] for r in self.app_rows("SELECT id, name FROM account")}
+        add = lambda account, posted, memo, amount, category="Transfer": self.post(
+            self.alex, f"/accounts/{ids[account]}/entry", posted=posted, memo=memo, amount=amount, category=category)
+        add("Checking", D(10), "ONLINE TRANSFER TO SAVINGS", "-300.00")
+        add("Savings", D(8), "ONLINE TRANSFER FROM CHECKING", "300.00")  # the other side, two days later
+        add("Checking", D(9), "CAPITAL ONE MOBILE PMT 1234", "-150.00")  # a card that isn't in the app
+        add("Checking", D(5), "ACORNS INVEST TRANSFER", "-50.00")
+        add("Visa", D(4), "PAYMENT THANK YOU", "120.00")
+        add("Checking", D(4), "CITI CARD PAYMENT", "-120.00")  # pays the Visa card, which is in the app
+        report = self.get(self.alex, f"/reports?start={D(20)}&end={D(0)}").data.decode()
+        self.assertIn("$200.00", report)  # spent: Capital One + Acorns, not the savings or Visa moves
+        self.assertIn("Paid outside the app", report)
+        page = self.get(self.alex, "/transfers").data.decode()
+        self.assertIn("Capital One", page)
+        self.assertIn("Acorns Invest", page)
+        self.assertNotIn("Citi Card", page)
+        self.assertNotIn("TRANSFER TO SAVINGS", page)
+        self.assertIn("Transfers to check", self.get(self.alex, "/inbox").data.decode())
+        # Acorns is investing, not spending; the choice covers every Acorns transfer.
+        self.post(self.alex, "/transfers", merchant="Acorns Invest", spending="0")
+        report = self.get(self.alex, f"/reports?start={D(20)}&end={D(0)}&category=Paid+outside+the+app").data.decode()
+        self.assertIn("CAPITAL ONE", report)
+        self.assertNotIn("ACORNS", report)
+        self.assertIn("Not spending", self.get(self.alex, "/transfers").data.decode())
+        self.post(self.alex, "/transfers", merchant="Capital One", spending="1")
+        self.assertNotIn("Transfers to check", self.get(self.alex, "/inbox").data.decode())  # both reviewed
+        self.assertEqual(self.app_rows("SELECT COUNT(*) AS n FROM transfer_rule")[0]["n"], 2)
+
     def test_transaction_search_by_description_and_amount(self):
         self.post(self.alex, "/accounts", name="Checking", owner="0", kind="Checking", institution="Wells Fargo",
                   opened=D(90), opening="5000.00")

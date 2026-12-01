@@ -1919,6 +1919,56 @@ def create_app(config=None):
                ORDER BY happened DESC LIMIT 100""")))
 
     # ------------------------------------------------------------------ spending data
+    OUTSIDE = "Paid outside the app"
+    MATCH_DAYS = 6  # the other side of a transfer can post a few days earlier or later
+
+    def unmatched_transfers(start, end):
+        """Transfers out of an account (category Transfer) posted between start and end that have no
+        deposit or payment of the same amount within MATCH_DAYS in another account in the app, so the
+        money went somewhere the app can't see. Returns {entry id: merchant}. Each deposit pairs with
+        one transfer at most."""
+        key = ("unmatched", start, end)
+        cache = g.setdefault("transfer_cache", {})
+        if key in cache:
+            return cache[key]
+        lo = (date.fromisoformat(start) - timedelta(days=MATCH_DAYS)).isoformat()
+        hi = (date.fromisoformat(end) + timedelta(days=MATCH_DAYS)).isoformat()
+        rows = list(sql("""SELECT entry.id, entry.account, entry.posted, entry.memo, entry.amount, entry.category
+                           FROM entry LEFT JOIN excluded_entry ON entry.id=excluded_entry.entry
+                           WHERE excluded_entry.entry IS NULL AND entry.posted BETWEEN ? AND ?""", (lo, hi)))
+        deposits = {}
+        for r in rows:
+            if r["amount"] > 0:
+                deposits.setdefault(r["amount"], []).append(r)
+        used, result = set(), {}
+        for out in sorted((r for r in rows if r["category"] == "Transfer" and r["amount"] < 0),
+                          key=lambda r: (r["posted"], r["id"])):
+            when = date.fromisoformat(out["posted"])
+            best = None
+            for d in deposits.get(-out["amount"], []):
+                if d["id"] in used or d["account"] == out["account"]:
+                    continue
+                gap = abs((date.fromisoformat(d["posted"]) - when).days)
+                if gap <= MATCH_DAYS:
+                    rank = (gap, d["category"] != "Transfer")
+                    if best is None or rank < best[0]:
+                        best = (rank, d)
+            if best:
+                used.add(best[1]["id"])
+            elif start <= out["posted"] <= end:
+                result[out["id"]] = merchant_key(out["memo"])
+        cache[key] = result
+        return result
+
+    def transfer_rules():
+        return {r["merchant"]: bool(r["spending"]) for r in sql("SELECT merchant, spending FROM transfer_rule")}
+
+    def outside_spending(start, end):
+        """The unmatched transfers that count as spending: all of them, except merchants marked
+        “Not spending” on the Transfers page."""
+        rules = transfer_rules()
+        return {i for i, merchant in unmatched_transfers(start, end).items() if rules.get(merchant, True)}
+
     def activity_rows(start, end, owner=None, account=None, include_funds=False):
         """Ledger entries plus confirmed receipts that have not been matched to a ledger
         entry yet, so a photographed purchase counts right away and is not double counted
@@ -1937,6 +1987,10 @@ def create_app(config=None):
             query += " AND entry.account=?"
             params.append(account)
         rows = [dict(row, source="Ledger") for row in sql(query, params)]
+        outside = outside_spending(start, end)
+        for row in rows:
+            if row["id"] in outside:  # money that left for an account the app doesn't track
+                row["category"], row["outside"] = OUTSIDE, True
         if not account:
             query = """SELECT id, purchased AS posted, merchant AS memo, total, category, owner
                        FROM receipt WHERE entry IS NULL AND status='confirmed' AND total IS NOT NULL
@@ -2322,7 +2376,7 @@ def create_app(config=None):
             flash("Dates must be YYYY-MM-DD.", "error")
         if start > end:
             start, end = end, start
-        chosen = [c for c in args.getlist("category") if c in CATEGORIES]
+        chosen = [c for c in args.getlist("category") if c in CATEGORIES or c == OUTSIDE]
         account = args.get("account") or None
         if account:
             get_account(account)
@@ -2405,7 +2459,7 @@ def create_app(config=None):
                        chart=donut(list(by_category.items())), start=start, end=end, chosen=chosen, account=account, group=group,
                        rows=rows[:1000], truncated=len(rows) > 1000, count=len(rows), spending=spending,
                        income=income, groups=ordered, group_max=max((b["total"] for b in ordered), default=1) or 1,
-                       per_day=spending // days if days else 0, days=days, categories=CATEGORIES,
+                       per_day=spending // days if days else 0, days=days, categories=(*CATEGORIES, OUTSIDE),
                        accounts=list(sql("SELECT id,name FROM account ORDER BY name")), query=query,
                        period=period, covers=covers)
         if args.get("format") == "print":
@@ -2413,6 +2467,45 @@ def create_app(config=None):
                         truncated=len(rows) > 3000))
         mail = mail_config()
         return show("reports.html", can_email=bool(mail and mail["enabled"]), email_to=report_recipients(), **context)
+
+    # ------------------------------------------------------------------ transfers to accounts not in the app
+    def outside_groups(months=6):
+        """Unmatched transfers from the last ``months`` months, grouped by merchant, newest first."""
+        start = (date.today() - timedelta(days=round(months * 30.44))).isoformat()
+        unmatched = unmatched_transfers(start, date.today().isoformat())
+        rules, owners = transfer_rules(), owner_labels()
+        groups = {}
+        if unmatched:
+            marks = ",".join("?" * len(unmatched))
+            for row in sql(f"""SELECT entry.id, entry.posted, entry.memo, entry.amount, account.name AS account_name,
+                                      account.owner FROM entry JOIN account ON account.id=entry.account
+                               WHERE entry.id IN ({marks}) ORDER BY entry.posted DESC""", tuple(unmatched)):
+                merchant = unmatched[row["id"]]
+                group = groups.setdefault(merchant, dict(merchant=merchant, total=0, count=0, latest=row["posted"],
+                                                         memo=row["memo"], accounts=set(), people=set(),
+                                                         decided=merchant in rules, spending=rules.get(merchant, True)))
+                group["total"] -= row["amount"]
+                group["count"] += 1
+                group["accounts"].add(row["account_name"])
+                group["people"].add(owners.get(row["owner"], ""))
+        return sorted(groups.values(), key=lambda g_: (g_["decided"], -g_["total"]))
+
+    @app.route("/transfers", methods=["GET", "POST"])
+    def transfers():
+        if request.method == "POST":
+            def save():
+                merchant = request.form.get("merchant", "").strip()[:120]
+                choice = request.form.get("spending")
+                if not merchant or choice not in ("0", "1"):
+                    abort(400)
+                sql("""INSERT INTO transfer_rule VALUES (?, ?, ?) ON CONFLICT (merchant)
+                       DO UPDATE SET spending=excluded.spending, updated=excluded.updated""",
+                    (merchant, int(choice), datetime.now(timezone.utc).isoformat()))
+                audit("Transfer rule saved", f"{merchant}: {'counts as spending' if choice == '1' else 'not spending'}")
+                flash(f"{merchant}: {'counted as spending' if choice == '1' else 'not counted as spending'}.", "success")
+
+            return mutation(save, "transfers")
+        return show("transfers.html", groups=outside_groups(), match_days=MATCH_DAYS, outside=OUTSIDE)
 
     # ------------------------------------------------------------------ category rules
     @app.route("/rules", methods=["GET", "POST"])
@@ -4198,6 +4291,7 @@ def create_app(config=None):
             if (row["last_status"] and not row["last_status"][:1].isdigit() and not row["last_status"].startswith("No bank"))
             or (row["last_sync"] and row["last_sync"][:10] < stale)]
         items["stale_banks"] = stale_banks()
+        items["transfers"] = [grp for grp in outside_groups(2) if not grp["decided"]] if full else []
         items["fsa"] = []
         for row in sql("""SELECT benefit_account.id, benefit_account.name, benefit_account.deadline,
                                  benefit_account.ends, COUNT(*) AS n, SUM(benefit_item.amount) AS total
@@ -4225,7 +4319,8 @@ def create_app(config=None):
     def attention_count(items):
         return (sum(1 for b in items.get("fsa", []) if b["urgent"])  # only nag near the claim deadline
                 + len(items["uncategorized"]) + len(items["review"]) + len(items["unmatched"]) + len(items["bills"])
-                + len(items["connections"]) + len(items.get("stale_banks", [])) + len(items["budgets"]) + len(items.get("increases", [])))
+                + len(items["connections"]) + len(items.get("stale_banks", [])) + (1 if items.get("transfers") else 0)
+                + len(items["budgets"]) + len(items.get("increases", [])))
 
     @app.get("/inbox")
     def inbox():

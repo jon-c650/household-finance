@@ -459,3 +459,11 @@ CREATE TABLE IF NOT EXISTS entry_link (
 CREATE TABLE IF NOT EXISTS debt_promo_whole (
     promo TEXT PRIMARY KEY REFERENCES debt_promo(id)
 );
+-- How transfers to a merchant with no matching entry in another account are counted: spending=1 means
+-- money that left for an account not in the app (counted as spending), 0 means it isn't spending
+-- (savings or investing outside the app, or an account in the app missing the other side).
+CREATE TABLE IF NOT EXISTS transfer_rule (
+    merchant TEXT PRIMARY KEY,
+    spending INTEGER NOT NULL,
+    updated TEXT NOT NULL
+);

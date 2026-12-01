@@ -37,6 +37,17 @@
 </section>
 {% endif %}
 
+{% if items.transfers %}
+<section class="panel inbox-group">
+  <div class="section-head"><h2>{{ icon('sync') }} Transfers to check</h2><span class="tag">{{ items.transfers|length }}</span></div>
+  <p class="muted small-note">Money moved to places with no matching account in the app. It's counted as spending until you say otherwise, for example for savings or investing elsewhere.</p>
+  {% for t in items.transfers[:5] %}
+  <div class="list-row"><div><strong>{{ t.merchant }}</strong><small>{{ t.count }} transfer{{ 's' if t.count != 1 }} · {{ t.accounts|join(', ') }}</small></div><strong class="amount">{{ t.total|money }}</strong></div>
+  {% endfor %}
+  <a class="button-link" href="{{ url_for('transfers') }}">Review transfers</a>
+</section>
+{% endif %}
+
 {% if items.bills %}
 <section class="panel inbox-group">
   <div class="section-head"><h2>{{ icon('calendar') }} Bills due this week</h2><span class="tag">{{ items.bills|length }}</span></div>

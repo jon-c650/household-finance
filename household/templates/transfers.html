@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% from "forms.html" import csrf %}
+{% from "icons.html" import icon %}
+{% block title %}Transfers{% endblock %}
+{% block content %}
+<div class="page-head"><div><p class="eyebrow">Last 6 months</p><h1>Transfers to accounts not in the app</h1></div></div>
+<section class="panel">
+  <p class="muted">A transfer between two accounts in the app isn't spending. The money just moved. But when a transfer has no matching deposit or payment (same amount, within {{ match_days }} days) in another account here, it went somewhere the app can't see, like a card or loan that isn't connected. Those count as <strong>{{ outside }}</strong> in reports, cash flow and the savings planner.</p>
+  <p class="muted">Mark a merchant <strong>Not spending</strong> when the money is still yours: savings or investing elsewhere (like Acorns), or an account that's in the app but missing the other side. Once an account is added, its transfers match on their own.</p>
+</section>
+{% if groups %}
+<section class="panel">
+  {% for t in groups %}
+  <div class="list-row transfer-row">
+    <div><strong>{{ t.merchant }}</strong>
+      <small>{{ t.count }} transfer{{ 's' if t.count != 1 }}, latest {{ t.latest }} · {{ t.accounts|join(', ') }}{% if t.people %} · {{ t.people|reject('equalto', '')|join(' & ') }}{% endif %}</small>
+      <small class="muted memo-sample">{{ t.memo|truncate(90) }}</small></div>
+    <div class="transfer-choice">
+      <strong class="amount">{{ t.total|money }}</strong>
+      {% if t.decided %}<span class="tag {{ 'warn' if t.spending else 'ok' }}">{{ 'Counts as spending' if t.spending else 'Not spending' }}</span>{% else %}<span class="tag">Counts as spending · not reviewed</span>{% endif %}
+      <form method="post" class="inline">{{ csrf() }}<input type="hidden" name="merchant" value="{{ t.merchant }}">
+        {% if not t.decided or not t.spending %}<button class="quiet" name="spending" value="1">Spending</button>{% endif %}
+        {% if not t.decided or t.spending %}<button class="quiet" name="spending" value="0">Not spending</button>{% endif %}
+      </form>
+    </div>
+  </div>
+  {% endfor %}
+</section>
+{% else %}
+<section class="panel"><p class="muted empty">{{ icon('check') }} Every transfer in the last 6 months matches an account in the app.</p></section>
+{% endif %}
+{% endblock %}
