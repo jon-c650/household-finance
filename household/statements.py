@@ -104,7 +104,7 @@ def read_statement(payload):
 MINIMUM_LABELS = ("Total Minimum Payment Due", "Minimum Payment Due", "Minimum Amount Due", "Minimum Payment")
 DUE_LABELS = ("Payment Due Date", "Due Date")
 # The purchase rate in the "Interest Charge Calculation" table, e.g. "Purchases 29.99% (v)".
-_APR = (r"(?:Standard Purchases?|Purchases?(?: APR)?|Annual Percentage Rate(?: \(APR\))?(?: for Purchases)?)"
+_APR = (r"(?:Standard Purch(?:ases?)?|Purchases?(?: APR)?|Annual Percentage Rate(?: \(APR\))?(?: for Purchases)?)"
         r"[^%\n]{0,60}?(?<![0-9.])([0-9]{1,2}\.[0-9]{2})\s?%")
 # Promo end dates: "Expires 06/15/2027", "Promotion Expiration Date: Jun 15, 2027", "Pay in full by 06/15/2027".
 _PROMO_END = (r"(?:Expir(?:es|ation Date|ation)|Promo(?:tion(?:al)?)? (?:End|Expiration) Date|Promotion Ends"
@@ -143,5 +143,15 @@ def read_terms(payload):
         if key not in seen and balance and balance > 0:
             seen.add(key)
             result["promos"].append(dict(ends=key[0], balance=balance))
+    # Synchrony-style "Promotional Purchase Summary" rows: purchase date, "$amount/description", then the
+    # promotional balance, deferred interest so far and the expiration date ("Paid Off" once it's cleared).
+    money = r"\$[0-9]{1,3}(?:,[0-9]{3})*\.[0-9]{2}"
+    for row in re.finditer(rf"^\s*(?:{_DATE})\s+{money}\s*/\s*(?P<what>[^$\n]+?)\s+(?P<bal>{money})\s+{money}\s+(?P<ends>{_DATE})\s*$",
+                           text, re.M):
+        ends, balance = _date(row.group("ends")), _cents(re.match(_AMOUNT, row.group("bal")))
+        if ends and balance > 0 and (ends, balance) not in seen:
+            seen.add((ends, balance))
+            result["promos"].append(dict(ends=ends, balance=balance,
+                                         deferred=not re.search(r"equal monthly|reduced apr", row.group("what"), re.I)))
     result["promos"] = result["promos"][:8]
     return result

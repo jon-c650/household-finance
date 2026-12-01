@@ -17,7 +17,39 @@
 <div class="notice warn">{{ icon('alert') }}<p>
   {% if missing %}No interest rate yet for {% for d in missing %}<a href="#debt-{{ d.id }}">{{ d.name }}</a>{{ ', ' if not loop.last }}{% endfor %}, so {{ 'it counts' if missing|length == 1 else 'they count' }} as 0% in the plans. {% endif %}
   {% if no_minimum %}Minimum payments are estimated (1% of the balance plus interest, at least $25) for {% for d in no_minimum %}<a href="#debt-{{ d.id }}">{{ d.name }}</a>{{ ', ' if not loop.last }}{% endfor %}. {% endif %}
-  Upload a statement PDF on the account to fill these in, or type them below.</p></div>
+  {% if (missing + no_minimum)|selectattr('statement')|list %}<a class="strong" href="{{ url_for('debt_plan', read=1) }}#read">Read them from the statements you've uploaded</a>, upload a statement PDF on the other accounts, or type them below.{% else %}Upload a statement PDF on the account to fill these in, or type them below.{% endif %}</p></div>
+{% endif %}
+{% if reading %}
+<section class="panel" id="read">
+  <h2>Figures from your uploaded statements</h2>
+  {% if found %}
+  <p class="muted">Read from each debt's newest statement PDF. Check them against the statement, untick anything you don't want, then save.</p>
+  <form method="post" action="{{ url_for('debt_statement_terms') }}">{{ csrf() }}
+    {% for f in found %}{% set d = f.account %}{% set t = f.terms %}{% set k = d.id ~ '_' %}
+    <div class="statement-review">
+      <input type="hidden" name="account" value="{{ d.id }}"><input type="hidden" name="file_{{ d.id }}" value="{{ f.file.id }}">
+      <label class="check"><input type="checkbox" name="use_{{ d.id }}" value="1" {% if t.apr_bp is not none or t.minimum is not none %}checked{% endif %}> <strong>{{ d.name }}</strong> <span class="muted">statement closing {{ f.file.ending }} · <a href="{{ url_for('statement_file_pdf', file_id=f.file.id) }}">PDF</a></span></label>
+      <div class="form-grid compact">
+        <label>Interest rate (APR %)<input name="{{ k }}apr" inputmode="decimal" value="{{ '%.2f'|format(t.apr_bp / 100) if t.apr_bp is not none else '' }}" placeholder="Not found"></label>
+        <label>Minimum payment ($)<input name="{{ k }}minimum" inputmode="decimal" value="{{ '%.2f'|format(t.minimum / 100) if t.minimum is not none else '' }}" placeholder="Not found"></label>
+        <label>Payment due date<input type="date" name="{{ k }}due" value="{{ t.due or '' }}"></label>
+        {% for p in t.promos %}
+        <div class="wide promo-found">
+          <label class="check"><input type="checkbox" name="{{ k }}promo_{{ loop.index0 }}" value="1" checked> Promotional balance</label>
+          <label>Balance ($)<input name="{{ k }}promo_balance_{{ loop.index0 }}" inputmode="decimal" value="{{ '%.2f'|format(p.balance / 100) }}"></label>
+          <label>Ends<input type="date" name="{{ k }}promo_ends_{{ loop.index0 }}" value="{{ p.ends }}"></label>
+          <label class="check"><input type="checkbox" name="{{ k }}promo_deferred_{{ loop.index0 }}" value="1" {% if p.deferred %}checked{% endif %}> Deferred interest if not paid in full</label>
+        </div>
+        {% else %}<p class="wide muted small-note">No active promotional balances on this statement.</p>{% endfor %}
+      </div>
+    </div>
+    {% endfor %}
+    <div class="inline wrap"><button class="primary">Save the ticked figures</button><a href="{{ url_for('debt_plan') }}">Cancel</a></div>
+  </form>
+  {% else %}
+  <p class="muted">None of the debts has a statement PDF uploaded yet. Upload one under “Reconcile statements” on the account's page.</p>
+  {% endif %}
+</section>
 {% endif %}
 {% if plan %}
 {% if not plan.finished %}
@@ -95,7 +127,7 @@
 </section>
 
 <section class="panel">
-  <h2>Debts</h2>
+  <div class="section-head"><h2>Debts</h2>{% if owing|selectattr('statement')|list %}<a href="{{ url_for('debt_plan', read=1) }}#read">Read figures from uploaded statements</a>{% endif %}</div>
   {% for d in owing %}
   <article class="debt-row" id="debt-{{ d.id }}">
     <div class="section-head">

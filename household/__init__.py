@@ -548,6 +548,10 @@ def create_app(config=None):
             promos.setdefault(r["account"], []).append(dict(r, deferred=bool(r["deferred"]),
                                                             months=payoff.months_until(date.today().replace(day=1), r["ends"])))
         kinds = sorted(DEBTS)
+        latest = {}
+        for f in sql("""SELECT id, account, ending, filename FROM statement_file WHERE ending IS NOT NULL
+                        ORDER BY ending DESC, uploaded DESC"""):
+            latest.setdefault(f["account"], dict(f))
         rows = []
         for account in attach_card_styles([dict(r) for r in sql(
                 f"SELECT * FROM account WHERE kind IN ({','.join('?' * len(kinds))}) ORDER BY name", kinds)]):
@@ -556,6 +560,7 @@ def create_app(config=None):
             account.update(owed=owed, apr_bp=t.get("apr_bp"), minimum=t.get("minimum"), due_day=t.get("due_day"),
                            terms_source=t.get("source"), promos=[p for p in promos.get(account["id"], []) if p["ends"] >= today],
                            ended_promos=[p for p in promos.get(account["id"], []) if p["ends"] < today])
+            account["statement"] = latest.get(account["id"])
             account["included"] = owed > 0 and bool(settings["choices"].get(account["id"], account["kind"] not in LONG_LOANS))
             for p in account["promos"]:
                 p["per_month"] = -(-min(p["balance"], max(owed, 0)) // max(p["months"], 1))
@@ -669,7 +674,19 @@ def create_app(config=None):
             progress = dict(started=settings["started"], start_total=settings["start_total"], now=now,
                             down=settings["start_total"] - now,
                             pct=max(0, min(100, round((settings["start_total"] - now) * 100 / settings["start_total"]))))
-        return show("debt.html", rows=rows, settings=settings, view=view, spare=spare, explanation=explanation,
+        found = []
+        if request.args.get("read"):  # read each debt's newest stored statement again, for review
+            for r in rows:
+                if r["owed"] > 0 and r["statement"]:
+                    row = sql("SELECT content FROM statement_file WHERE id=?", (r["statement"]["id"],)).fetchone()
+                    try:
+                        terms = statement_pdf.read_terms(bytes(row["content"]))
+                    except ValueError:
+                        continue
+                    terms["promos"] = [dict({"deferred": terms["deferred"]}, **p) for p in terms["promos"]]
+                    found.append(dict(account=r, file=r["statement"], terms=terms))
+        return show("debt.html", rows=rows, settings=settings, view=view, spare=spare, explanation=explanation, found=found,
+                    reading=bool(request.args.get("read")),
                     strategies=payoff.STRATEGIES, total=sum(r["owed"] for r in included), progress=progress,
                     can_explain=text_service() is not None, long_loans=LONG_LOANS)
 
@@ -694,6 +711,25 @@ def create_app(config=None):
                 (extra, strategy, json.dumps(choices), started, start_total, datetime.now(timezone.utc).isoformat()))
             audit("Debt plan updated", f"{payoff.STRATEGIES[strategy][0]}, {money(extra)} extra a month")
             flash("Plan saved.", "success")
+
+        return mutation(save, "debt_plan")
+
+    @app.post("/debt/statement-terms")
+    def debt_statement_terms():
+        """Save the figures read from stored statements, for each card ticked on the review."""
+        def save():
+            saved = 0
+            for account_id in request.form.getlist("account"):
+                if not request.form.get(f"use_{account_id}"):
+                    continue
+                account = get_debt_account(account_id)
+                file_id = request.form.get(f"file_{account_id}", "")
+                if not sql("SELECT 1 FROM statement_file WHERE id=? AND account=?", (file_id, account_id)).fetchone():
+                    abort(404)
+                save_statement_terms(account, request.form, file_id, prefix=f"{account_id}_")
+                saved += 1
+            flash(f"Saved the figures for {saved} debt{'s' if saved != 1 else ''}." if saved else "Nothing was ticked to save.",
+                  "success" if saved else "error")
 
         return mutation(save, "debt_plan")
 
@@ -1292,7 +1328,7 @@ def create_app(config=None):
             if terms:
                 sql("INSERT INTO statement_terms VALUES (?, ?, ?, ?, ?)",
                     (file_id, terms["apr_bp"], terms["minimum"], terms["due"],
-                     json.dumps([dict(p, deferred=terms["deferred"]) for p in terms["promos"]])))
+                     json.dumps([dict({"deferred": terms["deferred"]}, **p) for p in terms["promos"]])))
             audit("Statement uploaded", label(upload.filename, 200), account_id)
             if not found["has_text"]:
                 flash("This PDF has no text to read (it may be a scan). Type the figures from it below.", "error")
@@ -1332,19 +1368,21 @@ def create_app(config=None):
             sql("INSERT INTO debt_terms VALUES (?, ?, ?, ?, ?, ?)",
                 (account_id, apr_bp, minimum, due_day, source, datetime.now(timezone.utc).isoformat()))
 
-    def save_statement_terms(account, form, file_id):
-        """Use the interest rate, minimum payment, due day and promos checked on a statement review."""
-        due = form.get("due", "").strip()
-        set_debt_terms(account["id"], percent_bp(form.get("apr")), optional_cents(form.get("minimum"), "minimum payment"),
+    def save_statement_terms(account, form, file_id, prefix=""):
+        """Use the interest rate, minimum payment, due day and promos checked on a statement review.
+        ``prefix`` picks one card's fields when several are reviewed in one form."""
+        field = lambda name: form.get(prefix + name, "")
+        due = field("due").strip()
+        set_debt_terms(account["id"], percent_bp(field("apr")), optional_cents(field("minimum"), "minimum payment"),
                        date.fromisoformat(day(due)).day if due else None, "statement")
         promos = []
         for n in range(8):
-            if not form.get(f"promo_{n}"):
+            if not field(f"promo_{n}"):
                 continue
-            ends = day(form.get(f"promo_ends_{n}", ""))
-            amount = optional_cents(form.get(f"promo_balance_{n}"), "promo balance")
+            ends = day(field(f"promo_ends_{n}"))
+            amount = optional_cents(field(f"promo_balance_{n}"), "promo balance")
             if amount:
-                promos.append((ends, amount, 1 if form.get(f"promo_deferred_{n}") else 0))
+                promos.append((ends, amount, 1 if field(f"promo_deferred_{n}") else 0))
         # A statement lists every promo still running, so it replaces the promos taken from earlier statements.
         sql("DELETE FROM debt_promo WHERE account=? AND source='statement'", (account["id"],))
         for ends, amount, deferred in promos:

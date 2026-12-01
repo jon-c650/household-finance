@@ -1610,6 +1610,15 @@ class PayoffMathTest(unittest.TestCase):
             "Promotional Purchase 01/15/2026 No Interest if Paid in Full Expires 06/15/2027 $2,000.00"]))
         self.assertEqual(terms, dict(apr_bp=2999, minimum=9000, due="2026-12-01",
                                      promos=[dict(ends="2027-06-15", balance=200000)], deferred=True))
+        # Citi abbreviates the purchase rate; Synchrony lists promos in a table with the expiration date last.
+        terms = read_terms(statement_pdf([
+            "Standard Purch 27.74% (V) $24.43 (D) $0.56", "Promotional Purchase Summary",
+            "08/03/2025 $173.63/6 EQUAL MONTHLY PAYMENTS 0% APR $0.00 $0.00 Paid Off",
+            "03/15/2026 $899.00/NO INTEREST IF PAID IN FULL 12 MONTHS $612.40 $97.12 03/15/2027",
+            "02/01/2026 $600.00/24 EQUAL MONTHLY PAYMENTS 0% APR $450.00 $0.00 02/01/2028"]))
+        self.assertEqual(terms["apr_bp"], 2774)
+        self.assertEqual(terms["promos"], [dict(ends="2027-03-15", balance=61240, deferred=True),
+                                           dict(ends="2028-02-01", balance=45000, deferred=False)])
         self.assertEqual(read_terms(statement_pdf(["New Balance $3,000.00"])),
                          dict(apr_bp=None, minimum=None, due=None, promos=[], deferred=False))
 
@@ -1713,3 +1722,25 @@ class DebtPageTest(AdminBase):
         self.assertIn("Debt plan (Avalanche): $3,000.00 owed", body)
         self.assertIn("This month: $140.00 to Store card", body)
         self.assertIn("Paying off debt", html)
+
+    def test_figures_from_statements_already_uploaded(self):
+        store = self.ids["Store card"]
+        pdf = statement_pdf([f"Statement Closing Date {TODAY.strftime('%m/%d/%Y')}", "New Balance $3,000.00",
+                             "Minimum Payment Due $90.00", "Standard Purch 27.74% (V)"])
+        self.post(self.alex, f"/accounts/{store}/statement/upload", file=(io.BytesIO(pdf), "dec.pdf"))
+        file_id = self.app_rows("SELECT id FROM statement_file")[0]["id"]
+        self.post(self.alex, f"/statements/{file_id}/record", ending=TODAY.isoformat(), closing="3000.00")
+        self.assertEqual(self.app_rows("SELECT * FROM debt_terms"), [])  # recorded before the payoff plan existed
+        self.assertIn("Read them from the statements you", self.get(self.alex, "/debt").data.decode())
+        html = self.get(self.alex, "/debt?read=1").data.decode()
+        self.assertIn(f'name="{store}_apr" inputmode="decimal" value="27.74"', html)
+        self.assertIn(f'name="{store}_minimum" inputmode="decimal" value="90.00"', html)
+        visa = self.ids["Visa"]
+        self.post(self.alex, "/debt/statement-terms", account=[store], **{
+            f"use_{store}": "1", f"file_{store}": file_id, f"{store}_apr": "27.74", f"{store}_minimum": "90.00"})
+        self.assertEqual(self.app_rows("SELECT account, apr_bp, minimum, source FROM debt_terms"),
+                         [dict(account=store, apr_bp=2774, minimum=9000, source="statement")])
+        # A statement can only be used for its own account.
+        response = self.post(self.alex, "/debt/statement-terms", account=[visa],
+                             **{f"use_{visa}": "1", f"file_{visa}": file_id, f"{visa}_apr": "1"})
+        self.assertEqual(response.status_code, 404)
