@@ -1851,6 +1851,15 @@ class DebtPageTest(AdminBase):
         self.assertIn("COSTCO WHSE", self.get(self.alex, "/reports?q=costco").data.decode())
         self.assertNotIn("COSTCO WHSE", self.get(self.alex, f"/reports?q=costco&start={D(10)}&end={D(0)}").data.decode())
         self.assertIn("COSTCO WHSE", self.get(self.alex, "/reports?q=145.12").data.decode())
+        # With dates picked, the search box searches those dates (and keeps them), or all time on request.
+        page = self.get(self.alex, f"/reports?start={D(10)}&end={D(0)}").data.decode()
+        self.assertIn("Search these dates", page)
+        self.assertIn('name="q" form="report-filters"', page)  # sent with the date fields
+        self.assertIn('value="all">or all time', page)
+        self.assertNotIn("COSTCO WHSE", self.get(self.alex, f"/reports?start={D(10)}&end={D(0)}&q=costco").data.decode())
+        self.assertIn("COSTCO WHSE",
+                      self.get(self.alex, f"/reports?start={D(10)}&end={D(0)}&q=costco&range=all").data.decode())
+        self.assertIn("Search all time", self.get(self.alex, "/reports").data.decode())  # default view
 
     def test_apply_checking_payment_to_hand_tracked_loan(self):
         self.post(self.alex, "/accounts", name="Checking", owner="0", kind="Checking", institution="Wells Fargo",

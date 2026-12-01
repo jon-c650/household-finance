@@ -2362,7 +2362,7 @@ def create_app(config=None):
                 start, end = earliest or date.today().isoformat(), date.today().isoformat()
             elif preset:
                 start, end = preset_range(preset)
-            elif args.get("q", "").strip() and not args.get("start") and not args.get("end"):
+            elif args.get("q", "").strip() and (args.get("range") == "all" or (not args.get("start") and not args.get("end"))):
                 # The quick search looks through everything, not just this month.
                 earliest = sql("""SELECT MIN(d) AS d FROM (SELECT MIN(posted) AS d FROM entry
                                   UNION ALL SELECT MIN(purchased) AS d FROM receipt) dates""").fetchone()["d"]
@@ -2454,7 +2454,9 @@ def create_app(config=None):
                 db().rollback()
                 flash(str(exc), "error")
             return redirect(url_for("reports") + ("?" + query if query else ""))
-        context = dict(trend=columns(months) if len(months) > 1 else None, search=search,
+        # A range the person chose (dates or a preset), which the search box then stays within.
+        picked = bool(preset or (args.get("start") and args.get("range") != "all"))
+        context = dict(trend=columns(months) if len(months) > 1 else None, search=search, picked=picked,
                        include_funds=include_funds, funds_paid=funds_paid(start, end, params[0] if params else None),
                        chart=donut(list(by_category.items())), start=start, end=end, chosen=chosen, account=account, group=group,
                        rows=rows[:1000], truncated=len(rows) > 1000, count=len(rows), spending=spending,
