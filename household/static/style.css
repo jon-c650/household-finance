@@ -707,8 +707,10 @@ form[data-autosave] select { min-width: 10.5rem; }
 .promo-line form { margin-left: auto; }
 .promo-found { display: grid; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); gap: .5rem .8rem; align-items: end; padding: .6rem; border: 1px dashed var(--border-strong); border-radius: 8px; }
 .plan-option .card-facts { grid-template-columns: 1fr; gap: .35rem; margin-top: .6rem; }
-.plan-option .card-facts > div { display: flex; justify-content: space-between; align-items: baseline; gap: .6rem; }
-.plan-option .card-facts dd { margin: 0; text-align: right; }
+.plan-option { min-width: 0; }
+.plan-option .card-facts > div { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: baseline; gap: .6rem; }
+.plan-option .card-facts dt { white-space: nowrap; }
+.plan-option .card-facts dd { margin: 0; min-width: 0; text-align: right; white-space: normal; overflow-wrap: break-word; }
 .plan-option .card-facts dd small { display: inline; margin-left: .3rem; color: var(--muted); }
 .plan-radio { align-items: flex-start; } .plan-radio input { flex: none; margin-top: .2rem; }
 @media (max-width: 900px) { .amount-stack { justify-items: start; text-align: left; } }
