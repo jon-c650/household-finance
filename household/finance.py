@@ -428,10 +428,21 @@ _NOISE_WORDS = {"pos", "debit", "purchase", "card", "recurring", "ach", "web", "
                 "authorized", "on", "the", "inc", "llc", "co", "corp", "ltd"}
 
 
+# Delivery apps put the restaurant or store after their own name, often cut short ("DD *DOORDASH CHIPO",
+# "DOORDASH*11/07-2 O"), so every order is grouped under the app instead of a fragment of the restaurant.
+_PLATFORMS = ((re.compile(r"\bDOOR\s?DASH\b|\bDD \*", re.I), "DoorDash"),
+              (re.compile(r"\bUBER\s*\*?\s*EATS\b", re.I), "Uber Eats"),
+              (re.compile(r"\bGRUBHUB\b", re.I), "Grubhub"),
+              (re.compile(r"\bINSTACART\b", re.I), "Instacart"))
+
+
 def merchant_key(memo):
     """A short, stable merchant name shared by every transaction from the same place:
     'PURCHASE AUTHORIZED ON 10/04 WONDER WASH 541-683… CARD 1190' -> 'Wonder Wash',
     'SQ *BLUE BOTTLE COF 4421' -> 'Blue Bottle', 'PayPal Transfer PAYPAL TRANSFER 261012…' -> 'Paypal Transfer'."""
+    for pattern, name in _PLATFORMS:
+        if pattern.search(memo):
+            return name
     text = memo
     for pattern in _BANK_NOISE:
         text = pattern.sub(" ", text)

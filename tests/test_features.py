@@ -20,7 +20,7 @@ from household import simplefin
 from household import mailer
 from household import websearch
 from household.statements import read_statement
-from household.finance import (allocate, budget_status, detect_recurring, flow_ratio, goal_progress,
+from household.finance import (merchant_key, allocate, budget_status, detect_recurring, flow_ratio, goal_progress,
                                guess_category, parse_ofx, savings_plan,
                                parse_receipt_text, preset_range)
 
@@ -1505,6 +1505,15 @@ class AskTest(AIBase):
         page = self.ask(intent="breakdown")
         self.assertIn("You spent $175.00 from", page)  # transfer and income left out
         self.assertIn("By category", page)
+        # "Where did my money go": the category links open the same accounts the answer counted.
+        self.post(self.alex, "/accounts", name="Alex card", owner="1", kind="Credit card", institution="Citi",
+                  opened=D(60), opening="0")
+        mine = self.app_rows("SELECT id FROM account WHERE name='Alex card'")[0]["id"]
+        self.post(self.alex, f"/accounts/{mine}/entry", posted=D(3), memo="TACO SHOP", amount="-12.00", category="Dining")
+        page = self.ask(intent="breakdown", owner="mine")
+        self.assertIn("You spent $12.00 from", page)
+        dining = re.search(r'href="([^"]*category=Dining[^"]*)"', page).group(1)
+        self.assertIn("view=mine", dining)
         page = self.ask(intent="largest", limit=2)
         self.assertIn("The 2 largest purchases", page)
         largest = page[page.index("<h2>Largest</h2>"):]
@@ -1519,6 +1528,14 @@ class AskTest(AIBase):
         self.assertIn("“amazon”", report)
         self.assertIn("$45.00", report)
         self.assertNotIn("SAFEWAY", report)
+
+    def test_delivery_app_orders_group_under_the_app(self):
+        self.assertEqual({merchant_key(m) for m in (
+            "PURCHASE AUTHORIZED ON 11/02 DD *DOORDASH CHIPO 855-973-1040 CA S000000000000001 CARD 0000",
+            "PURCHASE AUTHORIZED ON 11/07 DOORDASH*11/07-2 O 855-973-1040 CA S000000000000002 CARD 0000")}, {"DoorDash"})
+        self.assertEqual(merchant_key("UBER *EATS PENDING"), "Uber Eats")
+        self.assertEqual(merchant_key("UBER *TRIP HELP.UBER.COM"), "Uber Trip")  # rides aren't food delivery
+        self.assertNotEqual(merchant_key("ADD *PAYMENT 4421"), "DoorDash")
 
     def test_compare_and_errors(self):
         self.load()

@@ -39,7 +39,7 @@
   {% if s.intent == 'compare' %}
   <h2>What changed</h2>
   {% for d in answer.groups %}
-  <div class="list-row"><span>{{ catlink(d.name, s.start, s.end) if s.measure == 'spending' else d.name }}</span>
+  <div class="list-row"><span>{{ catlink(d.name, s.start, s.end, answer.scope) if s.measure == 'spending' else d.name }}</span>
     <span><small class="inline-small">{{ d.then|money }} → {{ d.now|money }}</small> <strong class="amount {{ 'negative' if d.change > 0 and s.measure == 'spending' else 'inflow-text' if d.change < 0 and s.measure == 'spending' else '' }}">{{ '+' if d.change > 0 }}{{ d.change|money }}</strong></span></div>
   {% endfor %}
   {% else %}
@@ -47,7 +47,7 @@
   <h2>{{ 'By ' ~ s.group_by if s.intent == 'breakdown' else 'Biggest parts' }}</h2>
   {% for b in answer.groups %}
   <div class="spend-row">
-    <div class="section-head"><span>{% if s.group_by == 'category' %}{{ catlink(b.name, s.start, s.end) }}{% else %}{{ b.name }}{% endif %} <small class="inline-small">{{ b.count }} item{{ 's' if b.count != 1 }}</small></span><strong class="amount">{{ b.total|money }}</strong></div>
+    <div class="section-head"><span>{% if s.group_by == 'category' %}{{ catlink(b.name, s.start, s.end, answer.scope) }}{% else %}{{ b.name }}{% endif %} <small class="inline-small">{{ b.count }} item{{ 's' if b.count != 1 }}</small></span><strong class="amount">{{ b.total|money }}</strong></div>
     {{ bar(b.total, [top, 1]|max, ('c' ~ (b.name|cat)) if s.group_by == 'category' else 'b-brand') }}
   </div>
   {% endfor %}

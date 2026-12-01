@@ -34,7 +34,7 @@
   <div class="stack">
     <section class="panel">
       <div class="section-head"><h2>Spending by category</h2><a href="{{ url_for('reports', view=scope) }}">Full report →</a></div>
-      {% if chart %}{{ donut_chart(chart, spent, 'this month', month_start, today) }}
+      {% if chart %}{{ donut_chart(chart, spent, 'this month', month_start, today, dict(view=scope if scope != 'all' else None)) }}
       {% else %}<p class="muted empty">No spending recorded this month yet.</p>{% endif %}
     </section>
     <section class="panel">

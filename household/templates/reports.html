@@ -4,6 +4,8 @@
 {% from "charts.html" import donut_chart, column_chart, bar, catlink %}
 {% block title %}Reports{% endblock %}
 {% block content %}
+{# Category links keep the report's other filters, so a click narrows this report rather than starting over. #}
+{% set keep = dict(view=scope if scope != 'all' else None, account=account, q=search or None, funds='1' if include_funds else None) %}
 <div class="page-head">
   <div><p class="eyebrow">{{ start }} to {{ end }} · {{ days }} days</p>
     {% if search %}<h1>“{{ search }}”{% if chosen|length == 1 %} · {{ chosen[0] }}{% endif %}</h1>
@@ -69,13 +71,13 @@
 <div class="columns">
   <section class="panel">
     <h2>Where the money went</h2>
-    {% if chart %}{{ donut_chart(chart, spending, 'spent', start, end) }}{% else %}<p class="muted empty">No spending in this range.</p>{% endif %}
+    {% if chart %}{{ donut_chart(chart, spending, 'spent', start, end, keep) }}{% else %}<p class="muted empty">No spending in this range.</p>{% endif %}
   </section>
   <section class="panel">
     <div class="section-head"><h2>By {{ group }}</h2><small>{{ groups|length }} group{{ 's' if groups|length != 1 }}</small></div>
     {% for b in groups[:15] %}
     <div class="spend-row">
-      <div class="section-head"><span>{% if group == 'category' %}{{ catlink(b.name, start, end) }}{% else %}{{ b.name }}{% endif %} <small class="inline-small">{{ b.count }} item{{ 's' if b.count != 1 }}</small></span><strong class="amount">{{ b.total|money }}</strong></div>
+      <div class="section-head"><span>{% if group == 'category' %}{{ catlink(b.name, start, end, keep) }}{% else %}{{ b.name }}{% endif %} <small class="inline-small">{{ b.count }} item{{ 's' if b.count != 1 }}</small></span><strong class="amount">{{ b.total|money }}</strong></div>
       {{ bar(b.total, group_max, ('c' ~ (b.name|cat)) if group == 'category' else 'b-brand') }}
     </div>
     {% else %}<p class="muted empty">No spending in this range.</p>{% endfor %}
@@ -95,7 +97,7 @@
   <tbody>{% for r in rows %}<tr>
     <td>{{ r.posted }}</td>
     <td>{% if r.account %}<a href="{{ url_for('account_page', account_id=r.account) }}">{{ r.memo }}</a>{% else %}{{ r.memo }}{% endif %}{% if r.fund %} <span class="tag ai">{{ icon('gift') }} {{ 'From ' if r.fund_role == 'spend' else 'Into ' }}{{ r.fund }}</span>{% endif %}{% if r.work %} <span class="tag info">{{ icon('briefcase') }} Work</span>{% endif %}{% if r.fsa %} <span class="tag info">{{ icon('health') }} FSA/HRA{% if r.fsa == 'reimbursed' %} · part reimbursed{% endif %}</span>{% endif %}</td>
-    <td>{{ catlink(r.category, start, end) }}</td><td>{{ r.account_name }}</td>
+    <td>{{ catlink(r.category, start, end, keep) }}</td><td>{{ r.account_name }}</td>
     <td class="end amount {{ 'inflow-text' if r.amount > 0 else '' }}">{{ r.amount|money }}</td>
     <td>{% if r.receipt %}<a href="{{ url_for('receipt_page', receipt_id=r.receipt) }}">{{ icon('receipt') }}<span class="sr-only">View receipt</span></a>{% endif %}</td>
   </tr>{% endfor %}</tbody></table></div>

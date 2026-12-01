@@ -3845,10 +3845,12 @@ def create_app(config=None):
                 answer["rows"] = rows[:100]
         months = max(1, (date.fromisoformat(spec["end"]) - date.fromisoformat(spec["start"])).days / 30.44)
         answer["per_month"] = int(total / months) if months >= 1.5 and spec["intent"] != "compare" else None
+        # Links from the answer (the whole report, or one category) keep its accounts, owner and merchant,
+        # so the report shows the same transactions the answer counted.
+        answer["scope"] = {k: v for k, v in dict(account=account_id, q=spec["merchant"] or None,
+                                                  view=spec["owner"] if spec["owner"] != "all" and g.user["slot"] else None).items() if v}
         answer["report_url"] = url_for("reports", start=spec["start"], end=spec["end"], category=spec["categories"] or None,
-                                       account=account_id, q=spec["merchant"] or None,
-                                       view=spec["owner"] if spec["owner"] != "all" and g.user["slot"] else None,
-                                       group=spec["group_by"] if spec["intent"] == "breakdown" else None)
+                                       group=spec["group_by"] if spec["intent"] == "breakdown" else None, **answer["scope"])
         return answer
 
     EXAMPLES = ["How much did we spend eating out this summer?", "What did we spend at Costco this year?",

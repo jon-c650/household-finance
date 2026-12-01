@@ -98,7 +98,7 @@
   <section class="panel">
     <div class="section-head"><h2>Where money went</h2><a href="{{ url_for('reports', start=start, end=end) }}">Full report →</a></div>
     {% for name, value in categories %}
-    <div class="list-row">{{ catlink(name, start, end) }}<span><strong class="amount">{{ value|money }}</strong>{% if totals.income %} <small class="inline-small">{{ '%.0f'|format(value * 100 / totals.income) }}% of income</small>{% endif %}</span></div>
+    <div class="list-row">{{ catlink(name, start, end, dict(view=scope) if scope != 'all' else {}) }}<span><strong class="amount">{{ value|money }}</strong>{% if totals.income %} <small class="inline-small">{{ '%.0f'|format(value * 100 / totals.income) }}% of income</small>{% endif %}</span></div>
     {% else %}<p class="muted empty">No spending in this period.</p>{% endfor %}
   </section>
 </div>
