@@ -2990,6 +2990,11 @@ def create_app(config=None):
         # Skip months before any data exists so they don't drag down the averages.
         while len(rows) > 1 and not (rows[0]["income"] or rows[0]["spending"] or rows[0]["unsorted"]):
             rows.pop(0)
+        # The month the history starts in only counts if it starts at the beginning: bank feeds often
+        # begin mid-month (90 days back), and a few days of data would pull every average down.
+        first_seen = sql("SELECT MIN(posted) AS d FROM entry").fetchone()["d"]
+        if len(rows) > 1 and first_seen and first_seen[:7] == rows[0]["month"] and int(first_seen[8:10]) > 3:
+            rows.pop(0)
         for row in rows:
             row["net"] = row["income"] - row["spending"]
             row.update(flow_ratio(row["income"], row["spending"]))
@@ -3156,7 +3161,7 @@ def create_app(config=None):
         # Where cutting back is possible: spending outside essentials (and outside money the app can't
         # see the use of), per category, with the merchants most of it goes to.
         names, flexible = merchant_names(), {}
-        for row in activity_rows(start, end):
+        for row in activity_rows(rows[0]["first"] if rows else start, end):  # the same months the averages use
             weight = share(row["owner"]) if row["account"] else (1 if who is None or row["owner"] == who else 0)
             if not weight or not is_spending(row) or row["category"] in ESSENTIAL or row["category"] in (OUTSIDE, "Uncategorized"):
                 continue

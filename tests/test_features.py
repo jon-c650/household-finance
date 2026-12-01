@@ -846,6 +846,17 @@ class SavingsPageTest(PlanningBase):
         self.assertNotIn("Groceries", groceries_section)  # essentials aren't offered
 
 
+class PartialMonthTest(PlanningBase):
+    def test_a_month_the_history_starts_partway_through_is_left_out(self):
+        # The bank feed starts near the end of a month: that month's few days aren't a month of spending.
+        self.importing([(months_ago(4, 27), "DD *DOORDASH ZZ", "-20.00")] +
+                       [(months_ago(n, 5), "DD *DOORDASH ZZ", "-300.00") for n in (3, 2, 1)] +
+                       [(months_ago(n, 2), "ACME PAYROLL", "3000.00") for n in (3, 2, 1)])
+        plan = self.get(self.alex, "/savings/plan?months=6").data.decode()
+        self.assertIn("Based on 3 full months", plan)
+        self.assertIn("$300.00<span class=\"muted\"> /mo", plan)  # Dining averages over the full months only
+
+
 class AdminBase(HouseholdCase):
     def next_code(self, username):
         return pyotp.TOTP(self.seeds[username]).at(int(time.time()) + 30)
