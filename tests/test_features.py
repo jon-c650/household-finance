@@ -64,6 +64,16 @@ def statement_pdf(lines, binary=b""):
 
 
 class ParsingTest(unittest.TestCase):
+    def test_simplefin_failures_say_why(self):
+        import socket
+        cases = [(urllib.error.URLError(TimeoutError("timed out")), "didn't answer within 40 seconds"),
+                 (urllib.error.URLError(socket.gaierror(-2, "Name or service not known")), "DNS problem"),
+                 (ConnectionRefusedError(111, "refused"), "refused")]
+        for error, words in cases:
+            with mock.patch("urllib.request.urlopen", side_effect=error):
+                with self.assertRaisesRegex(simplefin.SimpleFINError, words):
+                    simplefin.fetch("https://user:pw@bridge.example/simplefin", TODAY)
+
     def test_statement_figures_are_read_from_pdf_text(self):
         read = lambda *lines: read_statement(statement_pdf(lines))
         self.assertEqual(read("Statement Closing Date 11/04/2026", "Previous Balance $490.21", "New Balance $378.36",

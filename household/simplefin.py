@@ -9,6 +9,7 @@ touch this app.
 import base64
 import binascii
 import json
+import socket
 import ssl
 import time
 import urllib.error
@@ -45,11 +46,25 @@ def claim(setup_token):
             access_url = response.read(4096).decode().strip()
     except urllib.error.HTTPError as exc:
         raise SimpleFINError("SimpleFIN rejected the token. Setup tokens work only once; create a new one.") from exc
-    except (urllib.error.URLError, TimeoutError) as exc:
-        raise SimpleFINError("Could not reach SimpleFIN. Check the server's internet access.") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise SimpleFINError(f"Could not reach SimpleFIN: {_reason(exc)}.") from exc
     if not urllib.parse.urlparse(access_url).scheme == "https":
         raise SimpleFINError("SimpleFIN returned an unexpected response.")
     return access_url
+
+
+def _reason(exc):
+    """Why a request failed, in plain words, so a failed sync says more than "couldn't reach"."""
+    cause = getattr(exc, "reason", exc)
+    if isinstance(cause, (TimeoutError, socket.timeout)) or "timed out" in str(cause):
+        return f"it didn't answer within {TIMEOUT} seconds (SimpleFIN was slow or busy)"
+    if isinstance(cause, socket.gaierror):
+        return "its address couldn't be looked up (DNS problem on the server)"
+    if isinstance(cause, ConnectionRefusedError):
+        return "the connection was refused"
+    if isinstance(cause, ssl.SSLError):
+        return f"the secure connection failed ({cause})"
+    return f"{cause}"[:200] or "network error"
 
 
 def _get(access_url, params):
@@ -70,8 +85,8 @@ def _get(access_url, params):
         if exc.code == 402:
             raise SimpleFINError("The SimpleFIN subscription needs payment.") from exc
         raise SimpleFINError(f"SimpleFIN returned HTTP {exc.code}.") from exc
-    except (urllib.error.URLError, TimeoutError) as exc:
-        raise SimpleFINError("Could not reach SimpleFIN. Check the server's internet access.") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise SimpleFINError(f"Could not reach SimpleFIN: {_reason(exc)}.") from exc
     except json.JSONDecodeError as exc:
         raise SimpleFINError("SimpleFIN returned an unreadable response.") from exc
 
