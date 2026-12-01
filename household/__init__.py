@@ -2,6 +2,7 @@ import csv
 import hashlib
 import hmac
 import io
+import calendar
 import json
 import os
 import re
@@ -1253,7 +1254,7 @@ def create_app(config=None):
 
     def loan_interest(loan, posted):
         """Estimated interest charged on ``loan`` up to a payment on ``posted``: simple daily interest
-        on what was owed, since its last payment (or its opening date). Personal and consolidation loans
+        on what was owed, since its last payment (or a month before, for the first one recorded). Personal and consolidation loans
         usually work this way; the lender's own figure can differ by a little. Returns dict(amount, apr_bp,
         days, owed, since), or None when the loan has no interest rate entered."""
         terms = sql("SELECT apr_bp FROM debt_terms WHERE account=?", (loan["id"],)).fetchone()
@@ -1263,7 +1264,12 @@ def create_app(config=None):
         last = sql("""SELECT MAX(posted) AS posted FROM entry LEFT JOIN excluded_entry ON entry.id=excluded_entry.entry
                       WHERE account=? AND amount>0 AND posted<? AND excluded_entry.entry IS NULL""",
                    (loan["id"], posted)).fetchone()["posted"]
-        since = max(last or loan["opened"], loan["opened"])
+        if last:
+            since = last
+        else:  # no payment on record yet: a monthly loan has been charging interest since the payment a month before
+            paid = date.fromisoformat(posted)
+            prior = payoff.months_after(paid.replace(day=1), -1)
+            since = prior.replace(day=min(paid.day, calendar.monthrange(prior.year, prior.month)[1])).isoformat()
         owed = max(0, -balance(loan, before))
         days = max(0, (date.fromisoformat(posted) - date.fromisoformat(since)).days)
         return dict(amount=round(owed * terms["apr_bp"] * days / (10000 * 365)), apr_bp=terms["apr_bp"],

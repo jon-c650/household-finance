@@ -1,3 +1,4 @@
+import calendar
 import io
 import os
 import sqlite3
@@ -1712,8 +1713,14 @@ class DebtPageTest(AdminBase):
         self.assertIn("has no interest rate yet", self.get(self.alex, url).data.decode())
         self.post(self.alex, f"/debt/{loan}/terms", apr="12", minimum="500", due_day="")
         html = self.get(self.alex, url).data.decode()
-        self.assertIn('value="98.63"', html)  # $10,000 × 12% × 30/365
-        self.assertIn("for the 30 days since", html)
+        # The first payment recorded covers the month since the one before it, which the opening balance
+        # (principal only) doesn't include: $10,000 × 12% × days/365.
+        paid = TODAY - timedelta(days=10)
+        prior = date(paid.year - (paid.month == 1), (paid.month - 2) % 12 + 1, 1)
+        prior = prior.replace(day=min(paid.day, calendar.monthrange(prior.year, prior.month)[1]))
+        days = (paid - prior).days
+        self.assertIn(f'value="{round(1000000 * 1200 * days / 3650000) / 100:.2f}"', html)
+        self.assertIn(f"for the {days} days since {prior.isoformat()}", html)
         self.post(self.alex, url, loan=loan, interest="98.63")
         loan_rows = self.app_rows("SELECT memo, amount, category FROM entry WHERE account=? ORDER BY amount", (loan,))
         self.assertEqual(loan_rows, [dict(memo="Interest charged", amount=-9863, category="Interest & fees"),
