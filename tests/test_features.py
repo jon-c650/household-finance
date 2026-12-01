@@ -289,6 +289,16 @@ class FeatureTest(HouseholdCase):
         with mock.patch.object(simplefin, "fetch", return_value=([remote], [])):
             self.cli("sync")
         self.assertIn("about once a day", self.get(self.alex, f"/accounts/{account_id}").data.decode())
+        self.assertNotIn("Bank data is out of date", self.get(self.alex, "/inbox").data.decode())  # within a day
+
+        # SimpleFIN missed its daily refresh: the Inbox and the sync log say to refresh it there.
+        remote.update(refreshed=(dt.now(tz.utc) - timedelta(hours=40)).isoformat())
+        with mock.patch.object(simplefin, "fetch", return_value=([remote], [])):
+            output = self.runner.invoke(args=["sync"]).output
+        self.assertIn("Wells Fargo: SimpleFIN data is 40 hours old", output)
+        inbox = self.get(self.alex, "/inbox").data.decode()
+        self.assertIn("Bank data is out of date", inbox)
+        self.assertIn("40 hours ago · Everyday Checking", inbox)
         del remote["refreshed"]
         self.assertNotIn("PENDING", self.get(self.alex, f"/reports?start={D(30)}&end={D(0)}").data.decode())
 

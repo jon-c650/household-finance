@@ -2389,6 +2389,31 @@ def create_app(config=None):
             (account_id, remote.get("available"), sum(item[3] for item in pending), len(pending),
              remote.get("refreshed") or datetime.now(timezone.utc).isoformat()))
 
+    STALE_BANK_HOURS = 30  # SimpleFIN refreshes about once a day; past this its daily refresh was missed
+
+    def stale_banks(now=None):
+        """Banks whose data SimpleFIN hasn't refreshed in over STALE_BANK_HOURS, oldest first, as
+        dicts (org, accounts, as_of, hours). Syncing can't fix this; the connection has to be
+        refreshed on the SimpleFIN website."""
+        now = now or datetime.now(timezone.utc)
+        banks = {}
+        for row in sql("""SELECT bank_link.remote_org AS org, account.name AS name, bank_available.as_of AS as_of
+                          FROM bank_available JOIN bank_link ON bank_link.account=bank_available.account
+                          JOIN account ON account.id=bank_available.account ORDER BY account.name"""):
+            try:
+                when = datetime.fromisoformat(row["as_of"])
+            except (TypeError, ValueError):
+                continue
+            when = when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+            hours = int((now - when).total_seconds() // 3600)
+            if hours < STALE_BANK_HOURS:
+                continue
+            bank = banks.setdefault(row["org"], dict(org=row["org"], accounts=[], as_of=when, hours=hours))
+            bank["accounts"].append(row["name"])
+            if when < bank["as_of"]:
+                bank["as_of"], bank["hours"] = when, hours
+        return sorted(banks.values(), key=lambda b: b["as_of"])
+
     def forget_unlinked_pending():
         linked = "SELECT account FROM bank_link WHERE account IS NOT NULL"
         sql(f"DELETE FROM pending_entry WHERE account NOT IN ({linked})")
@@ -2472,6 +2497,9 @@ def create_app(config=None):
             try:
                 discover(connection)
                 click.echo(f"{connection['label']}: {sync_connection(connection, 'scheduled sync')}")
+                for bank in stale_banks():
+                    click.echo(f"  {bank['org']}: SimpleFIN data is {bank['hours']} hours old "
+                               f"(last from the bank {bank['as_of']:%Y-%m-%d %H:%M} UTC). Refresh it on the SimpleFIN website.")
             except (simplefin.SimpleFINError, ValueError) as exc:
                 db().rollback()
                 failures += 1
@@ -3903,6 +3931,7 @@ def create_app(config=None):
             row for row in sql("SELECT * FROM bank_connection")
             if (row["last_status"] and not row["last_status"][:1].isdigit() and not row["last_status"].startswith("No bank"))
             or (row["last_sync"] and row["last_sync"][:10] < stale)]
+        items["stale_banks"] = stale_banks()
         items["fsa"] = []
         for row in sql("""SELECT benefit_account.id, benefit_account.name, benefit_account.deadline,
                                  benefit_account.ends, COUNT(*) AS n, SUM(benefit_item.amount) AS total
@@ -3930,7 +3959,7 @@ def create_app(config=None):
     def attention_count(items):
         return (sum(1 for b in items.get("fsa", []) if b["urgent"])  # only nag near the claim deadline
                 + len(items["uncategorized"]) + len(items["review"]) + len(items["unmatched"]) + len(items["bills"])
-                + len(items["connections"]) + len(items["budgets"]) + len(items.get("increases", [])))
+                + len(items["connections"]) + len(items.get("stale_banks", [])) + len(items["budgets"]) + len(items.get("increases", [])))
 
     @app.get("/inbox")
     def inbox():
@@ -4437,6 +4466,12 @@ def create_app(config=None):
         for conn in items["connections"]:
             problem = conn["last_status"] if not conn["last_status"][:1].isdigit() else "no sync for 3 days"
             add(f"sync:{conn['id']}:{problem[:80]}", "sync", f"Bank sync problem ({conn['label']})", problem)
+        for bank in items["stale_banks"]:
+            last = bank["as_of"].astimezone().strftime("%a, %b %-d %-I:%M %p")
+            add(f"stale:{bank['org']}:{bank['as_of'].isoformat()}", "stale", f"{bank['org']} hasn't updated",
+                f"SimpleFIN last got data from {bank['org']} {last} ({bank['hours']} hours ago). "
+                "Refresh the connection on the SimpleFIN website",
+                f"{bank['org']}: SimpleFIN data is {bank['hours']} hours old; refresh it on the SimpleFIN website")
         month = today.strftime("%Y-%m")
         for budget in items["budgets"]:
             if budget["status"] == "over":

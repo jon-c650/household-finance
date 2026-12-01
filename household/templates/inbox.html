@@ -26,6 +26,17 @@
 </section>
 {% endif %}
 
+{% if items.stale_banks %}
+<section class="panel inbox-group critical">
+  <div class="section-head"><h2>{{ icon('alert') }} Bank data is out of date</h2><span class="tag warn">{{ items.stale_banks|length }}</span></div>
+  <p class="muted small-note">SimpleFIN normally gets new data from each bank once a day, but it missed these. Syncing again won't help: sign in to the SimpleFIN website and refresh the connection, then sync.</p>
+  {% for b in items.stale_banks %}
+  <div class="list-row"><div><strong>{{ b.org }}</strong><small>Last got data {{ b.as_of.strftime('%b %-d, %H:%M') }} UTC · {{ b.hours }} hours ago · {{ b.accounts|join(', ') }}</small></div>
+    <a class="button-link" href="{{ url_for('connections') }}">Open</a></div>
+  {% endfor %}
+</section>
+{% endif %}
+
 {% if items.bills %}
 <section class="panel inbox-group">
   <div class="section-head"><h2>{{ icon('calendar') }} Bills due this week</h2><span class="tag">{{ items.bills|length }}</span></div>
