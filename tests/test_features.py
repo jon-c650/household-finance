@@ -1195,6 +1195,39 @@ class ProjectTest(AdminBase):
             with self.assertRaises(RuntimeError):
                 ai_helpers.project_advice({"kind": "ollama"}, "Kitchen remodel", "", sources)
 
+    def test_tag_transactions_from_the_account_and_search_all_history(self):
+        self.enroll(self.alex, "alex")
+        self.post(self.alex, "/accounts", name="Card", institution="Citi", kind="Credit card", owner="0",
+                  opening="0", opened=D(800))
+        card = re.search(r'/accounts/([a-f0-9-]+)">Card', self.get(self.alex, "/accounts").data.decode()).group(1)
+        self.post(self.alex, f"/accounts/{card}/entry", posted=D(500), memo="LOWES #22", amount="-300.00",
+                  category="Home improvement")
+        self.post(self.alex, f"/accounts/{card}/entry", posted=D(5), memo="LOWES RETURN", amount="50.00",
+                  category="Home improvement")
+        self.post(self.alex, f"/accounts/{card}/entry", posted=D(4), memo="PAYCHECK", amount="900.00", category="Income")
+        self.post(self.alex, f"/accounts/{card}/entry", posted=D(3), memo="TILE SHOP", amount="-120.00",
+                  category="Shopping")
+        self.assertNotIn('name="project"', self.get(self.alex, f"/accounts/{card}").data.decode())  # no projects yet
+        page_url = self.post(self.alex, "/projects", name="Bathroom", kind="improvement", status="active").location
+        project = page_url.rsplit("/", 1)[1]
+
+        # Search reaches past the last 12 months and finds the return too.
+        page = self.get(self.alex, page_url + "?q=lowes").data.decode()
+        self.assertIn("2 matches, all dates", page)
+        found = re.findall(r'name="entry" value="([a-f0-9]+)"', page)
+        self.post(self.alex, page_url + "/add", entry=found)
+        self.assertIn("$250.00", self.get(self.alex, page_url).data.decode())
+
+        # Tag from the account: a picker on spending, none on income.
+        account = self.get(self.alex, f"/accounts/{card}").data.decode()
+        self.assertEqual(account.count('name="project"'), 3)
+        tile = self.app_rows("SELECT id FROM entry WHERE memo='TILE SHOP'")[0]["id"]
+        self.post(self.alex, f"/accounts/{card}/entry/{tile}/project", project=project)
+        self.assertIn("$370.00", self.get(self.alex, page_url).data.decode())
+        self.post(self.alex, f"/accounts/{card}/entry/{tile}/project", project="")
+        self.assertEqual(len(self.app_rows("SELECT * FROM project_item")), 2)
+        self.assertEqual(self.post(self.alex, f"/accounts/{card}/entry/{tile}/project", project="nope").status_code, 404)
+
     def test_projects_costs_advice_and_value_added(self):
         self.enroll(self.alex, "alex")
         self.post(self.alex, "/accounts", name="Card", institution="Citi", kind="Credit card", owner="0",

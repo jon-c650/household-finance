@@ -9,7 +9,7 @@
   {% if project.notes %}<p class="muted">{{ project.notes }}</p>{% endif %}</div></div>
 <div class="metrics">
   <section class="tile"><span class="tile-icon violet">{{ icon('target') }}</span><h2>Budget</h2><p class="figure">{{ project.budget|money if project.budget else '—' }}</p><small>{% if project.budget %}{{ (project.budget - project.spent)|money }} left{% else %}Set one under Edit{% endif %}</small></section>
-  <section class="tile featured"><span class="tile-icon">{{ icon('up') }}</span><h2>Spent so far</h2><p class="figure">{{ project.spent|money }}</p><small>{{ project.lines|length }} purchase{{ 's' if project.lines|length != 1 }}</small></section>
+  <section class="tile featured"><span class="tile-icon">{{ icon('up') }}</span><h2>Spent so far</h2><p class="figure">{{ project.spent|money }}</p><small>{{ project.lines|length }} transaction{{ 's' if project.lines|length != 1 }}{% if project.lines %} · {{ project.lines[0].posted }} to {{ project.lines[-1].posted }}{% endif %}</small></section>
   <section class="tile"><span class="tile-icon good">{{ icon('house') }}</span><h2>{{ 'Value added' if project.value_applied else 'Expected value added' }}</h2><p class="figure">{{ project.value_added|money if project.value_added else '—' }}</p>
     <small>{% if project.value_added and project.spent %}{{ '%.0f'|format(project.value_added * 100 / project.spent) }}% of what it cost{% elif project.kind != 'improvement' %}Repairs mostly protect value{% else %}Check below{% endif %}</small></section>
 </div>
@@ -48,7 +48,7 @@
   <h2>What it cost</h2>
   {% for l in project.lines %}
   <div class="transaction-row">
-    <span class="flow-mark outflow">{{ icon('up') }}</span>
+    <span class="flow-mark {{ 'inflow' if l.amount > 0 else 'outflow' }}">{{ icon('down' if l.amount > 0 else 'up') }}</span>
     <div class="transaction-description"><a href="{{ url_for('account_page', account_id=l.account_id) }}">{{ l.memo|truncate(70, true, '…') }}</a>
       <small>{{ catlink(l.category) }} · {{ l.account_name }} · {{ l.posted }}</small></div>
     <div class="inline"><strong class="amount">{{ l.amount|money }}</strong>
@@ -56,9 +56,15 @@
   </div>
   {% else %}<p class="muted">No purchases linked yet. Tick them below.</p>{% endfor %}
 </section>
-{% if candidates %}
-<section class="panel">
-  <div class="section-head"><h2>Which purchases were for this project?</h2><small>Last 12 months · home improvement and shopping first</small></div>
+<section class="panel" id="find">
+  <div class="section-head"><h2>Which purchases were for this project?</h2><small>{% if search %}{{ found }} match{{ 'es' if found != 1 }}, all dates{% if found > 200 %} · showing the latest 200{% endif %}{% else %}Last 12 months · home improvement and shopping first{% endif %}</small></div>
+  <form class="search-bar" method="get" action="{{ url_for('project_page', project_id=project.id) }}#find" role="search">
+    <label class="sr-only" for="project-search">Search every transaction</label>
+    <input id="project-search" type="search" name="q" value="{{ search }}" maxlength="60" placeholder="Search all accounts, like Home Depot or 129.99">
+    <button class="primary">{{ icon('search') }} Search</button>{% if search %}<a href="{{ url_for('project_page', project_id=project.id) }}#find">Clear</a>{% endif %}
+  </form>
+  <p class="muted small-note">You can also pick a project on any transaction in an account. Returns count too: a refund you add lowers what the project cost.</p>
+  {% if candidates %}
   <form method="post" action="{{ url_for('project_action', project_id=project.id, action='add') }}">{{ csrf() }}
     <div class="table-scroll"><table class="pick-table"><thead><tr><th><span class="sr-only">For this project</span></th><th>Date</th><th>Description</th><th>Category</th><th>Account</th><th class="end">Amount</th></tr></thead>
     <tbody>{% for c in candidates %}<tr>
@@ -68,8 +74,9 @@
     </tr>{% endfor %}</tbody></table></div>
     <div class="inline wrap form-actions"><button class="primary">{{ icon('plus') }} Add to this project</button></div>
   </form>
+  {% elif search %}<p class="muted">Nothing that isn't already in a project matches “{{ search }}”.</p>
+  {% else %}<p class="muted">Every purchase from the last 12 months is already in a project. Search to find older ones.</p>{% endif %}
 </section>
-{% endif %}
 <section class="panel tools">
   <details><summary>Edit project</summary>
     <form class="form-grid" method="post" action="{{ url_for('project_action', project_id=project.id, action='edit') }}">{{ csrf() }}

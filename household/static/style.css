@@ -774,3 +774,5 @@ form[data-autosave] select { min-width: 10.5rem; }
 .way-option small { font-size: .76rem; }
 .way-pick select { min-width: 9rem; }
 @media (max-width: 900px) { .way-row { grid-template-columns: 1fr; } }
+.project-pick select { font-size: .8rem; padding: .05rem .3rem; min-height: 0; width: auto; max-width: 14rem; color: var(--ink-2); }
+.project-pick select.chosen { color: var(--ink); font-weight: 600; }

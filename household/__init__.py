@@ -1085,7 +1085,12 @@ def create_app(config=None):
                         links[row[key]] = dict(row, role=key)
         # Payments can only be applied after a loan's opening balance, so older transfers get no link.
         can_apply = min((l["opened"] for l in hand_loans(exclude=account_id)), default=None)
-        return show("account.html", links=links, can_apply=can_apply, search=search, matches=matches, account=account, entries=entries[:50], statements=statements,
+        project_list = project_choices()
+        in_project = {}
+        if ids and project_list:
+            for row in sql(f"SELECT entry, project FROM project_item WHERE entry IN ({','.join('?' * len(ids))})", ids):
+                in_project[row["entry"]] = row["project"]
+        return show("account.html", project_list=project_list, in_project=in_project, links=links, can_apply=can_apply, search=search, matches=matches, account=account, entries=entries[:50], statements=statements,
                     logs=logs, page=page, more=len(entries) > 50, categories=CATEGORIES,
                     current=current, bank=bank_view(account, current), pending=pending,
                     in_use=account_in_use(account_id), kinds=KINDS, card_colors=CARD_COLORS, card_networks=CARD_NETWORKS, review=review, review_terms=review_terms, pdfs=pdfs, debts=DEBTS, kept=kept)
@@ -1235,6 +1240,23 @@ def create_app(config=None):
                        (category, entry_id, account_id)).rowcount:
                 abort(404)
             audit("Category changed", category, account_id)
+
+        return mutation(save, "account_page", account_id=account_id, page=request.args.get("page", 1, type=int))
+
+    @app.post("/accounts/<account_id>/entry/<entry_id>/project")
+    def entry_project(account_id, entry_id):
+        def save():
+            row = sql("SELECT id, memo FROM entry WHERE account=? AND id=?", (account_id, entry_id)).fetchone()
+            if not row:
+                abort(404)
+            chosen = request.form.get("project", "")
+            if chosen:
+                project = get_project(chosen)
+                sql("""INSERT INTO project_item VALUES (?, ?) ON CONFLICT (entry)
+                       DO UPDATE SET project=excluded.project""", (entry_id, chosen))
+                audit("Project updated", f"{project['name']} · {row['memo'][:60]}", account_id)
+            elif sql("DELETE FROM project_item WHERE entry=?", (entry_id,)).rowcount:
+                audit("Project updated", f"Removed · {row['memo'][:60]}", account_id)
 
         return mutation(save, "account_page", account_id=account_id, page=request.args.get("page", 1, type=int))
 
@@ -1736,6 +1758,11 @@ def create_app(config=None):
     PROJECT_KINDS = {"improvement": "Improvement (may add value)", "repair": "Repair or upkeep", "other": "Other household project"}
     PROJECT_STATUS = {"idea": "Idea", "planned": "Planned", "active": "In progress", "done": "Done"}
 
+    def project_choices():
+        """Projects to tag transactions with: unfinished first, then finished ones."""
+        rows = [dict(r) for r in sql("SELECT id, name, status FROM project")]
+        return sorted(rows, key=lambda p: (p["status"] == "done", p["name"].casefold()))
+
     def get_project(project_id):
         return sql("SELECT * FROM project WHERE id=?", (project_id,)).fetchone() or abort(404)
 
@@ -1802,19 +1829,29 @@ def create_app(config=None):
     def project_page(project_id):
         project = project_view(get_project(project_id))
         taken = {row["entry"] for row in sql("SELECT entry FROM project_item")}
-        since = (date.today() - timedelta(days=365)).isoformat()
-        candidates = [dict(row) for row in sql(
-            """SELECT entry.id, entry.posted, entry.memo, entry.amount, entry.category, account.name AS account_name
-               FROM entry JOIN account ON account.id=entry.account
-               LEFT JOIN excluded_entry ON entry.id=excluded_entry.entry
-               WHERE excluded_entry.entry IS NULL AND entry.amount<0 AND entry.posted>=?
-               ORDER BY entry.posted DESC LIMIT 400""", (since,))
-            if row["id"] not in taken and row["category"] not in NON_SPENDING]
-        # Home improvement and shopping purchases first: they're most likely to belong to a project.
-        candidates.sort(key=lambda c: c["category"] not in ("Home improvement", "Shopping"))  # stable: newest first within
+        search = request.args.get("q", "").strip()[:60]
+        pick = """SELECT entry.id, entry.posted, entry.memo, entry.amount, entry.category, entry.account,
+                         account.name AS account_name
+                  FROM entry JOIN account ON account.id=entry.account
+                  LEFT JOIN excluded_entry ON entry.id=excluded_entry.entry
+                  WHERE excluded_entry.entry IS NULL"""
+        if search:
+            # Everything matching, back to the start of the history, refunds included so returns can count.
+            names = merchant_names()
+            candidates = [dict(row) for row in sql(pick + " ORDER BY entry.posted DESC, entry.id")
+                          if row["id"] not in taken and row["category"] not in NON_SPENDING
+                          and matches_search(row, search, names)]
+        else:
+            since = (date.today() - timedelta(days=365)).isoformat()
+            candidates = [dict(row) for row in sql(pick + " AND entry.amount<0 AND entry.posted>=? ORDER BY entry.posted DESC LIMIT 400",
+                                                   (since,))
+                          if row["id"] not in taken and row["category"] not in NON_SPENDING]
+            # Home improvement and shopping purchases first: they're most likely to belong to a project.
+            candidates.sort(key=lambda c: c["category"] not in ("Home improvement", "Shopping"))  # stable: newest first within
         assets_list = list(sql(f"SELECT id, name, kind FROM account WHERE kind IN ({','.join('?' * len(ASSET_KINDS))}) ORDER BY name",
                                ASSET_KINDS))
-        return show("project.html", project=project, candidates=candidates[:80], kinds=PROJECT_KINDS,
+        return show("project.html", project=project, candidates=candidates[:200 if search else 80], found=len(candidates),
+                    search=search, kinds=PROJECT_KINDS,
                     statuses=PROJECT_STATUS, assets=assets_list, can_advise=bool(search_config() and text_service()))
 
     def project_place(project):
@@ -1833,7 +1870,7 @@ def create_app(config=None):
             if action == "add":
                 added = 0
                 for entry_id in request.form.getlist("entry")[:200]:
-                    if sql("SELECT 1 FROM entry WHERE id=? AND amount<0", (entry_id,)).fetchone():
+                    if sql("SELECT 1 FROM entry WHERE id=?", (entry_id,)).fetchone():
                         added += sql("INSERT INTO project_item VALUES (?, ?) ON CONFLICT (entry) DO NOTHING",
                                      (entry_id, project_id)).rowcount
                 if not added:
@@ -4283,7 +4320,7 @@ def create_app(config=None):
                     raise ValueError("Tick the purchases paid with this money.")
                 added = 0
                 for entry_id in ids:
-                    if sql("SELECT 1 FROM entry WHERE id=? AND amount<0", (entry_id,)).fetchone():
+                    if sql("SELECT 1 FROM entry WHERE id=?", (entry_id,)).fetchone():
                         added += sql("INSERT INTO fund_item VALUES (?, ?, 'spend') ON CONFLICT (entry) DO NOTHING",
                                      (entry_id, fund_id)).rowcount
                 audit("Fund updated", f"{fund['name']} · {added} purchases")
