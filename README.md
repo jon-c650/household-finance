@@ -71,7 +71,7 @@ Passwords use salted PBKDF2. Every sign-in requires a TOTP authenticator code. E
 5. Schedule a daily sync from the VM account that manages Docker with `crontab -e` (the VM clock is UTC, so this is 5 AM Pacific, 6 AM in summer). It does the same as **Sync now** for every connection and logs to `backups/sync.log`; a failed sync also shows up in the Inbox.
 
    ```bash
-   0 13 * * * /opt/stacks/household-finance/scripts/daily-sync.sh >> /opt/stacks/household-finance/backups/sync.log 2>&1
+   0 17 * * * /opt/stacks/household-finance/scripts/daily-sync.sh >> /opt/stacks/household-finance/backups/sync.log 2>&1
    ```
 
 The Banks page shows each linked account's type and owner, and **Save links and sync** applies changes to them. If the same card arrives through two institutions (for example an Amazon card that also appears under Synchrony), the page flags both copies; set one to **Don't sync**. An account that was created by mistake and has no transactions, bills or goals can be deleted with the **Delete account** button at the top of its page. Unlinked accounts the bank stops reporting (for example after removing them on SimpleFIN) drop off the Banks page on the next sync.
