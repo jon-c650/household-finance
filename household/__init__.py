@@ -3153,9 +3153,30 @@ def create_app(config=None):
         fixed_items.sort(key=lambda item: -item[1])
         fixed_default = sum(v for _, v in fixed_items)
         avg_spending = spending // months
+        # Where cutting back is possible: spending outside essentials (and outside money the app can't
+        # see the use of), per category, with the merchants most of it goes to.
+        names, flexible = merchant_names(), {}
+        for row in activity_rows(start, end):
+            weight = share(row["owner"]) if row["account"] else (1 if who is None or row["owner"] == who else 0)
+            if not weight or not is_spending(row) or row["category"] in ESSENTIAL or row["category"] in (OUTSIDE, "Uncategorized"):
+                continue
+            item = flexible.setdefault(row["category"], dict(category=row["category"], total=0, merchants={}))
+            amount = -row["amount"] * weight
+            item["total"] += amount
+            merchant = names.get(row["memo"]) or merchant_key(row["memo"])
+            item["merchants"][merchant] = item["merchants"].get(merchant, 0) + amount
+        ways = []
+        for item in flexible.values():
+            monthly = int(item["total"] // months)
+            if monthly < 2000:  # under $20 a month isn't worth a line
+                continue
+            top = sorted(item["merchants"].items(), key=lambda kv: -kv[1])[:2]
+            ways.append(dict(category=item["category"], monthly=monthly,
+                             merchants=[(m, int(v // months)) for m, v in top if v > 0]))
+        ways.sort(key=lambda w: -w["monthly"])
         return dict(start=rows[0]["first"] if rows else start, end=end, months=totals["months"], income=income // months,
                     spending=avg_spending, fixed_items=fixed_items, fixed=fixed_default,
-                    variable=max(0, avg_spending - fixed_default), unsorted=unsorted)
+                    variable=max(0, avg_spending - fixed_default), unsorted=unsorted, ways=ways[:8])
 
     @app.get("/savings/plan")
     def savings_plan_page():
@@ -3185,7 +3206,18 @@ def create_app(config=None):
         buffer_pct = int(buffer_pct) if buffer_pct in ("0", "5", "10", "15") else 5
         cut_pct = args.get("cut", "0")
         cut_pct = int(cut_pct) if cut_pct in ("0", "5", "10", "15", "20", "25") else 0
-        plan = savings_plan(income, fixed, variable, buffer_pct, cut_pct)
+        # Cutting back on particular categories ("Dining: half"), chosen in Ways to save.
+        cuts = {}
+        for raw in args.getlist("trim"):
+            category, _, pct = raw.partition(":")
+            if pct in ("25", "50", "100") and any(w["category"] == category for w in inputs["ways"]):
+                cuts[category] = int(pct)
+        ways = [dict(w, cut=cuts.get(w["category"], 0), options=[(p, w["monthly"] * p // 100) for p in (25, 50, 100)])
+                for w in inputs["ways"]]
+        category_cut = min(variable, sum(w["monthly"] * w["cut"] // 100 for w in ways))
+        plan = savings_plan(income, fixed, variable - category_cut, buffer_pct, cut_pct)
+        plan["category_cut"], plan["variable_before"] = category_cut, variable
+        plan["cut_names"] = [w["category"] for w in ways if w["cut"]]
         goals = goals_with_progress()
         open_goals = [g for g in goals if not g["done"]]
         allocation, unassigned = allocate(open_goals, plan["safe"])
@@ -3205,7 +3237,7 @@ def create_app(config=None):
             for slot, name in people.items() for p in [plan_inputs(lookback, slot)]]
         top = max(plan["income"], plan["fixed"] + plan["variable"] + plan["buffer"], 1)
         return show("savings_plan.html", plan=plan, lookback=lookback, start=inputs["start"],
-                    end=end, months=inputs["months"], who=who, people=people, each=each,
+                    end=end, months=inputs["months"], who=who, people=people, each=each, ways=ways, cuts=cuts,
                     joint_savings=bool(savings_accounts(0)),
                     avg_income=avg_income, avg_spending=avg_spending, fixed_items=fixed_items[:12],
                     fixed_default=fixed_default, variable_default=variable_default, income_set=income_set,

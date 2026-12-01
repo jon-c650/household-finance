@@ -762,3 +762,15 @@ form[data-autosave] select { min-width: 10.5rem; }
 .transfer-row .memo-sample { display: block; font-size: .78rem; margin-top: .15rem; overflow-wrap: anywhere; }
 .transfer-choice { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: .45rem; }
 .transfer-choice form { display: inline-flex; gap: .3rem; }
+
+/* Savings planner: ways to save */
+.ways-list { display: grid; gap: .5rem; margin: .4rem 0 .9rem; }
+.way-row { display: grid; grid-template-columns: minmax(12rem, 1.2fr) 2fr auto; gap: .9rem; align-items: center; padding: .7rem .85rem; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.way-row.chosen { border-color: var(--good-ink, #1f6b3a); background: var(--good-tint); }
+.way-name { display: flex; flex-direction: column; gap: .15rem; }
+.way-name .amount { font-size: 1.05rem; }
+.way-options { display: grid; grid-template-columns: repeat(3, 1fr); gap: .5rem; }
+.way-option { display: flex; flex-direction: column; }
+.way-option small { font-size: .76rem; }
+.way-pick select { min-width: 9rem; }
+@media (max-width: 900px) { .way-row { grid-template-columns: 1fr; } }

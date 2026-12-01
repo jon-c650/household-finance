@@ -828,6 +828,23 @@ class SavingsPageTest(PlanningBase):
         self.assertIn("$5,000.00", sam_plan)  # 2000 own + 3000 joint
         self.assertIn('name="who" value="2"', sam_plan)  # recalculating keeps the person
 
+        # Ways to save: flexible categories with what cutting back would add.
+        self.importing([(months_ago(n, 9), "DD *DOORDASH CHIPO", "-300.00") for n in (3, 2, 1)])
+        plan = self.get(self.alex, "/savings/plan?months=3").data.decode()
+        self.assertIn("Ways to save", plan)
+        self.assertIn("Mostly DoorDash ($300.00)", plan)
+        self.assertIn("+$150.00", plan)  # half as much
+        self.assertIn("$3,600.00 a year", plan)  # stopping
+        before = re.search(r'Available to save</strong></span><strong class="amount[^"]*">([^<]+)<', plan).group(1)
+        cut = self.get(self.alex, "/savings/plan?months=3&trim=Dining:50&trim=").data.decode()
+        after = re.search(r'Available to save</strong></span><strong class="amount[^"]*">([^<]+)<', cut).group(1)
+        money_value = lambda text: float(text.replace("$", "").replace(",", "").replace("−", "-"))
+        self.assertAlmostEqual(money_value(after) - money_value(before), 150.0)
+        self.assertIn("Cutting back", cut)
+        self.assertIn('value="Dining:50" selected', cut)
+        groceries_section = plan.split('id="ways"')[1].split("</section>")[0]
+        self.assertNotIn("Groceries", groceries_section)  # essentials aren't offered
+
 
 class AdminBase(HouseholdCase):
     def next_code(self, username):

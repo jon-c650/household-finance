@@ -26,7 +26,7 @@
     <p class="eyebrow">{{ 'You' if not who else people[who] }} can comfortably save</p>
     <p class="plan-figure {{ 'negative' if plan.available < 0 }}">{{ plan.safe|money }}<span> a month</span></p>
     {% if plan.available < 0 %}<p class="negative">{{ icon('alert') }} Planned spending is {{ (-plan.available)|money }} a month more than income. Lower everyday spending or fixed costs to start saving.</p>
-    {% else %}<p class="muted">That's {{ '%.0f'|format(plan.rate * 100) }}% of income, about {{ (plan.safe * 12)|money }} a year{% if plan.cut %}, including {{ plan.cut|money }} a month from trimming everyday spending{% endif %}.</p>{% endif %}
+    {% else %}<p class="muted">That's {{ '%.0f'|format(plan.rate * 100) }}% of income, about {{ (plan.safe * 12)|money }} a year{% if plan.cut %}, including {{ plan.cut|money }} a month from trimming everyday spending{% endif %}{% if plan.category_cut %}, with {{ plan.category_cut|money }} a month from cutting back on {{ plan.cut_names|join(', ') }}{% endif %}.</p>{% endif %}
   </div>
   <div class="plan-compare">
     <div><small>Actually added to savings</small><strong class="amount {{ 'negative' if actual < 0 }}">{{ actual|money }}<span class="muted"> /mo</span></strong></div>
@@ -62,15 +62,38 @@
     <div class="list-row"><span><strong>Income</strong><small>{{ 'Your figure' if income_set else 'Average of the last ' ~ months ~ ' month' ~ ('s' if months != 1) }}</small></span><strong class="amount inflow-text">{{ plan.income|money }}</strong></div>
     <div class="list-row"><span><span class="swatch p-fixed"></span> <strong>Fixed bills and subscriptions</strong><small>{{ 'Your figure' if fixed_set else 'Your bills plus recurring charges found automatically' }}</small></span><strong class="amount">−{{ plan.fixed|money }}</strong></div>
     <div class="list-row"><span><span class="swatch p-var"></span> <strong>Everyday spending</strong><small>{{ 'Your figure' if variable_set else 'Average spending minus fixed bills' }}{% if plan.cut %} · trimmed {{ cut_pct }}% (−{{ plan.cut|money }}){% endif %}</small></span><strong class="amount">−{{ plan.variable|money }}</strong></div>
+    {% if plan.category_cut %}<div class="list-row"><span><span class="swatch flow-in"></span> <strong>Cutting back</strong><small>{{ plan.cut_names|join(', ') }}, from Ways to save below</small></span><strong class="amount inflow-text">+{{ plan.category_cut|money }}</strong></div>{% endif %}
     <div class="list-row"><span><span class="swatch p-buffer"></span> <strong>Cushion for irregular costs</strong><small>{{ buffer_pct }}% of income for car repairs, gifts, medical bills</small></span><strong class="amount">−{{ plan.buffer|money }}</strong></div>
     <div class="list-row total-line"><span><span class="swatch flow-in"></span> <strong>Available to save</strong></span><strong class="amount {{ 'negative' if plan.available < 0 }}">{{ plan.available|money }}</strong></div>
   </div>
 </section>
 
+{% if ways %}
+<section class="panel" id="ways">
+  <div class="section-head"><h2>Ways to save</h2><small>{{ 'Your' if not who else people[who] ~ "'s" }} spending outside the essentials, a month on average</small></div>
+  <p class="muted small-note">Pick a cut to see it in the plan above. Housing, groceries, utilities, insurance, health and other essentials aren't listed.</p>
+  <div class="ways-list">
+  {% for w in ways %}
+    <div class="way-row {{ 'chosen' if w.cut }}">
+      <div class="way-name"><span class="cat c{{ w.category|cat }}">{{ w.category }}</span>
+        <strong class="amount">{{ w.monthly|money }}<span class="muted"> /mo</span></strong>
+        {% if w.merchants %}<small class="muted">Mostly {% for m, v in w.merchants %}{{ m }} ({{ v|money }}){{ ', ' if not loop.last }}{% endfor %}</small>{% endif %}</div>
+      <div class="way-options">
+        {% for pct, saved in w.options %}<span class="way-option"><small>{{ {25: 'A quarter less', 50: 'Half as much', 100: 'Stop'}[pct] }}</small><strong class="amount inflow-text">+{{ saved|money }}</strong><small class="muted">{{ (saved * 12)|money }} a year</small></span>{% endfor %}
+      </div>
+      <label class="way-pick"><span class="sr-only">Cut back on {{ w.category }}</span>
+        <select name="trim" form="plan-form"><option value="">No change</option>{% for pct, saved in w.options %}<option value="{{ w.category }}:{{ pct }}" {% if w.cut == pct %}selected{% endif %}>{{ {25: 'Cut a quarter', 50: 'Cut in half', 100: 'Stop'}[pct] }}</option>{% endfor %}</select></label>
+    </div>
+  {% endfor %}
+  </div>
+  <div class="inline wrap"><button class="primary" form="plan-form">Apply to the plan</button>{% if cuts %}<a href="{{ url_for('savings_plan_page', months=lookback, who=who, buffer=buffer_pct, cut=cut_pct) }}">Clear cuts</a>{% endif %}</div>
+</section>
+{% endif %}
+
 <section class="panel">
   <h2>Adjust the plan</h2>
   <p class="muted small-note">Leave a field blank to use your actual numbers. Try trimming everyday spending to see what it adds.</p>
-  <form class="form-grid" method="get" action="{{ url_for('savings_plan_page') }}">
+  <form class="form-grid" id="plan-form" method="get" action="{{ url_for('savings_plan_page') }}">
     <input type="hidden" name="months" value="{{ lookback }}">{% if who %}<input type="hidden" name="who" value="{{ who }}">{% endif %}
     <label>Monthly income ($)<input name="income" inputmode="decimal" placeholder="{{ '%.2f'|format(avg_income / 100) }}" value="{{ '%.2f'|format(plan.income / 100) if income_set else '' }}"></label>
     <label>Fixed bills ($)<input name="fixed" inputmode="decimal" placeholder="{{ '%.2f'|format(fixed_default / 100) }}" value="{{ '%.2f'|format(plan.fixed / 100) if fixed_set else '' }}"></label>
