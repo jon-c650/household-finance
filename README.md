@@ -68,7 +68,7 @@ Passwords use salted PBKDF2. Every sign-in requires a TOTP authenticator code. E
 2. In SimpleFIN choose **New app connection** and copy the setup token.
 3. In Household Finance open **Banks**, paste the token and choose **Connect**. The token is exchanged once for an access key that is stored encrypted with `MFA_KEY`.
 4. For each bank account pick an existing ledger account or **Create a new account** (choose its type and owner), pick how much history to import, and choose **Save links and sync**. New accounts get an opening balance calculated so the ledger matches the bank's current balance.
-5. Schedule a daily sync from the VM account that manages Docker with `crontab -e` (the VM clock is UTC, so this is 5 AM Pacific, 6 AM in summer). It does the same as **Sync now** for every connection and logs to `backups/sync.log`; a failed sync also shows up in the Inbox.
+5. Schedule a daily sync from the VM account that manages Docker with `crontab -e` (the VM clock is UTC, so this is 9 AM Pacific, 10 AM in summer; SimpleFIN refreshes from the banks about once a day, so syncing after its refresh gets the newest data). It does the same as **Sync now** for every connection and logs to `backups/sync.log`; a failed sync also shows up in the Inbox.
 
    ```bash
    0 17 * * * /opt/stacks/household-finance/scripts/daily-sync.sh >> /opt/stacks/household-finance/backups/sync.log 2>&1
