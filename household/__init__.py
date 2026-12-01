@@ -352,7 +352,7 @@ def create_app(config=None):
     def balance(account, ending):
         delta = sql("SELECT COALESCE(SUM(amount),0) AS total FROM entry LEFT JOIN excluded_entry ON entry.id=excluded_entry.entry WHERE account=? AND posted<=? AND excluded_entry.entry IS NULL",
                     (account["id"], ending)).fetchone()["total"]
-        return account["opening"] + delta
+        return int(account["opening"] + delta)  # PostgreSQL sums BIGINT as numeric (Decimal)
 
     def bank_view(account, current):
         """What the bank last said beyond posted transactions: its available balance (for cash
@@ -3079,11 +3079,11 @@ def create_app(config=None):
         if not accounts:
             return 0
         marks = ",".join("?" * len(accounts))
-        return sql(f"""SELECT COALESCE(SUM(entry.amount),0) AS total FROM entry
+        return int(sql(f"""SELECT COALESCE(SUM(entry.amount),0) AS total FROM entry
                        LEFT JOIN excluded_entry ON entry.id=excluded_entry.entry
                        WHERE excluded_entry.entry IS NULL AND entry.account IN ({marks})
                        AND entry.posted BETWEEN ? AND ?""",
-                   (*[a["id"] for a in accounts], start, end)).fetchone()["total"]
+                   (*[a["id"] for a in accounts], start, end)).fetchone()["total"])
 
     def full_months(count):
         """The last ``count`` complete calendar months, as (start, end) ISO dates."""

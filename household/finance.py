@@ -391,6 +391,7 @@ def donut(items, gap=0.7):
 
 def columns(points, width=640, height=200, pad_left=56, pad_bottom=28, pad_top=12):
     """Lay out a single-series column chart: [(label, value)] -> bars, ticks, geometry."""
+    points = [(label, int(value)) for label, value in points]
     top = max((value for _, value in points), default=0)
     if top <= 0:
         return None

@@ -846,6 +846,17 @@ class SavingsPageTest(PlanningBase):
         self.assertNotIn("Groceries", groceries_section)  # essentials aren't offered
 
 
+class SavingsChartTest(PlanningBase):
+    def test_savings_trend_with_an_uneven_scale(self):
+        # $15,000 puts the chart's scale step at a fraction; PostgreSQL sums come back as Decimal.
+        self.post(self.alex, "/accounts", name="My Savings", owner="1", kind="Savings",
+                  institution="Other", opened=months_ago(6, 1), opening="15000")
+        for view in ("all", "mine"):
+            response = self.get(self.alex, f"/savings?view={view}")
+            self.assertEqual(response.status_code, 200)
+            self.assertIn(b"$15,000.00", response.data)
+
+
 class PartialMonthTest(PlanningBase):
     def test_a_month_the_history_starts_partway_through_is_left_out(self):
         # The bank feed starts near the end of a month: that month's few days aren't a month of spending.
