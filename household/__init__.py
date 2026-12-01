@@ -1032,8 +1032,16 @@ def create_app(config=None):
     def account_page(account_id):
         account = attach_card_styles([dict(get_account(account_id))])[0]
         page = max(1, min(100000, request.args.get("page", 1, type=int)))
-        entries = list(sql("SELECT entry.*, excluded_entry.entry AS excluded FROM entry LEFT JOIN excluded_entry ON entry.id=excluded_entry.entry WHERE account=? ORDER BY posted DESC,id LIMIT 51 OFFSET ?",
-                           (account_id, (page - 1) * 50)))
+        search = request.args.get("q", "").strip()[:60]
+        query = "SELECT entry.*, excluded_entry.entry AS excluded FROM entry LEFT JOIN excluded_entry ON entry.id=excluded_entry.entry WHERE account=? ORDER BY posted DESC,id"
+        matches = None
+        if search:  # searches the account's whole history, then pages through what matched
+            names = merchant_names()
+            found = [e for e in sql(query, (account_id,)) if matches_search(e, search, names)]
+            matches = len(found)
+            entries = found[(page - 1) * 50:page * 50 + 1]
+        else:
+            entries = list(sql(query + " LIMIT 51 OFFSET ?", (account_id, (page - 1) * 50)))
         statements = [dict(row) for row in sql("SELECT * FROM statement WHERE account=? ORDER BY ending DESC LIMIT 24",
                                                (account_id,))]
         for row in statements:
@@ -1065,7 +1073,7 @@ def create_app(config=None):
                         links[row[key]] = dict(row, role=key)
         # Payments can only be applied after a loan's opening balance, so older transfers get no link.
         can_apply = min((l["opened"] for l in hand_loans(exclude=account_id)), default=None)
-        return show("account.html", links=links, can_apply=can_apply, account=account, entries=entries[:50], statements=statements,
+        return show("account.html", links=links, can_apply=can_apply, search=search, matches=matches, account=account, entries=entries[:50], statements=statements,
                     logs=logs, page=page, more=len(entries) > 50, categories=CATEGORIES,
                     current=current, bank=bank_view(account, current), pending=pending,
                     in_use=account_in_use(account_id), kinds=KINDS, card_colors=CARD_COLORS, card_networks=CARD_NETWORKS, review=review, review_terms=review_terms, pdfs=pdfs, debts=DEBTS, kept=kept)
@@ -2247,6 +2255,11 @@ def create_app(config=None):
                 start, end = earliest or date.today().isoformat(), date.today().isoformat()
             elif preset:
                 start, end = preset_range(preset)
+            elif args.get("q", "").strip() and not args.get("start") and not args.get("end"):
+                # The quick search looks through everything, not just this month.
+                earliest = sql("""SELECT MIN(d) AS d FROM (SELECT MIN(posted) AS d FROM entry
+                                  UNION ALL SELECT MIN(purchased) AS d FROM receipt) dates""").fetchone()["d"]
+                start, end = earliest or date.today().isoformat(), date.today().isoformat()
             else:
                 default_start, default_end = preset_range("month")
                 start = day(args.get("start") or default_start)
@@ -2270,7 +2283,7 @@ def create_app(config=None):
         search = args.get("q", "").strip()[:60]
         if search:
             names = merchant_names()
-            rows = [r for r in rows if matches_merchant(r, search, names)]
+            rows = [r for r in rows if matches_search(r, search, names)]
         # Uncategorized money coming in is far more likely a payment or deposit than a refund.
         spend_rows = [r for r in rows if is_spending(r)]
         spending = -sum(r["amount"] for r in spend_rows)
@@ -3606,6 +3619,21 @@ def create_app(config=None):
             return True
         squashed = re.sub(r"[^a-z0-9]", "", needle)
         return bool(squashed) and squashed in re.sub(r"[^a-z0-9]", "", haystack)
+
+    _AMOUNT_QUERY = re.compile(r"^-?\s*\$?\s*-?\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(\.[0-9]{1,2})?$")
+
+    def matches_search(row, needle, names):
+        """A description or merchant match, or an amount: "45.12" finds $45.12 in or out, and
+        "45" or "$45" finds anything from $45.00 to $45.99."""
+        found = _AMOUNT_QUERY.match(needle.strip())
+        if found:
+            whole = int(found.group(1).replace(",", ""))
+            if found.group(2):
+                if abs(row["amount"]) == whole * 100 + int(found.group(2)[1:].ljust(2, "0")):
+                    return True
+            elif abs(row["amount"]) // 100 == whole:
+                return True
+        return matches_merchant(row, needle, names)
 
     def fmt_period(start, end):
         a, b = date.fromisoformat(start), date.fromisoformat(end)

@@ -1669,6 +1669,29 @@ class DebtPageTest(AdminBase):
                       opened=D(30), opening=opening)
             self.ids[name] = self.app_rows("SELECT id FROM account WHERE name=?", (name,))[0]["id"]
 
+    def test_transaction_search_by_description_and_amount(self):
+        self.post(self.alex, "/accounts", name="Checking", owner="0", kind="Checking", institution="Wells Fargo",
+                  opened=D(90), opening="5000.00")
+        checking = self.app_rows("SELECT id FROM account WHERE name='Checking'")[0]["id"]
+        for posted, memo, amount, category in ((D(50), "COSTCO WHSE #123", "-145.12", "Groceries"),
+                                               (D(2), "SHELL OIL 5544", "-45.80", "Gas & fuel"),
+                                               (D(1), "ACME PAYROLL", "2100.00", "Income")):
+            self.post(self.alex, f"/accounts/{checking}/entry", posted=posted, memo=memo, amount=amount, category=category)
+        page = self.get(self.alex, f"/accounts/{checking}?q=costco").data.decode()
+        self.assertIn("COSTCO WHSE", page)
+        self.assertNotIn("SHELL OIL", page)
+        self.assertIn("1 match<", page)
+        self.assertIn("SHELL OIL", self.get(self.alex, f"/accounts/{checking}?q=45.80").data.decode())
+        page = self.get(self.alex, f"/accounts/{checking}?q=$145").data.decode()  # whole dollars match any cents
+        self.assertIn("COSTCO WHSE", page)
+        self.assertNotIn("SHELL OIL", page)
+        self.assertIn("ACME PAYROLL", self.get(self.alex, f"/accounts/{checking}?q=2,100.00").data.decode())
+        self.assertIn("No transactions in this account match", self.get(self.alex, f"/accounts/{checking}?q=zzz").data.decode())
+        # Reports: the quick search covers all time; the filters keep their date range.
+        self.assertIn("COSTCO WHSE", self.get(self.alex, "/reports?q=costco").data.decode())
+        self.assertNotIn("COSTCO WHSE", self.get(self.alex, f"/reports?q=costco&start={D(10)}&end={D(0)}").data.decode())
+        self.assertIn("COSTCO WHSE", self.get(self.alex, "/reports?q=145.12").data.decode())
+
     def test_apply_checking_payment_to_hand_tracked_loan(self):
         self.post(self.alex, "/accounts", name="Checking", owner="0", kind="Checking", institution="Wells Fargo",
                   opened=D(60), opening="5000.00")

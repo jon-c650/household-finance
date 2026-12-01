@@ -727,3 +727,9 @@ form[data-autosave] select { min-width: 10.5rem; }
 .apply-panel .check { align-items: flex-start; }
 .apply-panel .check input { width: auto; margin-top: .2rem; }
 .link-note a { font-weight: 500; }
+
+/* Transaction search (Reports and each account) */
+.search-bar { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin: .4rem 0 .9rem; }
+.search-bar input[type="search"] { flex: 1 1 16rem; min-width: 0; }
+.search-bar button { display: inline-flex; align-items: center; gap: .35rem; white-space: nowrap; }
+.search-bar button svg { width: 16px; height: 16px; }

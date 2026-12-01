@@ -19,13 +19,19 @@
       {% endfor %}
     </nav>
   </div>
+  <form class="search-bar" method="get" action="{{ url_for('reports') }}" role="search">
+    <input type="hidden" name="view" value="{{ scope }}">
+    <label class="sr-only" for="report-search">Search all transactions</label>
+    <input id="report-search" type="search" name="q" value="{{ search }}" maxlength="60" placeholder="Find a transaction: description or amount, like Costco or 45.12">
+    <button class="primary">{{ icon('search') }} Search all time</button>{% if search %}<a href="{{ url_for('reports', view=scope) }}">Clear</a>{% endif %}
+  </form>
   <details class="filter-details" {% if chosen|length != 1 and not search %}open{% endif %}><summary>Dates, account, grouping and categories</summary>
   <form class="form-grid" method="get" action="{{ url_for('reports') }}">
     <input type="hidden" name="view" value="{{ scope }}">
     <label>From<input type="date" name="start" value="{{ start }}" required></label>
     <label>To<input type="date" name="end" value="{{ end }}" required></label>
     <label>Account<select name="account"><option value="">All accounts and receipts</option>{% for a in accounts %}<option value="{{ a.id }}" {% if a.id == account %}selected{% endif %}>{{ a.name }}</option>{% endfor %}</select></label>
-    <label>Description contains<input name="q" value="{{ search }}" maxlength="60" placeholder="Costco"></label>
+    <label>Description or amount<input name="q" value="{{ search }}" maxlength="60" placeholder="Costco"></label>
     <label>Group by<select name="group">{% for key, text in [('category','Category'),('month','Month'),('merchant','Merchant'),('account','Account')] %}<option value="{{ key }}" {% if key == group %}selected{% endif %}>{{ text }}</option>{% endfor %}</select></label>
     <fieldset class="wide categories">
       <legend>Categories <small>· none selected means all</small></legend>

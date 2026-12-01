@@ -83,8 +83,13 @@
   </table></div>
 </section>
 {% endif %}
-<section class="panel">
-  <h2>Transactions</h2>
+<section class="panel" id="transactions">
+  <div class="section-head"><h2>Transactions</h2>{% if search %}<small>{{ matches }} match{{ 'es' if matches != 1 }}</small>{% endif %}</div>
+  <form class="search-bar" method="get" action="{{ url_for('account_page', account_id=account.id) }}#transactions" role="search">
+    <label class="sr-only" for="account-search">Search this account's transactions</label>
+    <input id="account-search" type="search" name="q" value="{{ search }}" maxlength="60" placeholder="Search by description or amount, like Costco or 45.12">
+    <button class="primary">{{ icon('search') }} Search</button>{% if search %}<a href="{{ url_for('account_page', account_id=account.id) }}#transactions">Clear</a>{% endif %}
+  </form>
   {% if entries %}
   <div class="table-scroll"><table><thead><tr><th>Date</th><th>Description</th><th class="end">Amount</th><th>Category</th><th>Ledger status</th></tr></thead>
     <tbody>{% for entry in entries %}<tr>
@@ -105,7 +110,8 @@
       </form></td>
     </tr>{% endfor %}</tbody>
   </table></div>
-  {{ pagination('account_page', page, more, {'account_id': account.id}) }}
+  {{ pagination('account_page', page, more, {'account_id': account.id, 'q': search or None}) }}
+  {% elif search %}<p class="muted">No transactions in this account match “{{ search }}”.</p>
   {% else %}<p class="muted">Import a CSV or add a transaction to start the ledger.</p>{% endif %}
 </section>
 <section class="panel" id="reconcile">
