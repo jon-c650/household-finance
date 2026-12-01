@@ -2264,7 +2264,40 @@ def create_app(config=None):
         return redirect(url_for("receipts"))
 
     # ------------------------------------------------------------------ reports
-    @app.get("/reports")
+    def report_csv(rows):
+        out = io.StringIO()
+        writer = csv.writer(out)
+        writer.writerow(["Date", "Description", "Category", "Account", "Owner", "Amount", "Source", "Has receipt"])
+        owners = owner_labels()
+        for row in rows:
+            writer.writerow([row["posted"], row["memo"], row["category"], row["account_name"],
+                             owners.get(row["owner"], ""), f"{Decimal(row['amount']) / 100:.2f}",
+                             row["source"], "yes" if row["receipt"] else ""])
+        return out.getvalue()
+
+    def report_title(start, end, chosen, account, search, include_funds):
+        """What a report covers, in words, for the printout and the email."""
+        parts = []
+        scope = requested_scope()
+        if scope != "all":
+            parts.append(owner_labels().get(g.user["slot"] if scope == "mine" else 3 - g.user["slot"], "") + "'s accounts")
+        if account:
+            parts.append(get_account(account)["name"])
+        if chosen:
+            parts.append(", ".join(chosen))
+        if search:
+            parts.append(f"matching “{search}”")
+        if include_funds:
+            parts.append("including money from funds")
+        return fmt_period(start, end), parts
+
+    def report_recipients():
+        """Household members with an email address saved under My account."""
+        return list(sql("""SELECT app_user.id, app_user.name, mail_preference.email FROM app_user
+                           JOIN mail_preference ON mail_preference.user_id=app_user.id
+                           WHERE app_user.active=1 AND mail_preference.email<>'' ORDER BY app_user.name"""))
+
+    @app.route("/reports", methods=["GET", "POST"])
     def reports():
         args = request.args
         preset = args.get("preset", "")
@@ -2320,16 +2353,8 @@ def create_app(config=None):
             bucket["total"] -= row["amount"]
             bucket["count"] += 1
         ordered = sorted(groups.values(), key=(lambda b: b["name"]) if group == "month" else (lambda b: -b["total"]))
-        if args.get("format") == "csv":
-            out = io.StringIO()
-            writer = csv.writer(out)
-            writer.writerow(["Date", "Description", "Category", "Account", "Owner", "Amount", "Source", "Has receipt"])
-            owners = owner_labels()
-            for row in rows:
-                writer.writerow([row["posted"], row["memo"], row["category"], row["account_name"],
-                                 owners.get(row["owner"], ""), f"{Decimal(row['amount']) / 100:.2f}",
-                                 row["source"], "yes" if row["receipt"] else ""])
-            response = app.response_class(out.getvalue(), mimetype="text/csv")
+        if args.get("format") == "csv" and request.method == "GET":
+            response = app.response_class(report_csv(rows), mimetype="text/csv")
             response.headers["Content-Disposition"] = f'attachment; filename="spending-{start}-to-{end}.csv"'
             return response
         days = (date.fromisoformat(end) - date.fromisoformat(start)).days + 1
@@ -2343,14 +2368,51 @@ def create_app(config=None):
         by_category = {}
         for row in spend_rows:
             by_category[row["category"]] = by_category.get(row["category"], 0) - row["amount"]
-        return show("reports.html", trend=columns(months) if len(months) > 1 else None, search=search,
-                    include_funds=include_funds, funds_paid=funds_paid(start, end, params[0] if params else None),
-                    chart=donut(list(by_category.items())), start=start, end=end, chosen=chosen, account=account, group=group,
-                    rows=rows[:1000], truncated=len(rows) > 1000, count=len(rows), spending=spending,
-                    income=income, groups=ordered, group_max=max((b["total"] for b in ordered), default=1) or 1,
-                    per_day=spending // days if days else 0, days=days, categories=CATEGORIES,
-                    accounts=list(sql("SELECT id,name FROM account ORDER BY name")),
-                    query=request.query_string.decode())
+        period, covers = report_title(start, end, chosen, account, search, include_funds)
+        query = "&".join(part for part in request.query_string.decode().split("&")
+                         if part and not part.startswith("format="))
+        if request.method == "POST":  # email this report, with every transaction attached as a spreadsheet
+            def send():
+                person = next((r for r in report_recipients() if r["id"] == request.form.get("to")), None)
+                if not person:
+                    raise ValueError("Choose who to send it to. People need an email address under My account.")
+                subject = f"Household Finance report: {period}"
+                body = [subject, *covers, "", f"Spent: {money(spending)}", f"Income: {money(income)}",
+                        f"Transactions: {len(rows)}", "", f"By {group}:"]
+                body += [f"  {b['name']}: {money(b['total'])}" for b in ordered[:15]]
+                body += ["", "Every transaction is in the attached spreadsheet.", app_link("/reports?" + query)]
+                try:
+                    send_mail(person["email"], subject, "\n".join(body),
+                              html=render_template("email/report.html", period=period, covers=covers, spending=spending,
+                                                   income=income, count=len(rows), group=group, groups=ordered[:15],
+                                                   more=max(0, len(ordered) - 15), name=person["name"],
+                                                   sender=g.user["name"], link=app_link, report_path="/reports?" + query),
+                              attachments=[(f"spending-{start}-to-{end}.csv", report_csv(rows).encode(), "text/csv")])
+                except mailer.MailError as exc:
+                    raise ValueError(str(exc)) from exc
+                audit("Report emailed", f"{period} to {person['name']}")
+                flash(f"Report sent to {person['name']} ({person['email']}).", "success")
+
+            try:
+                send()
+                db().commit()
+            except ValueError as exc:
+                db().rollback()
+                flash(str(exc), "error")
+            return redirect(url_for("reports") + ("?" + query if query else ""))
+        context = dict(trend=columns(months) if len(months) > 1 else None, search=search,
+                       include_funds=include_funds, funds_paid=funds_paid(start, end, params[0] if params else None),
+                       chart=donut(list(by_category.items())), start=start, end=end, chosen=chosen, account=account, group=group,
+                       rows=rows[:1000], truncated=len(rows) > 1000, count=len(rows), spending=spending,
+                       income=income, groups=ordered, group_max=max((b["total"] for b in ordered), default=1) or 1,
+                       per_day=spending // days if days else 0, days=days, categories=CATEGORIES,
+                       accounts=list(sql("SELECT id,name FROM account ORDER BY name")), query=query,
+                       period=period, covers=covers)
+        if args.get("format") == "print":
+            return show("report_print.html", printed=date.today().strftime("%b %-d, %Y"), **dict(context, rows=rows[:3000],
+                        truncated=len(rows) > 3000))
+        mail = mail_config()
+        return show("reports.html", can_email=bool(mail and mail["enabled"]), email_to=report_recipients(), **context)
 
     # ------------------------------------------------------------------ category rules
     @app.route("/rules", methods=["GET", "POST"])
@@ -4633,7 +4695,7 @@ def create_app(config=None):
         hosts = [h.strip() for h in os.environ.get("PUBLIC_HOST", "").split(",") if h.strip()]
         return f"https://{hosts[0]}{path}" if hosts else path
 
-    def send_mail(to, subject, body, html=None):
+    def send_mail(to, subject, body, html=None, attachments=()):
         """Send through the configured server. Raises mailer.MailError; records the outcome for Admin → Email."""
         config = mail_config()
         if not config or not config["enabled"]:
@@ -4641,7 +4703,7 @@ def create_app(config=None):
         password = cipher.decrypt(config["secret"].encode()).decode() if config["secret"] else ""
         now = datetime.now(timezone.utc).isoformat()
         try:
-            mailer.send(config, password, to, subject, body, html=html)
+            mailer.send(config, password, to, subject, body, html=html, attachments=attachments)
         except mailer.MailError as exc:
             sql("UPDATE mail_settings SET last_status=?, last_checked=? WHERE id=1", ("✗ " + str(exc)[:300], now))
             db().commit()

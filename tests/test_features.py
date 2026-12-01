@@ -899,6 +899,46 @@ class UserAdminTest(AdminBase):
 
 
 class EmailTest(AdminBase):
+    def test_report_print_and_email(self):
+        self.enroll(self.alex, "alex")
+        self.post(self.alex, "/accounts", name="Checking", institution="Wells Fargo", kind="Checking", owner="0",
+                  opening="1000.00", opened=D(40))
+        account = re.search(r'/accounts/([a-f0-9-]+)"', self.get(self.alex, "/accounts").data.decode()).group(1)
+        for memo, amount, category in (("SAFEWAY", "-50.00", "Groceries"), ("SHELL", "-30.00", "Gas & fuel"),
+                                       ("ACME PAYROLL", "900.00", "Income")):
+            self.post(self.alex, f"/accounts/{account}/entry", posted=D(2), memo=memo, amount=amount, category=category)
+        query = f"start={D(10)}&end={D(0)}"
+        page = self.get(self.alex, f"/reports?{query}").data.decode()
+        self.assertIn("format=print", page)
+        self.assertIn("Email isn", page)  # not set up yet
+        printed = self.get(self.alex, f"/reports?{query}&format=print").data.decode()
+        self.assertIn("Print or save as PDF", printed)
+        self.assertIn("SAFEWAY", printed)
+        self.assertIn("$80.00", printed)  # spent
+
+        self.unlock_admin(self.alex, "alex")
+        self.post(self.alex, "/admin/email", host="smtp.example.com", port="587", security="starttls",
+                  sender="finance@example.com", username="finance@example.com", password="app-pass-123456")
+        self.assertIn("Nobody has an email address", self.get(self.alex, f"/reports?{query}").data.decode())
+        self.post(self.alex, "/account/settings", action="email", email="alex@example.com", reminders="1", weekly="1")
+        user = self.app_rows("SELECT id FROM app_user WHERE username='alex'")[0]["id"]
+        with mock.patch.object(mailer, "send") as send:
+            response = self.post(self.alex, f"/reports?{query}&category=Groceries", to=user)
+            self.assertIn("category=Groceries", response.location)  # back to the same report
+            to, subject, body = send.call_args[0][2:5]
+            self.assertEqual(to, "alex@example.com")
+            self.assertIn("Household Finance report:", subject)
+            self.assertIn("Spent: $50.00", body)
+            self.assertNotIn("SHELL", body)
+            name, payload, mimetype = send.call_args.kwargs["attachments"][0]
+            self.assertEqual(mimetype, "text/csv")
+            self.assertIn(b"SAFEWAY", payload)
+            self.assertIn("Open this report", send.call_args.kwargs["html"])
+        self.assertIn("Report sent to Alex", self.get(self.alex, "/reports").data.decode())
+        with mock.patch.object(mailer, "send") as send:
+            self.post(self.alex, f"/reports?{query}", to="nobody")
+            send.assert_not_called()
+
     def test_email_settings_reminders_and_weekly_status(self):
         self.enroll(self.alex, "alex")
         self.enroll(self.sam, "sam")

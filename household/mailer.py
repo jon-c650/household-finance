@@ -24,9 +24,10 @@ def valid_address(value):
     return value if len(value) <= 254 and ADDRESS.fullmatch(value) else None
 
 
-def send(settings, password, to, subject, body, html=None):
+def send(settings, password, to, subject, body, html=None, attachments=()):
     """Send one message. ``settings`` has host, port, security, username and sender. ``body`` is the
-    plain-text version; ``html``, when given, is the designed version mail apps show by default."""
+    plain-text version; ``html``, when given, is the designed version mail apps show by default.
+    ``attachments`` lists (filename, bytes, mimetype)."""
     message = EmailMessage()
     message["From"] = formataddr(("Household Finance", settings["sender"]))
     message["To"] = to
@@ -36,6 +37,9 @@ def send(settings, password, to, subject, body, html=None):
     message.set_content(body)
     if html:
         message.add_alternative(html, subtype="html")
+    for filename, payload, mimetype in attachments:
+        maintype, subtype = mimetype.split("/", 1)
+        message.add_attachment(payload, maintype=maintype, subtype=subtype, filename=filename)
     context = ssl.create_default_context()
     try:
         if settings["security"] == "ssl":

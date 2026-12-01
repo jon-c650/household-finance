@@ -1,0 +1,31 @@
+{% extends "email/base.html" %}
+{% set title = "Spending report" %}
+{% block preview %}{{ period }}: {{ spending|money }} spent, {{ income|money }} income{% endblock %}
+{% block content %}
+  <p style="font-size:15px;line-height:1.5;color:#4a5a70;margin:18px 0 6px;">Hi {{ name }}, here's the report {{ sender }} sent from Household Finance.</p>
+  <div style="font-size:20px;font-weight:800;color:#0f1b2d;margin-top:10px;">{{ period }}</div>
+  {% if covers %}<div style="color:#6b7686;font-size:13px;margin-top:2px;">{{ covers|join(' · ') }}</div>{% endif %}
+
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top:14px;"><tr>
+    <td width="50%" style="padding-right:6px;"><div style="background:#fdf0ec;border-radius:10px;padding:12px 14px;">
+      <div style="color:#9a3412;font-size:12px;font-weight:700;">Spent</div><div style="font-size:20px;font-weight:800;color:#7c2d12;">{{ spending|money }}</div></div></td>
+    <td width="50%" style="padding-left:6px;"><div style="background:#eaf6ee;border-radius:10px;padding:12px 14px;">
+      <div style="color:#1f6b3a;font-size:12px;font-weight:700;">Income</div><div style="font-size:20px;font-weight:800;color:#145c2e;">{{ income|money }}</div></div></td>
+  </tr></table>
+
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top:22px;"><tr>
+    <td style="font-size:13px;font-weight:800;letter-spacing:.05em;text-transform:uppercase;color:#4a5a70;padding-bottom:8px;border-bottom:2px solid #e3e8ef;">Spending by {{ group }}</td>
+    <td align="right" style="font-size:13px;color:#6b7686;padding-bottom:8px;border-bottom:2px solid #e3e8ef;">{{ count }} transactions</td>
+  </tr></table>
+  {% for b in groups %}
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr>
+    <td style="padding:9px 0;border-bottom:1px solid #eef1f5;font-size:15px;">{{ b.name }}<div style="color:#6b7686;font-size:12px;margin-top:2px;">{{ b.count }} transaction{{ 's' if b.count != 1 }}</div></td>
+    <td align="right" style="padding:9px 0;border-bottom:1px solid #eef1f5;font-size:15px;font-weight:700;white-space:nowrap;">{{ b.total|money }}</td>
+  </tr></table>
+  {% else %}<p style="color:#6b7686;font-size:14px;">No spending in this report.</p>{% endfor %}
+  {% if more %}<p style="color:#6b7686;font-size:13px;margin-top:8px;">And {{ more }} more. All of them are in the attachment.</p>{% endif %}
+  <p style="color:#4a5a70;font-size:14px;margin-top:16px;">Every transaction is in the attached spreadsheet, which opens in Excel, Numbers or Google Sheets.</p>
+{% endblock %}
+{% block button %}<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin-top:24px;"><tr>
+  <td style="background:#2f6fd6;border-radius:9px;"><a href="{{ link(report_path) }}" style="display:inline-block;padding:12px 22px;color:#ffffff;font-weight:700;font-size:15px;text-decoration:none;">Open this report</a></td>
+</tr></table>{% endblock %}

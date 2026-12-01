@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "forms.html" import scope_picker %}
+{% from "forms.html" import scope_picker, csrf %}
 {% from "icons.html" import icon %}
 {% from "charts.html" import donut_chart, column_chart, bar, catlink %}
 {% block title %}Reports{% endblock %}
@@ -9,7 +9,26 @@
     {% if search %}<h1>“{{ search }}”{% if chosen|length == 1 %} · {{ chosen[0] }}{% endif %}</h1>
     {% elif chosen|length == 1 %}<h1 class="category-title"><span class="swatch c{{ chosen[0]|cat }}"></span>{{ chosen[0] }}</h1>
     {% else %}<h1>Spending report</h1>{% endif %}</div>
-  {{ scope_picker('reports', scope) }}
+  <div class="report-head-tools">
+    {{ scope_picker('reports', scope) }}
+    <div class="report-share" aria-label="Download, print or email this report">
+      <a class="button-link" href="{{ url_for('reports') }}?{{ query }}{{ '&' if query else '' }}format=csv">{{ icon('upload') }} Download CSV</a>
+      <a class="button-link" href="{{ url_for('reports') }}?{{ query }}{{ '&' if query else '' }}format=print">{{ icon('receipt') }} Print or PDF</a>
+      <details class="report-email"><summary class="button-link">{{ icon('inbox') }} Email</summary>
+        <div class="report-email-box">
+        {% if not can_email %}<p class="muted small-note">Email isn't set up yet. An admin can set it up under <a href="{{ url_for('admin_email') }}">Admin → Email</a>.</p>
+        {% elif not email_to %}<p class="muted small-note">Nobody has an email address saved yet. Add yours under <a href="{{ url_for('my_account') }}">My account</a>.</p>
+        {% else %}
+        <form method="post" action="{{ url_for('reports') }}?{{ query }}">{{ csrf() }}
+          <p class="muted small-note">Sends this report ({{ period }}{% if covers %}, {{ covers|join(', ') }}{% endif %}) with every transaction attached as a spreadsheet.</p>
+          <label>Send to<select name="to">{% for p in email_to %}<option value="{{ p.id }}" {% if p.id == g.user.id %}selected{% endif %}>{{ p.name }} · {{ p.email }}</option>{% endfor %}</select></label>
+          <button class="primary">Send report</button>
+        </form>
+        {% endif %}
+        </div>
+      </details>
+    </div>
+  </div>
 </div>
 <section class="panel">
   <div class="section-head"><h2>Filters</h2>
@@ -38,8 +57,7 @@
       {% for c in categories %}<label class="check"><input type="checkbox" name="category" value="{{ c }}" {% if c in chosen %}checked{% endif %}><span class="cat c{{ c|cat }}">{{ c }}</span></label>{% endfor %}
     </fieldset>
     <div class="wide inline wrap"><button class="primary">Run report</button>
-      <label class="check"><input type="checkbox" name="funds" value="1" {% if include_funds %}checked{% endif %}> Include money from funds</label>
-      <a href="{{ url_for('reports') }}?{{ query }}{{ '&' if query else '' }}format=csv">{{ icon('upload') }} Download CSV</a></div>
+      <label class="check"><input type="checkbox" name="funds" value="1" {% if include_funds %}checked{% endif %}> Include money from funds</label></div>
   </form>
   </details>
 </section>

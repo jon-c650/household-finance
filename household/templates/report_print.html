@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Spending report · {{ period }}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='print.css') }}">
+  <script src="{{ url_for('static', filename='app.js') }}" defer></script>
+</head>
+<body class="print-page">
+  <div class="print-toolbar no-print">
+    <a href="{{ url_for('reports') }}{{ '?' ~ query if query }}">← Back to the report</a>
+    <button class="primary" type="button" data-print>Print or save as PDF</button>
+  </div>
+  <main class="sheet-page">
+    <header class="print-head">
+      <div><p class="eyebrow">Spending report</p><h1>{{ period }}</h1>
+        {% if covers %}<p>{{ covers|join(' · ') }}</p>{% endif %}</div>
+      <dl class="print-facts">
+        <div><dt>Spent</dt><dd>{{ spending|money }}</dd></div>
+        <div><dt>Income</dt><dd>{{ income|money }}</dd></div>
+        <div><dt>Average per day</dt><dd>{{ per_day|money }}</dd></div>
+        <div><dt>Prepared</dt><dd>{{ printed }} · {{ g.user.name }}</dd></div>
+      </dl>
+    </header>
+    <section>
+      <h2>Spending by {{ group }}</h2>
+      {% if groups %}
+      <table><thead><tr><th>{{ group|capitalize }}</th><th class="end">Transactions</th><th class="end">Amount</th><th class="end">Share</th></tr></thead>
+      <tbody>{% for b in groups %}<tr><td>{{ b.name }}</td><td class="end">{{ b.count }}</td><td class="end amount">{{ b.total|money }}</td>
+        <td class="end">{{ '%.0f'|format(b.total * 100 / spending) if spending > 0 else '' }}{{ '%' if spending > 0 }}</td></tr>{% endfor %}
+        <tr class="total-row"><td>Total</td><td class="end">{{ groups|sum(attribute='count') }}</td><td class="end amount">{{ spending|money }}</td><td></td></tr></tbody></table>
+      {% else %}<p>No spending in this report.</p>{% endif %}
+      <p class="print-note">Net of refunds. Transfers and income aren't counted as spending{% if funds_paid and not include_funds %}; {{ funds_paid|money }} paid from funds isn't included{% endif %}.</p>
+    </section>
+    <section>
+      <h2>Transactions ({{ count }})</h2>
+      {% if rows %}
+      <table><thead><tr><th>Date</th><th>Description</th><th>Category</th><th>Account</th><th class="end">Amount</th></tr></thead>
+      <tbody>{% for r in rows %}<tr><td>{{ r.posted }}</td><td>{{ r.memo }}</td><td>{{ r.category }}</td><td>{{ r.account_name }}</td><td class="end amount">{{ r.amount|money }}</td></tr>{% endfor %}</tbody></table>
+      {% if truncated %}<p class="print-note">Showing the latest 3,000. Download the CSV for all {{ count }}.</p>{% endif %}
+      {% else %}<p>No transactions match.</p>{% endif %}
+    </section>
+  </main>
+</body>
+</html>
