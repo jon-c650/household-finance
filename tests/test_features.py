@@ -1690,6 +1690,21 @@ class DebtPageTest(AdminBase):
                       opened=D(30), opening=opening)
             self.ids[name] = self.app_rows("SELECT id FROM account WHERE name=?", (name,))[0]["id"]
 
+    def test_promo_covering_the_whole_card_follows_its_balance(self):
+        visa = self.ids["Visa"]  # $800 owed
+        ends = (TODAY + timedelta(days=500)).isoformat()
+        self.post(self.alex, f"/debt/{visa}/promo", whole="1", ends=ends, deferred="1", balance="")
+        promo = self.app_rows("SELECT * FROM debt_promo")[0]
+        self.assertEqual((promo["balance"], promo["deferred"]), (80000, 0))  # an intro APR is never deferred interest
+        self.assertIn("Everything on the card ($800.00 now)", self.get(self.alex, "/debt").data.decode())
+        self.post(self.alex, f"/accounts/{visa}/entry", posted=D(1), memo="HARDWARE STORE", amount="-200.00",
+                  category="Home improvement")
+        self.assertIn("Everything on the card ($1,000.00 now)", self.get(self.alex, "/debt").data.decode())
+        self.post(self.alex, f"/debt/{visa}/promo", ends=ends, balance="")  # a plain promo still needs an amount
+        self.assertIn("Enter the promo balance", self.get(self.alex, "/debt").data.decode())
+        self.post(self.alex, f"/debt/promo/{promo['id']}/remove")
+        self.assertEqual(self.app_rows("SELECT * FROM debt_promo_whole"), [])
+
     def test_transaction_search_by_description_and_amount(self):
         self.post(self.alex, "/accounts", name="Checking", owner="0", kind="Checking", institution="Wells Fargo",
                   opened=D(90), opening="5000.00")

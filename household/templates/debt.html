@@ -137,7 +137,7 @@
         {% if plan %}{% for o in plan.order if o.id == d.id %}<small class="muted">{{ 'Paid off ' ~ o.date if o.date else 'Not paid off in 50 years' }}</small>{% else %}<small class="muted">Not in the plan</small>{% endfor %}{% endif %}</div>
     </div>
     {% for p in d.promos %}
-    <div class="promo-line"><span class="tag {{ 'warn' if p.months <= 3 else 'info' }}">0% promo</span> {{ p.balance|money }} until {{ p.ends }}{% if p.deferred %}, deferred interest{% endif %}{% if p.note %} · {{ p.note }}{% endif %}
+    <div class="promo-line"><span class="tag {{ 'warn' if p.months <= 3 else 'info' }}">0% promo</span> {% if p.whole %}Everything on the card ({{ p.balance|money }} now){% else %}{{ p.balance|money }}{% endif %} until {{ p.ends }}{% if p.deferred %}, deferred interest{% endif %}{% if p.note %} · {{ p.note }}{% endif %}
       <small class="muted">{{ p.per_month|money }} a month clears it in time</small>
       <form method="post" action="{{ url_for('debt_promo_remove', promo_id=p.id) }}" data-confirm="Remove this promo?">{{ csrf() }}<button class="quiet">Remove</button></form></div>
     {% endfor %}
@@ -149,7 +149,8 @@
         <div><button class="primary">Save</button></div>
       </form>
       <form class="form-grid compact" method="post" action="{{ url_for('debt_promo_add', account_id=d.id) }}">{{ csrf() }}
-        <label>Promo balance ($)<input name="balance" inputmode="decimal" required></label>
+        <label class="check wide"><input type="checkbox" name="whole" value="1"> Covers everything on the card until the end date, new purchases too (like an intro APR). Deferred interest doesn't apply then.</label>
+        <label>Promo balance ($)<input name="balance" inputmode="decimal" placeholder="Blank if it covers everything"></label>
         <label>Ends<input type="date" name="ends" min="{{ today }}" required></label>
         <label>Note<input name="note" maxlength="120" placeholder="e.g. Furniture, 18 months"></label>
         <label class="check"><input type="checkbox" name="deferred" value="1" checked> Deferred interest if not paid in full</label>

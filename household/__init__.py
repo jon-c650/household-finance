@@ -550,8 +550,9 @@ def create_app(config=None):
         today = date.today().isoformat()
         terms = {r["account"]: dict(r) for r in sql("SELECT * FROM debt_terms")}
         promos = {}
+        whole = {r["promo"] for r in sql("SELECT promo FROM debt_promo_whole")}
         for r in sql("SELECT * FROM debt_promo ORDER BY ends"):
-            promos.setdefault(r["account"], []).append(dict(r, deferred=bool(r["deferred"]),
+            promos.setdefault(r["account"], []).append(dict(r, deferred=bool(r["deferred"]), whole=r["id"] in whole,
                                                             months=payoff.months_until(date.today().replace(day=1), r["ends"])))
         kinds = sorted(DEBTS)
         latest = {}
@@ -569,6 +570,8 @@ def create_app(config=None):
             account["statement"] = latest.get(account["id"])
             account["included"] = owed > 0 and bool(settings["choices"].get(account["id"], account["kind"] not in LONG_LOANS))
             for p in account["promos"]:
+                if p["whole"]:  # follows the card: new purchases are at 0% too until it ends
+                    p["balance"] = max(owed, 0)
                 p["per_month"] = -(-min(p["balance"], max(owed, 0)) // max(p["months"], 1))
             rows.append(account)
         return rows
@@ -767,16 +770,23 @@ def create_app(config=None):
 
         def save():
             form = request.form
-            amount = optional_cents(form.get("balance"), "promo balance")
-            if not amount:
-                raise ValueError("Enter the promo balance.")
+            whole = bool(form.get("whole"))
+            if whole:  # the stored amount is only a record; the plan uses what's owed at the time
+                amount = max(0, -balance(account, date.today().isoformat()))
+            else:
+                amount = optional_cents(form.get("balance"), "promo balance")
+                if not amount:
+                    raise ValueError("Enter the promo balance, or tick “Covers everything on the card”.")
             ends = day(form.get("ends", ""))
             if ends < date.today().isoformat():
                 raise ValueError("That promo has already ended.")
+            promo_id = uuid4().hex
             sql("INSERT INTO debt_promo VALUES (?, ?, ?, ?, ?, ?, 'manual', ?)",
-                (uuid4().hex, account_id, amount, ends, 1 if form.get("deferred") else 0,
+                (promo_id, account_id, amount, ends, 1 if form.get("deferred") and not whole else 0,
                  label(form["note"], 120) if form.get("note", "").strip() else "", datetime.now(timezone.utc).isoformat()))
-            audit("Promo added", f"{money(amount)} until {ends}", account_id)
+            if whole:
+                sql("INSERT INTO debt_promo_whole VALUES (?)", (promo_id,))
+            audit("Promo added", ("Whole balance" if whole else money(amount)) + f" until {ends}", account_id)
             flash("Promo added.", "success")
 
         return mutation(save, "debt_plan", _anchor=f"debt-{account['id']}")
@@ -786,6 +796,7 @@ def create_app(config=None):
         row = sql("SELECT * FROM debt_promo WHERE id=?", (promo_id,)).fetchone() or abort(404)
 
         def save():
+            sql("DELETE FROM debt_promo_whole WHERE promo=?", (promo_id,))
             sql("DELETE FROM debt_promo WHERE id=?", (promo_id,))
             audit("Promo removed", f"{money(row['balance'])} until {row['ends']}", row["account"])
             flash("Promo removed.", "success")
@@ -1179,6 +1190,7 @@ def create_app(config=None):
         sql("DELETE FROM statement WHERE account=?", (account_id,))
         sql("DELETE FROM credit_limit WHERE account=?", (account_id,))
         sql("DELETE FROM debt_terms WHERE account=?", (account_id,))
+        sql("DELETE FROM debt_promo_whole WHERE promo IN (SELECT id FROM debt_promo WHERE account=?)", (account_id,))
         sql("DELETE FROM debt_promo WHERE account=?", (account_id,))
         sql("DELETE FROM card_style WHERE account=?", (account_id,))
         sql("DELETE FROM asset_estimate WHERE account=?", (account_id,))
@@ -1521,6 +1533,8 @@ def create_app(config=None):
             if amount:
                 promos.append((ends, amount, 1 if field(f"promo_deferred_{n}") else 0))
         # A statement lists every promo still running, so it replaces the promos taken from earlier statements.
+        sql("""DELETE FROM debt_promo_whole WHERE promo IN
+               (SELECT id FROM debt_promo WHERE account=? AND source='statement')""", (account["id"],))
         sql("DELETE FROM debt_promo WHERE account=? AND source='statement'", (account["id"],))
         for ends, amount, deferred in promos:
             sql("INSERT INTO debt_promo VALUES (?, ?, ?, ?, ?, '', 'statement', ?)",

@@ -454,3 +454,8 @@ CREATE TABLE IF NOT EXISTS entry_link (
     added INTEGER NOT NULL DEFAULT 1,
     created TEXT NOT NULL
 );
+-- A promo that covers everything on the card until it ends (like an intro APR on new purchases too):
+-- its balance follows what's owed instead of the amount stored with it.
+CREATE TABLE IF NOT EXISTS debt_promo_whole (
+    promo TEXT PRIMARY KEY REFERENCES debt_promo(id)
+);
