@@ -7,26 +7,50 @@
 {% block content %}
 <a class="back" href="{{ url_for('savings') }}">← Savings</a>
 <div class="page-head">
-  <div><p class="eyebrow">Based on {{ months }} full month{{ 's' if months != 1 }} of your own data ({{ start }} to {{ end }})</p><h1>How much can we save each month?</h1></div>
-  <nav class="segmented" aria-label="Months of history">
-    {% for n in (3, 6, 12) %}<a href="{{ url_for('savings_plan_page', months=n) }}" {% if lookback == n %}aria-current="true"{% endif %}>Last {{ n }} months</a>{% endfor %}
-  </nav>
+  <div><p class="eyebrow">Based on {{ months }} full month{{ 's' if months != 1 }} of {{ 'your own' if not who else people[who] ~ "'s" }} data ({{ start }} to {{ end }})</p><h1>How much can {{ 'we' if not who else people[who] }} save each month?</h1></div>
+  <div class="plan-switches">
+    <nav class="segmented" aria-label="Whose plan">
+      <a href="{{ url_for('savings_plan_page', months=lookback) }}" {% if not who %}aria-current="true"{% endif %}>Both of us</a>
+      {% for slot, name in people.items() %}<a href="{{ url_for('savings_plan_page', months=lookback, who=slot) }}" {% if who == slot %}aria-current="true"{% endif %}>{{ name }}</a>{% endfor %}
+    </nav>
+    <nav class="segmented" aria-label="Months of history">
+      {% for n in (3, 6, 12) %}<a href="{{ url_for('savings_plan_page', months=n, who=who) }}" {% if lookback == n %}aria-current="true"{% endif %}>Last {{ n }} months</a>{% endfor %}
+    </nav>
+  </div>
 </div>
+{% if who %}<p class="notice info">{{ icon('users') }}<span>Counts money in accounts owned by {{ people[who] }}, plus half of anything in joint accounts. Spending is counted by whose account it came from, so a purchase on the other person's card counts for them. Set each account's owner under “Edit account details” on its page.</span></p>{% endif %}
 {% if unsorted %}<p class="notice warn">{{ icon('alert') }}<span>{{ unsorted }} uncategorized deposit{{ 's are' if unsorted != 1 else ' is' }} not counted as income. <a href="{{ url_for('inbox') }}">Categorize in the Inbox</a> for a more accurate plan.</span></p>{% endif %}
 
 <div class="plan-hero panel">
   <div>
-    <p class="eyebrow">You can comfortably save</p>
+    <p class="eyebrow">{{ 'You' if not who else people[who] }} can comfortably save</p>
     <p class="plan-figure {{ 'negative' if plan.available < 0 }}">{{ plan.safe|money }}<span> a month</span></p>
     {% if plan.available < 0 %}<p class="negative">{{ icon('alert') }} Planned spending is {{ (-plan.available)|money }} a month more than income. Lower everyday spending or fixed costs to start saving.</p>
     {% else %}<p class="muted">That's {{ '%.0f'|format(plan.rate * 100) }}% of income, about {{ (plan.safe * 12)|money }} a year{% if plan.cut %}, including {{ plan.cut|money }} a month from trimming everyday spending{% endif %}.</p>{% endif %}
   </div>
   <div class="plan-compare">
     <div><small>Actually added to savings</small><strong class="amount {{ 'negative' if actual < 0 }}">{{ actual|money }}<span class="muted"> /mo</span></strong></div>
-    <div><small>Total in savings today</small><strong class="amount">{{ saved_total|money }}</strong></div>
+    <div><small>{% if who and joint_savings %}In savings today, with half of joint{% else %}Total in savings today{% endif %}</small><strong class="amount">{{ saved_total|money }}</strong></div>
     <div><small>Goals need</small><strong class="amount">{{ need_total|money }}<span class="muted"> /mo</span></strong></div>
   </div>
 </div>
+
+{% if each %}
+<section class="panel">
+  <div class="section-head"><h2>Each of us</h2><small>Same cushion{% if cut_pct %} and {{ cut_pct }}% trim{% endif %}, from each person's own accounts plus half of joint</small></div>
+  <div class="each-plan">
+    {% for p in each %}
+    <a class="each-card" href="{{ url_for('savings_plan_page', months=lookback, who=p.slot, buffer=buffer_pct, cut=cut_pct) }}">
+      <strong>{{ p.name }}</strong>
+      <span class="plan-figure small {{ 'negative' if p.plan.available < 0 }}">{{ p.plan.safe|money }}<span> a month</span></span>
+      <small>{{ p.plan.income|money }} income · {{ (p.plan.fixed + p.plan.variable)|money }} spending{% if p.plan.available < 0 %} · {{ (-p.plan.available)|money }} short{% endif %}</small>
+      <small class="each-link">See {{ p.name }}'s plan →</small>
+    </a>
+    {% endfor %}
+  </div>
+  {% if income_set or fixed_set or variable_set %}<p class="muted small-note">The figures you typed above apply to the combined plan only; each person's uses their own numbers.</p>{% endif %}
+</section>
+{% endif %}
 
 <section class="panel">
   <div class="section-head"><h2>Where a month of income goes</h2>
@@ -47,19 +71,20 @@
   <h2>Adjust the plan</h2>
   <p class="muted small-note">Leave a field blank to use your actual numbers. Try trimming everyday spending to see what it adds.</p>
   <form class="form-grid" method="get" action="{{ url_for('savings_plan_page') }}">
-    <input type="hidden" name="months" value="{{ lookback }}">
+    <input type="hidden" name="months" value="{{ lookback }}">{% if who %}<input type="hidden" name="who" value="{{ who }}">{% endif %}
     <label>Monthly income ($)<input name="income" inputmode="decimal" placeholder="{{ '%.2f'|format(avg_income / 100) }}" value="{{ '%.2f'|format(plan.income / 100) if income_set else '' }}"></label>
     <label>Fixed bills ($)<input name="fixed" inputmode="decimal" placeholder="{{ '%.2f'|format(fixed_default / 100) }}" value="{{ '%.2f'|format(plan.fixed / 100) if fixed_set else '' }}"></label>
     <label>Everyday spending ($)<input name="variable" inputmode="decimal" placeholder="{{ '%.2f'|format(variable_default / 100) }}" value="{{ '%.2f'|format(plan.variable_before / 100) if variable_set else '' }}"></label>
     <label>Trim everyday spending by<select name="cut">{% for v in (0, 5, 10, 15, 20, 25) %}<option value="{{ v }}" {% if v == cut_pct %}selected{% endif %}>{{ v }}%</option>{% endfor %}</select></label>
     <label>Cushion<select name="buffer">{% for v in (0, 5, 10, 15) %}<option value="{{ v }}" {% if v == buffer_pct %}selected{% endif %}>{{ v }}% of income</option>{% endfor %}</select></label>
-    <div class="inline wrap"><button class="primary">Recalculate</button><a href="{{ url_for('savings_plan_page', months=lookback) }}">Reset</a></div>
+    <div class="inline wrap"><button class="primary">Recalculate</button><a href="{{ url_for('savings_plan_page', months=lookback, who=who) }}">Reset</a></div>
   </form>
 </section>
 
 <div class="columns">
   <section class="panel">
     <div class="section-head"><h2>Putting it toward your goals</h2><a href="{{ url_for('savings') }}">Manage goals →</a></div>
+    {% if who and allocation %}<p class="muted small-note">Goals are shared, so this shows what {{ people[who] }}'s amount alone would cover.</p>{% endif %}
     {% if allocation %}
     <p class="muted small-note">Highest priority first, each up to what it needs per month to finish on time.</p>
     {% for a in allocation %}

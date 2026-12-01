@@ -2956,24 +2956,49 @@ def create_app(config=None):
         db().commit()
         return redirect(url_for("savings"))
 
+    def plan_inputs(lookback, who=None):
+        """Average income, spending and fixed bills for the savings planner: for the household, or for one
+        person (``who`` = 1 or 2) from the accounts they own plus half of anything in joint accounts."""
+        start, end = full_months(lookback)
+        rows, totals, _, _ = monthly_flow(start, end)
+        months = max(totals["months"], 1)
+        owners = {row["id"]: row["owner"] for row in sql("SELECT id, owner FROM account")}
+
+        def share(owner):  # how much of an account's money counts for this view
+            return 1 if who is None or owner == who else (0.5 if owner == 0 else 0)
+
+        if who is None:
+            income, spending, unsorted = totals["income"], totals["spending"], totals["unsorted_count"]
+        else:
+            _, mine, _, _ = monthly_flow(start, end, owner=who)
+            _, joint, _, _ = monthly_flow(start, end, owner=0)
+            income, spending = mine["income"] + joint["income"] // 2, mine["spending"] + joint["spending"] // 2
+            unsorted = mine["unsorted_count"] + joint["unsorted_count"]
+        fixed_items = []
+        for b in sql("SELECT name, amount, cadence, account FROM bill WHERE active=1"):
+            if share(owners.get(b["account"])):
+                fixed_items.append((b["name"], round(b["amount"] // MONTHS_PER.get(b["cadence"], 1) * share(owners.get(b["account"])))))
+        for charge in recurring_charges():
+            if charge["active"] and charge["state"] is None and share(owners.get(charge["account"])):
+                fixed_items.append((charge["name"], round(charge["monthly"] * share(owners.get(charge["account"])))))
+        fixed_items.sort(key=lambda item: -item[1])
+        fixed_default = sum(v for _, v in fixed_items)
+        avg_spending = spending // months
+        return dict(start=rows[0]["first"] if rows else start, end=end, months=totals["months"], income=income // months,
+                    spending=avg_spending, fixed_items=fixed_items, fixed=fixed_default,
+                    variable=max(0, avg_spending - fixed_default), unsorted=unsorted)
+
     @app.get("/savings/plan")
     def savings_plan_page():
         args = request.args
         lookback = args.get("months", "6")
         lookback = int(lookback) if lookback in ("3", "6", "12") else 6
         start, end = full_months(lookback)
-        rows, totals, _, _ = monthly_flow(start, end)
-        months = max(totals["months"], 1)
-        avg_income = totals["income"] // months
-        avg_spending = totals["spending"] // months
-        bills_list = list(sql("SELECT name, amount, cadence FROM bill WHERE active=1"))
-        fixed_items = [(b["name"], b["amount"] // MONTHS_PER.get(b["cadence"], 1)) for b in bills_list]
-        for charge in recurring_charges():
-            if charge["active"] and charge["state"] is None:
-                fixed_items.append((charge["name"], charge["monthly"]))
-        fixed_items.sort(key=lambda item: -item[1])
-        fixed_default = sum(v for _, v in fixed_items)
-        variable_default = max(0, avg_spending - fixed_default)
+        people = {slot: name for slot, name in owner_labels().items() if slot in (1, 2)}
+        who = int(args["who"]) if args.get("who") in ("1", "2") else None
+        inputs = plan_inputs(lookback, who)
+        avg_income, avg_spending = inputs["income"], inputs["spending"]
+        fixed_items, fixed_default, variable_default = inputs["fixed_items"], inputs["fixed"], inputs["variable"]
 
         def money_arg(name, default):
             raw = args.get(name, "").strip()
@@ -2995,20 +3020,31 @@ def create_app(config=None):
         goals = goals_with_progress()
         open_goals = [g for g in goals if not g["done"]]
         allocation, unassigned = allocate(open_goals, plan["safe"])
-        accounts = savings_accounts()
-        actual = savings_added(accounts, start, end) // months
+        months = max(inputs["months"], 1)
+        if who is None:
+            accounts = savings_accounts()
+            actual = savings_added(accounts, start, end) // months
+            saved_total = sum(a["balance"] for a in accounts)
+        else:  # their own savings plus half of joint savings, matching how joint income and spending are split
+            mine, joint = savings_accounts(who), savings_accounts(0)
+            actual = (savings_added(mine, start, end) + savings_added(joint, start, end) // 2) // months
+            saved_total = sum(a["balance"] for a in mine) + sum(a["balance"] for a in joint) // 2
         essentials = essential_monthly(lookback)
-        saved_total = sum(a["balance"] for a in accounts)
+        # Each person's plan from their own numbers, with the same cushion and trim, for the combined view.
+        each = [] if who is not None else [
+            dict(slot=slot, name=name, plan=savings_plan(p["income"], p["fixed"], p["variable"], buffer_pct, cut_pct))
+            for slot, name in people.items() for p in [plan_inputs(lookback, slot)]]
         top = max(plan["income"], plan["fixed"] + plan["variable"] + plan["buffer"], 1)
-        return show("savings_plan.html", plan=plan, lookback=lookback, start=rows[0]["first"] if rows else start,
-                    end=end, months=totals["months"],
+        return show("savings_plan.html", plan=plan, lookback=lookback, start=inputs["start"],
+                    end=end, months=inputs["months"], who=who, people=people, each=each,
+                    joint_savings=bool(savings_accounts(0)),
                     avg_income=avg_income, avg_spending=avg_spending, fixed_items=fixed_items[:12],
                     fixed_default=fixed_default, variable_default=variable_default, income_set=income_set,
                     fixed_set=fixed_set, variable_set=variable_set, buffer_pct=buffer_pct, cut_pct=cut_pct,
                     goals=goals, allocation=allocation, unassigned=unassigned,
                     need_total=sum(g["monthly"] or 0 for g in open_goals), actual=actual,
                     essentials=essentials, saved_total=saved_total, top=top,
-                    unsorted=totals["unsorted_count"], all_accounts=list(sql("SELECT id, name, kind FROM account ORDER BY name")))
+                    unsorted=inputs["unsorted"], all_accounts=list(sql("SELECT id, name, kind FROM account ORDER BY name")))
 
     # ------------------------------------------------------------------ expense reports
     WORK_HINTS = {"Travel", "Dining", "Gas & fuel", "Transport", "Auto & maintenance"}

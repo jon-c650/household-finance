@@ -808,6 +808,26 @@ class SavingsPageTest(PlanningBase):
         self.assertIn(b"trimmed 10%", trimmed)
         self.assertIn(b"$5,010.00", trimmed)  # 6000 - (1100 * 0.9)
 
+        # Each person: their own accounts plus half of joint ones (the card above is joint).
+        self.post(self.alex, "/accounts", name="Sam Checking", owner="2", kind="Checking",
+                  institution="Other", opened=months_ago(8, 1), opening="0")
+        sam = self.app_rows("SELECT id FROM account WHERE name='Sam Checking'")[0]["id"]
+        for n in (3, 2, 1):
+            self.post(self.alex, f"/accounts/{sam}/entry", posted=months_ago(n, 5), memo="SAM PAYROLL",
+                      amount="2000.00", category="Income")
+        plan = self.get(self.alex, "/savings/plan?months=3").data.decode()
+        self.assertIn("$8,000.00", plan)
+        self.assertIn("Each of us", plan)
+        self.assertIn("See Alex's plan", plan)
+        alex = self.get(self.alex, "/savings/plan?months=3&who=1").data.decode()
+        self.assertIn("How much can Alex save each month?", alex)
+        self.assertIn("$3,000.00", alex)  # half the joint income
+        self.assertIn("plus half of anything in joint accounts", alex)
+        self.assertNotIn("Each of us", alex)
+        sam_plan = self.get(self.alex, "/savings/plan?months=3&who=2").data.decode()
+        self.assertIn("$5,000.00", sam_plan)  # 2000 own + 3000 joint
+        self.assertIn('name="who" value="2"', sam_plan)  # recalculating keeps the person
+
 
 class AdminBase(HouseholdCase):
     def next_code(self, username):
