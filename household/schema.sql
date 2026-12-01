@@ -444,3 +444,13 @@ CREATE TABLE IF NOT EXISTS debt_explanation (
     source TEXT NOT NULL,
     created TEXT NOT NULL
 );
+-- A payment out of one account (usually checking) applied to a loan tracked by hand: the entries it
+-- added to the loan. ``added`` is 0 when it was linked to a payment already entered on the loan.
+CREATE TABLE IF NOT EXISTS entry_link (
+    source TEXT PRIMARY KEY,
+    account TEXT NOT NULL REFERENCES account(id),
+    payment TEXT NOT NULL,
+    interest TEXT,
+    added INTEGER NOT NULL DEFAULT 1,
+    created TEXT NOT NULL
+);

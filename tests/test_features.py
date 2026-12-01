@@ -1669,6 +1669,55 @@ class DebtPageTest(AdminBase):
                       opened=D(30), opening=opening)
             self.ids[name] = self.app_rows("SELECT id FROM account WHERE name=?", (name,))[0]["id"]
 
+    def test_apply_checking_payment_to_hand_tracked_loan(self):
+        self.post(self.alex, "/accounts", name="Checking", owner="0", kind="Checking", institution="Wells Fargo",
+                  opened=D(60), opening="5000.00")
+        self.post(self.alex, "/accounts", name="Consolidation loan", owner="0", kind="Other debt",
+                  institution="Other lender", opened=D(40), opening="-10000.00")
+        checking = self.app_rows("SELECT id FROM account WHERE name='Checking'")[0]["id"]
+        loan = self.app_rows("SELECT id FROM account WHERE name='Consolidation loan'")[0]["id"]
+        self.post(self.alex, f"/accounts/{checking}/entry", posted=D(10), memo="LENDER ONLINE PMT", amount="-500.00",
+                  category="Transfer")
+        self.post(self.alex, f"/accounts/{checking}/entry", posted=D(9), memo="SAFEWAY", amount="-40.00",
+                  category="Groceries")
+        page = self.get(self.alex, f"/accounts/{checking}").data.decode()
+        self.assertEqual(page.count("Apply to a loan…"), 1)  # only the transfer out, not the groceries
+        source = self.app_rows("SELECT id FROM entry WHERE memo='LENDER ONLINE PMT'")[0]["id"]
+        url = f"/accounts/{checking}/entry/{source}/apply"
+
+        # Without a rate there's no estimate; with one it's simple daily interest since the opening date.
+        self.assertIn("has no interest rate yet", self.get(self.alex, url).data.decode())
+        self.post(self.alex, f"/debt/{loan}/terms", apr="12", minimum="500", due_day="")
+        html = self.get(self.alex, url).data.decode()
+        self.assertIn('value="98.63"', html)  # $10,000 × 12% × 30/365
+        self.assertIn("for the 30 days since", html)
+        self.post(self.alex, url, loan=loan, interest="98.63")
+        loan_rows = self.app_rows("SELECT memo, amount, category FROM entry WHERE account=? ORDER BY amount", (loan,))
+        self.assertEqual(loan_rows, [dict(memo="Interest charged", amount=-9863, category="Interest & fees"),
+                                     dict(memo="Payment from Checking", amount=50000, category="Transfer")])
+        self.assertIn("-$9,598.63", self.get(self.alex, f"/accounts/{loan}").data.decode())
+        page = self.get(self.alex, f"/accounts/{checking}").data.decode()
+        self.assertIn("Applied to", page)
+        self.assertNotIn("Apply to a loan…", page)
+        self.post(self.alex, url, loan=loan, interest="98.63")  # twice is refused
+        self.assertEqual(len(self.app_rows("SELECT * FROM entry WHERE account=?", (loan,))), 2)
+
+        # Undo removes what it added; a payment already typed in by hand is linked instead of duplicated.
+        self.post(self.alex, f"/links/{source}/undo", next=checking)
+        self.assertEqual(self.app_rows("SELECT * FROM entry WHERE account=?", (loan,)), [])
+        self.post(self.alex, f"/accounts/{loan}/entry", posted=D(9), memo="Payment", amount="500.00", category="Transfer")
+        self.assertIn("already entered", self.get(self.alex, url).data.decode())
+        self.post(self.alex, url, loan=loan, interest="0", use_existing="1")
+        self.assertEqual(len(self.app_rows("SELECT * FROM entry WHERE account=?", (loan,))), 1)
+        self.post(self.alex, f"/links/{source}/undo")
+        self.assertEqual(len(self.app_rows("SELECT * FROM entry WHERE account=?", (loan,))), 1)  # theirs is kept
+
+        # A payment from before the loan's opening balance is already in that balance.
+        self.post(self.alex, f"/accounts/{checking}/entry", posted=D(45), memo="OLD PMT", amount="-500.00",
+                  category="Transfer")
+        old = self.app_rows("SELECT id FROM entry WHERE memo='OLD PMT'")[0]["id"]
+        self.assertIn("already includes it", self.get(self.alex, f"/accounts/{checking}/entry/{old}/apply").data.decode())
+
     def test_plan_terms_promos_and_progress(self):
         html = self.get(self.alex, "/debt").data.decode()
         self.assertIn("Pay off debt", html)

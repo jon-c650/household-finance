@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% from "forms.html" import csrf %}
+{% from "icons.html" import icon %}
+{% block title %}Apply a payment to a loan{% endblock %}
+{% block content %}
+<a class="back" href="{{ url_for('account_page', account_id=account.id) }}">← {{ account.name }}</a>
+<div class="page-head"><div><p class="period">{{ source.posted }} · {{ account.name }}</p><h1>Apply {{ (-source.amount)|money }} to a loan</h1></div></div>
+
+<section class="panel apply-panel">
+  <p class="muted">{{ source.memo }}</p>
+  {% if loans|length > 1 %}
+  <form method="get" class="form-grid">
+    <label class="wide">Loan<select name="loan">{% for l in loans %}<option value="{{ l.id }}" {% if l.id == loan.id %}selected{% endif %}>{{ l.name }}</option>{% endfor %}</select></label>
+    <div class="wide"><button class="quiet">Show this loan</button></div>
+  </form>
+  {% endif %}
+
+  {% if too_early %}
+  <p class="notice warn">{{ icon('alert') }}<span>This payment is on or before {{ loan.opened }}, when {{ loan.name }}'s opening balance was taken, so that balance already includes it. There's nothing to apply.</span></p>
+  {% else %}
+  <form method="post" class="form-grid">
+    {{ csrf() }}<input type="hidden" name="loan" value="{{ loan.id }}">
+    <dl class="apply-split wide">
+      <div><dt>Payment to {{ loan.name }}</dt><dd class="amount">{{ (-source.amount)|money }}</dd></div>
+      {% if estimate %}<div><dt>Owed before this payment</dt><dd class="amount">{{ estimate.owed|money }}</dd></div>{% endif %}
+    </dl>
+    {% if existing %}
+    <label class="check wide"><input type="checkbox" name="use_existing" value="1" checked>
+      <span>Use the {{ existing.amount|money }} payment already entered on {{ loan.name }} ({{ existing.posted }}, “{{ existing.memo }}”) instead of adding another one</span></label>
+    {% endif %}
+    <label>Interest charged ($)<input name="interest" inputmode="decimal" value="{{ '%.2f'|format((estimate.amount if estimate else 0) / 100) }}"></label>
+    <p class="muted small-note wide">
+      {% if estimate %}Estimated at {{ '%.2f'|format(estimate.apr_bp / 100) }}% a year on {{ estimate.owed|money }} for the {{ estimate.days }} day{{ 's' if estimate.days != 1 }} since {{ estimate.since }}. The lender's own figure can differ by a little; if their website shows the interest for this payment, enter that instead.
+      {% else %}{{ loan.name }} has no interest rate yet, so the interest can't be estimated. Enter it from the lender's website, or add the rate under <a href="{{ url_for('debt_plan') }}">Pay off debt</a> and come back.{% endif %}
+      The rest of the payment, {% if estimate %}about {{ (-source.amount - estimate.amount)|money }}, {% endif %}goes to the principal.</p>
+    <div class="wide"><button class="primary">Apply to {{ loan.name }}</button></div>
+  </form>
+  {% endif %}
+</section>
+{% endblock %}

@@ -714,3 +714,16 @@ form[data-autosave] select { min-width: 10.5rem; }
 .plan-option .card-facts dd small { display: inline; margin-left: .3rem; color: var(--muted); }
 .plan-radio { align-items: flex-start; } .plan-radio input { flex: none; margin-top: .2rem; }
 @media (max-width: 900px) { .amount-stack { justify-items: start; text-align: left; } }
+
+/* Applying a payment out of checking to a loan tracked by hand */
+.link-note { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem; margin-top: .15rem; font-size: .8rem; color: var(--ink-2); }
+.link-note svg { width: 14px; height: 14px; }
+.link-note form { display: inline; }
+.link-note button.quiet { padding: 0 .3rem; font-size: .8rem; }
+.apply-panel { max-width: 640px; }
+.apply-split { display: grid; gap: .4rem; margin: 0; }
+.apply-split > div { display: flex; justify-content: space-between; gap: 1rem; }
+.apply-split dd { margin: 0; font-weight: 600; }
+.apply-panel .check { align-items: flex-start; }
+.apply-panel .check input { width: auto; margin-top: .2rem; }
+.link-note a { font-weight: 500; }

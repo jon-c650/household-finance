@@ -1051,7 +1051,21 @@ def create_app(config=None):
         compared = {row["ending"] for row in sql("SELECT ending FROM statement WHERE account=?", (account_id,))}
         kept = [dict(f, compared=f["ending"] in compared) for f in files if f["status"] == "recorded"]
         pending = list(sql("SELECT * FROM pending_entry WHERE account=? ORDER BY COALESCE(seen, '') DESC, memo", (account_id,)))
-        return show("account.html", account=account, entries=entries[:50], statements=statements,
+        ids = [e["id"] for e in entries[:50]]
+        links = {}
+        if ids:
+            marks = ",".join("?" * len(ids))
+            for row in sql(f"""SELECT entry_link.*, loan.name AS loan_name, src.account AS from_id, origin.name AS from_name
+                               FROM entry_link JOIN account loan ON loan.id=entry_link.account
+                               LEFT JOIN entry src ON src.id=entry_link.source LEFT JOIN account origin ON origin.id=src.account
+                               WHERE entry_link.source IN ({marks}) OR entry_link.payment IN ({marks})
+                                  OR entry_link.interest IN ({marks})""", (*ids, *ids, *ids)):
+                for key in ("source", "payment", "interest"):
+                    if row[key] in ids:
+                        links[row[key]] = dict(row, role=key)
+        # Payments can only be applied after a loan's opening balance, so older transfers get no link.
+        can_apply = min((l["opened"] for l in hand_loans(exclude=account_id)), default=None)
+        return show("account.html", links=links, can_apply=can_apply, account=account, entries=entries[:50], statements=statements,
                     logs=logs, page=page, more=len(entries) > 50, categories=CATEGORIES,
                     current=current, bank=bank_view(account, current), pending=pending,
                     in_use=account_in_use(account_id), kinds=KINDS, card_colors=CARD_COLORS, card_networks=CARD_NETWORKS, review=review, review_terms=review_terms, pdfs=pdfs, debts=DEBTS, kept=kept)
@@ -1220,6 +1234,110 @@ def create_app(config=None):
                 audit("Entry excluded" if status == "exclude" else "Entry restored", row["posted"], account_id)
 
         return mutation(save, "account_page", account_id=account_id, page=request.args.get("page", 1, type=int))
+
+    # ---------------------------------------------------- payments applied to loans tracked by hand
+    def hand_loans(exclude=None):
+        """Debts with no bank feed, so payments to them have to be entered here."""
+        return [dict(r) for r in sql("""SELECT * FROM account WHERE kind IN ({}) AND id NOT IN
+                                        (SELECT account FROM bank_link WHERE account IS NOT NULL) ORDER BY name"""
+                                     .format(",".join("?" * len(DEBTS))), tuple(sorted(DEBTS)))
+                if r["id"] != exclude]
+
+    def loan_interest(loan, posted):
+        """Estimated interest charged on ``loan`` up to a payment on ``posted``: simple daily interest
+        on what was owed, since its last payment (or its opening date). Personal and consolidation loans
+        usually work this way; the lender's own figure can differ by a little. Returns dict(amount, apr_bp,
+        days, owed, since), or None when the loan has no interest rate entered."""
+        terms = sql("SELECT apr_bp FROM debt_terms WHERE account=?", (loan["id"],)).fetchone()
+        if not terms or terms["apr_bp"] is None:
+            return None
+        before = (date.fromisoformat(posted) - timedelta(days=1)).isoformat()
+        last = sql("""SELECT MAX(posted) AS posted FROM entry LEFT JOIN excluded_entry ON entry.id=excluded_entry.entry
+                      WHERE account=? AND amount>0 AND posted<? AND excluded_entry.entry IS NULL""",
+                   (loan["id"], posted)).fetchone()["posted"]
+        since = max(last or loan["opened"], loan["opened"])
+        owed = max(0, -balance(loan, before))
+        days = max(0, (date.fromisoformat(posted) - date.fromisoformat(since)).days)
+        return dict(amount=round(owed * terms["apr_bp"] * days / (10000 * 365)), apr_bp=terms["apr_bp"],
+                    days=days, owed=owed, since=since)
+
+    def payment_source(account_id, entry_id):
+        row = sql("SELECT * FROM entry WHERE account=? AND id=?", (account_id, entry_id)).fetchone() or abort(404)
+        if row["amount"] >= 0 or row["category"] != "Transfer":
+            abort(400)
+        return row
+
+    def same_payment(loan, source):
+        """A payment already entered on the loan by hand: same amount within 5 days, not linked yet."""
+        posted = date.fromisoformat(source["posted"])
+        return sql("""SELECT * FROM entry WHERE account=? AND amount=? AND posted BETWEEN ? AND ?
+                      AND id NOT IN (SELECT payment FROM entry_link) ORDER BY posted LIMIT 1""",
+                   (loan["id"], -source["amount"], (posted - timedelta(days=5)).isoformat(),
+                    (posted + timedelta(days=5)).isoformat())).fetchone()
+
+    @app.route("/accounts/<account_id>/entry/<entry_id>/apply", methods=["GET", "POST"])
+    def apply_payment(account_id, entry_id):
+        account = get_account(account_id)
+        source = payment_source(account_id, entry_id)
+        if sql("SELECT 1 FROM entry_link WHERE source=?", (entry_id,)).fetchone():
+            flash("That payment is already applied to a loan.", "error")
+            return redirect(url_for("account_page", account_id=account_id))
+        loans = hand_loans(exclude=account_id)
+        if not loans:
+            flash("There's no loan without a bank feed to apply it to. Add the loan as an account first.", "error")
+            return redirect(url_for("account_page", account_id=account_id))
+        chosen = request.values.get("loan") or loans[0]["id"]
+        loan = next((l for l in loans if l["id"] == chosen), None) or abort(400)
+        existing = same_payment(loan, source)
+        estimate = loan_interest(loan, source["posted"])
+        if request.method == "POST":
+            def save():
+                if source["posted"] <= loan["opened"]:
+                    raise ValueError(f"This payment is on or before {loan['opened']}, when {loan['name']}'s opening "
+                                     "balance was taken, so that balance already includes it.")
+                if source["posted"] > date.today().isoformat():
+                    raise ValueError("That payment is dated in the future.")
+                interest = cents(request.form.get("interest") or "0")
+                if interest < 0 or interest > -source["amount"] * 10:
+                    raise ValueError("Enter the interest charged as a positive amount, or 0.")
+                now = datetime.now(timezone.utc).isoformat()
+                if existing and request.form.get("use_existing"):
+                    payment, added = existing["id"], 0
+                else:
+                    payment, added = uuid4().hex, 1
+                    sql("INSERT INTO entry VALUES (?, ?, ?, ?, ?, ?)",
+                        (payment, loan["id"], source["posted"], f"Payment from {account['name']}"[:500],
+                         -source["amount"], "Transfer"))
+                interest_id = None
+                if interest:
+                    interest_id = uuid4().hex
+                    sql("INSERT INTO entry VALUES (?, ?, ?, ?, ?, ?)",
+                        (interest_id, loan["id"], source["posted"], "Interest charged", -interest, "Interest & fees"))
+                sql("INSERT INTO entry_link VALUES (?, ?, ?, ?, ?, ?)",
+                    (entry_id, loan["id"], payment, interest_id, added, now))
+                audit("Payment applied", f"{money(-source['amount'])} on {source['posted']} to {loan['name']}"
+                      + (f", {money(interest)} interest" if interest else ""), loan["id"])
+                flash(f"Applied to {loan['name']}: {money(-source['amount'])} payment"
+                      + (f" and {money(interest)} interest" if interest else "") + ".", "success")
+
+            return mutation(save, "account_page", account_id=loan["id"])
+        return show("apply_payment.html", account=account, source=source, loans=loans, loan=loan,
+                    estimate=estimate, existing=existing, too_early=source["posted"] <= loan["opened"])
+
+    @app.post("/links/<entry_id>/undo")
+    def undo_payment_link(entry_id):
+        link = sql("SELECT * FROM entry_link WHERE source=? OR payment=?", (entry_id, entry_id)).fetchone() or abort(404)
+        removed = [e for e in (link["payment"] if link["added"] else None, link["interest"]) if e]
+        for e in removed:
+            sql("DELETE FROM excluded_entry WHERE entry=?", (e,))
+            sql("DELETE FROM entry WHERE id=?", (e,))
+        sql("DELETE FROM entry_link WHERE source=?", (link["source"],))
+        audit("Payment unapplied", f"{len(removed)} loan entr{'y' if len(removed) == 1 else 'ies'} removed", link["account"])
+        db().commit()
+        flash("Payment unapplied" + (" and the entries it added to the loan were removed." if removed else "."), "success")
+        back = request.form.get("next")
+        return redirect(url_for("account_page", account_id=back) if back and sql(
+            "SELECT 1 FROM account WHERE id=?", (back,)).fetchone() else url_for("account_page", account_id=link["account"]))
 
     def read_csv(shopping=False):
         upload = request.files.get("file")
