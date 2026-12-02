@@ -476,7 +476,7 @@ class FeatureTest(HouseholdCase):
 
     def test_card_without_bank_credit_uses_entered_limit(self):
         # Synchrony reports available credit as 0.00, meaning "not reported".
-        remote = {"id": "SYF-1", "name": "CARECREDIT / SYNCHRONY BANK (7302)", "org": "Synchrony - Credit Cards",
+        remote = {"id": "SYF-1", "name": "CARECREDIT / SYNCHRONY BANK (0000)", "org": "Synchrony - Credit Cards",
                   "currency": "USD", "balance": -37836, "available": 0, "balance_date": D(0),
                   "transactions": [("s1", D(5), "DENTIST", -37836)],
                   "pending": [("p1", D(0), "PHARMACY", -1000)]}
@@ -1650,7 +1650,7 @@ class AISuggestionTest(AIBase):
         self.assertRegex(self.get(self.alex, self.card).data.decode(), r'<option[^>]*\bselected\b[^>]*>Dining')
 
     def test_same_merchant_across_months_is_one_row_and_always_is_retroactive(self):
-        wf = "PURCHASE AUTHORIZED ON {d} WONDER WASH 541-6835040 OR S38627783948{n} CARD 1190"
+        wf = "PURCHASE AUTHORIZED ON {d} BRIGHT SUDS 555-0100 IL S00000000000{n} CARD 0000"
         with mock.patch.object(ai_helpers, "suggest_categories", return_value={}):
             self.importing([(months_ago(2, 4), wf.format(d="08/04", n="1111"), "-12.00"),
                             (months_ago(1, 4), wf.format(d="09/04", n="2222"), "-12.00"),
@@ -1658,18 +1658,18 @@ class AISuggestionTest(AIBase):
                             (D(1), "PayPal Transfer PAYPAL TRANSFER 261012 1053696688374 SAM RIVERA", "-50.00"),
                             (D(2), "PayPal Transfer PAYPAL TRANSFER 261006 1053577118979 SAM RIVERA", "-25.00")])
         inbox = self.get(self.alex, "/inbox").data.decode()
-        self.assertEqual(inbox.count("<strong>Wonder Wash</strong>"), 1)
+        self.assertEqual(inbox.count("<strong>Bright Suds</strong>"), 1)
         self.assertIn("3 transactions across 3 descriptions", inbox)
         self.assertIn("2 merchants", inbox)
-        self.post(self.alex, "/inbox/categorize", group="wonder wash", category="Auto & maintenance", remember="1")
+        self.post(self.alex, "/inbox/categorize", group="bright suds", category="Auto & maintenance", remember="1")
         inbox = self.get(self.alex, "/inbox").data.decode()
         self.assertIn("3 transactions set to Auto &amp; maintenance. Future and past transactions containing", inbox)
-        self.assertNotIn("Wonder Wash", inbox)
+        self.assertNotIn("Bright Suds", inbox)
         # A new month's charge is categorized on import by the saved rule.
         with mock.patch.object(ai_helpers, "suggest_categories", return_value={}):
             self.importing([(D(0), wf.format(d="11/04", n="4444"), "-12.00")])
-        self.assertNotIn("Wonder Wash", self.get(self.alex, "/inbox").data.decode())
-        self.assertIn("wonder wash", self.get(self.alex, "/rules").data.decode())
+        self.assertNotIn("Bright Suds", self.get(self.alex, "/inbox").data.decode())
+        self.assertIn("bright suds", self.get(self.alex, "/rules").data.decode())
 
     def test_ai_failure_never_breaks_import(self):
         with mock.patch.object(ai_helpers, "suggest_categories", side_effect=RuntimeError("down")):

@@ -415,7 +415,7 @@ def columns(points, width=640, height=200, pad_left=56, pad_bottom=28, pad_top=1
 
 
 # Bank boilerplate around the merchant name, e.g. Wells Fargo's
-# "PURCHASE AUTHORIZED ON 10/04 WONDER WASH 541-6835040 OR S386277839483967 CARD 1190".
+# "PURCHASE AUTHORIZED ON 10/04 BRIGHT SUDS 555-0100 IL S000000000000003 CARD 0000".
 _BANK_NOISE = [
     re.compile(r"\b(?:purchase(?: return)?|recurring (?:payment|purchase)|pos purchase|debit card purchase|"
                r"check ?card(?: purchase)?|card purchase|non-?pin purchase)?\s*authorized on\s+\d{1,2}/\d{1,2}\b", re.I),
@@ -444,7 +444,7 @@ _TRANSFER = re.compile(r"^\s*(?:online\s+)?transfer\s+(?:ref\s+#?\S+\s+)?(?P<dir
 
 def merchant_key(memo):
     """A short, stable merchant name shared by every transaction from the same place:
-    'PURCHASE AUTHORIZED ON 10/04 WONDER WASH 541-683… CARD 1190' -> 'Wonder Wash',
+    'PURCHASE AUTHORIZED ON 10/04 BRIGHT SUDS 555-010… CARD 0000' -> 'Bright Suds',
     'SQ *BLUE BOTTLE COF 4421' -> 'Blue Bottle', 'PayPal Transfer PAYPAL TRANSFER 261012…' -> 'Paypal Transfer'."""
     for pattern, name in _PLATFORMS:
         if pattern.search(memo):
