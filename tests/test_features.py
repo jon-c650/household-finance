@@ -1971,6 +1971,36 @@ class ForecastPageTest(PlanningBase):
         self.assertEqual(self.get(self.alex, url).status_code, 404)
 
 
+class ForecastStopTest(PlanningBase):
+    def test_stop_picked_from_bills(self):
+        checking = self.card.rsplit("/", 1)[1]
+        self.post(self.alex, "/bills", account=checking, name="Bright Park Apartments", amount="1985.40",
+                  due=add_months(TODAY, 1).isoformat(), cadence="Monthly")
+        plan = self.post(self.alex, "/ahead", name="Move").headers["Location"].rsplit("/", 1)[1]
+        html = self.get(self.alex, f"/ahead/{plan}").data.decode()
+        pick = re.search(r'<option value="(Bright Park Apartments::\d+)"', html).group(1)
+        first = add_months(TODAY.replace(day=1), 2).isoformat()[:7]
+        # Exactly what the browser sends: every field, blanks included, with the hidden "How often" left as is.
+        response = self.post(self.alex, f"/ahead/{plan}/add", kind="stop", pick=pick, name="", amount="", every="month",
+                             starts=first, ends="", final="950", note="")
+        self.assertEqual(response.status_code, 302)
+        rows = self.app_rows("SELECT kind, name, amount, final, starts FROM forecast_item")
+        self.assertEqual([(r["kind"], r["name"], r["amount"], r["final"], r["starts"]) for r in rows],
+                         [("stop", "Bright Park Apartments", 198540, 95000, first)])
+        # Typing the name of something you pay now, without an amount, uses its amount too.
+        self.post(self.alex, f"/ahead/{plan}/add", kind="stop", pick="", name="bright park apartments", amount="",
+                  every="month", starts=first, ends="", final="", note="")
+        self.assertEqual(len(self.app_rows("SELECT * FROM forecast_item")), 2)
+        # A mistake is shown next to the form, and what was typed is kept.
+        response = self.post(self.alex, f"/ahead/{plan}/add", kind="cost", name="Mortgage", amount="", every="month",
+                             starts=first, ends="", final="", note="From the estimate")
+        self.assertTrue(response.headers["Location"].endswith("#add"), response.headers["Location"])
+        html = self.get(self.alex, response.headers["Location"].split("localhost")[-1]).data.decode()
+        self.assertIn("Enter the amount", html)
+        self.assertIn('value="Mortgage"', html)
+        self.assertIn('value="From the estimate"', html)
+
+
 class PublicHostTest(unittest.TestCase):
     def test_public_name_is_trusted_only_when_configured(self):
         import tempfile

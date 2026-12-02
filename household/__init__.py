@@ -3660,6 +3660,9 @@ def create_app(config=None):
         name = label(form.get("name", ""), 120)
         if not name:
             raise ValueError("Give the change a name, like Mortgage or Rent.")
+        if not form.get("amount", "").strip():
+            raise ValueError("Enter the amount, like 1850.00." if kind != "stop" else
+                             "Enter what it costs a month now, like 1850.00, or pick it from “Pick something you pay now”.")
         try:
             amount = cents(form.get("amount", ""))
             final = cents(form["final"]) if kind == "stop" and form.get("final", "").strip() else None
@@ -3727,7 +3730,9 @@ def create_app(config=None):
         choices = forecast_months()
         names = dict(choices)
         top = max([max(m["income"], m["spending"]) for m in months] + [1])
-        return show("forecast.html", plan=plan, items=items, months=months, settled=settled, inputs=inputs,
+        draft = session.pop("ahead_draft", None)
+        draft = draft if draft and draft.get("plan") == forecast_id else {}
+        return show("forecast.html", plan=plan, items=items, months=months, settled=settled, inputs=inputs, draft=draft,
                     now=dict(income=income, spending=spending, left=income - spending,
                              rate=(income - spending) / income if income > 0 else None),
                     month_choices=choices, month_names=names, kinds=FORECAST_KINDS, every=FORECAST_EVERY,
@@ -3749,11 +3754,17 @@ def create_app(config=None):
             nonlocal anchor
             if action == "add":
                 fields = dict(form)
+                typed = fields.get("name", "").strip()
                 name, _, monthly = (form.get("pick") or "").rpartition("::")
-                if name and monthly.isdigit() and not form.get("name", "").strip():
+                if name and monthly.isdigit():
                     # Picked from what the household pays now: that's something that stops.
-                    fields.update(kind="stop", name=name, every="month",
-                                  amount=fields.get("amount", "").strip() or f"{int(monthly) / 100:.2f}")
+                    fields.update(kind="stop", every="month", name=typed or name)
+                elif fields.get("kind") == "stop" and typed:
+                    # Typed the name of something paid now: use what it costs.
+                    known = next((c for c in stop_choices() if c["name"].casefold() == typed.casefold()), None)
+                    monthly = str(known["monthly"]) if known else ""
+                if fields.get("kind") == "stop" and monthly.isdigit() and not fields.get("amount", "").strip():
+                    fields["amount"] = f"{int(monthly) / 100:.2f}"
                 f = forecast_item_fields(fields)
                 sql("""INSERT INTO forecast_item (id, forecast, kind, name, amount, every, starts, ends, final, estimate,
                        note, bill, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)""",
@@ -3795,7 +3806,12 @@ def create_app(config=None):
             db().commit()
         except ValueError as exc:
             db().rollback()
-            flash(str(exc), "error")
+            if action == "add":  # shown next to the form, with what was typed still filled in
+                session["ahead_draft"] = dict({k: v[:300] for k, v in form.items() if k != "csrf"},
+                                              plan=forecast_id, error=str(exc))
+                anchor = "add"
+            else:
+                flash(str(exc), "error")
             target = forecast_id
         if target is None:
             return redirect(url_for("forecasts"))
