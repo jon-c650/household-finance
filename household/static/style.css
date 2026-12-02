@@ -849,3 +849,21 @@ form[data-autosave] select { min-width: 10.5rem; }
 .select-swatch { display: inline-flex; align-items: center; gap: .45rem; }
 a.entry-link { color: inherit; text-decoration: none; }
 a.entry-link:hover { color: var(--brand-ink); text-decoration: underline; }
+
+/* Compare months */
+.compare-pick { display: flex; flex-wrap: wrap; align-items: flex-end; gap: .6rem 1rem; }
+.compare-pick label { display: grid; gap: .3rem; }
+.compare-vs { padding-bottom: .55rem; color: var(--muted); font-weight: 650; }
+.compare-pick a { padding-bottom: .55rem; }
+.compare-pick + .small-note { margin: .8rem 0 0; }
+.compare-legend { display: flex; align-items: center; gap: .4rem; margin: 0; font-size: .82rem; color: var(--ink-2); }
+.compare-legend .key { width: .8rem; height: .5rem; border-radius: 999px; background: linear-gradient(90deg, var(--c1), var(--c2), var(--c4)); }
+.compare-legend .key.b { margin-left: .5rem; background: #a9b4c4; }
+.compare-bars { display: grid; gap: 3px; max-width: 22rem; margin-top: .3rem; }
+.compare-bars .bar { height: 6px; margin: 0; }
+.bar.b-then > span { background: #a9b4c4; }
+.compare-table td, .compare-table th { vertical-align: top; }
+.compare-table tfoot th { border-top: 2px solid var(--border-strong); }
+.delta { font-weight: 680; white-space: nowrap; color: var(--muted); }
+.delta.up { color: var(--critical-ink); }
+.delta.down { color: var(--good-ink); }

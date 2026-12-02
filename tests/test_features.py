@@ -243,6 +243,34 @@ class FeatureTest(HouseholdCase):
         self.post(self.alex, "/rules/apply")
         self.assertRegex(self.get(self.alex, account).data.decode(), r'<option[^>]*\bselected\b[^>]*>Income')
 
+    def test_compare_months(self):
+        from household.finance import add_months
+        self.post(self.alex, "/accounts", name="Visa", owner="0", kind="Credit card", institution="Citi",
+                  opened=D(120), opening="0")
+        account = re.search(r'href="(/accounts/[a-f0-9]+)">Visa', self.get(self.alex, "/").data.decode()).group(1)
+        first = TODAY.replace(day=1)
+        last_month, before = add_months(first, -1), add_months(first, -2)
+        for when, memo, amount, category in ((last_month, "SAFEWAY", "-120.00", "Groceries"),
+                                             (last_month, "CHIPOTLE", "-30.00", "Dining"),
+                                             (before, "SAFEWAY", "-100.00", "Groceries"),
+                                             (before, "CINEMA", "-25.00", "Entertainment")):
+            self.post(self.alex, account + "/entry", posted=when.replace(day=2).isoformat(), memo=memo,
+                      amount=amount, category=category)
+        page = self.get(self.alex, "/reports/compare").data.decode()
+        self.assertIn(f"{last_month:%B %Y} vs {before:%B %Y}", page)
+        self.assertIn("$150.00", page)
+        self.assertIn("$125.00", page)
+        self.assertIn("+$25.00", page)  # total change
+        self.assertIn("+$20.00", page)  # groceries
+        self.assertIn("−$25.00", page)  # entertainment dropped
+        self.assertIn('href="/reports/compare"', page)  # tab in the Spending section
+        swapped = self.get(self.alex, f"/reports/compare?a={before:%Y-%m}&b={last_month:%Y-%m}").data.decode()
+        self.assertIn(f"{before:%B %Y} vs {last_month:%B %Y}", swapped)
+        self.assertIn("−$25.00", swapped)
+        current = self.get(self.alex, f"/reports/compare?a={first:%Y-%m}&b={last_month:%Y-%m}").data.decode()
+        self.assertIn("isn't over yet", current)
+        self.assertEqual(self.get(self.alex, "/reports/compare?a=nonsense").status_code, 200)
+
     def test_transaction_detail_page(self):
         account = self.account("Visa")
         for n, amount in ((40, "-30.00"), (20, "-50.00"), (3, "-40.00")):

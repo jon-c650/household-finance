@@ -1,0 +1,64 @@
+{% extends "base.html" %}
+{% from "forms.html" import scope_picker %}
+{% from "icons.html" import icon %}
+{% from "charts.html" import bar, catlink %}
+{% block title %}Compare months{% endblock %}
+{% macro delta(value) %}{% if value > 0 %}<span class="delta up">+{{ value|money }}</span>{% elif value < 0 %}<span class="delta down">−{{ (-value)|money }}</span>{% else %}<span class="delta">Same</span>{% endif %}{% endmacro %}
+{% block content %}
+{% set keep = dict(view=scope if scope != 'all' else None) %}
+<div class="page-head">
+  <div><p class="eyebrow">Spending, side by side</p><h1>{{ a.label }} vs {{ b.label }}</h1></div>
+  <div class="report-head-tools">{{ scope_picker('compare_months', scope) }}</div>
+</div>
+
+<section class="panel">
+  <form class="compare-pick" method="get" action="{{ url_for('compare_months') }}">
+    <input type="hidden" name="view" value="{{ scope }}">
+    <label>Month<select name="a">{% for key, text in choices %}<option value="{{ key }}" {% if key == a.key %}selected{% endif %}>{{ text }}</option>{% endfor %}</select></label>
+    <span class="compare-vs" aria-hidden="true">vs</span>
+    <label>Compared with<select name="b">{% for key, text in choices %}<option value="{{ key }}" {% if key == b.key %}selected{% endif %}>{{ text }}</option>{% endfor %}</select></label>
+    <button class="primary">Compare</button>
+    <a href="{{ url_for('compare_months', a=b.key, b=a.key, view=scope) }}">Swap</a>
+  </form>
+  {% if in_progress %}
+  <p class="muted small-note">{% if cut %}{{ a.label }} isn't over yet, so this compares {{ a.through }} with the same days of {{ b.label }} ({{ b.through }}). <a href="{{ url_for('compare_months', a=a.key, b=b.key, view=scope, full=1) }}">Compare with all of {{ b.label }}</a>
+    {% else %}{{ a.label }} isn't over yet ({{ a.through }}), compared with all of {{ b.label }}. <a href="{{ url_for('compare_months', a=a.key, b=b.key, view=scope) }}">Compare the same days instead</a>{% endif %}</p>
+  {% endif %}
+</section>
+
+<div class="metrics four">
+  <section class="tile featured"><h2>Spent in {{ a.short }}</h2><p class="figure">{{ a.spent|money }}</p><small>{{ a.count }} purchase{{ 's' if a.count != 1 }}{% if a.through %} · {{ a.through }}{% endif %}</small></section>
+  <section class="tile"><h2>Spent in {{ b.short }}</h2><p class="figure">{{ b.spent|money }}</p><small>{{ b.count }} purchase{{ 's' if b.count != 1 }}{% if b.through %} · {{ b.through }}{% endif %}</small></section>
+  <section class="tile"><h2>Difference</h2><p class="figure">{{ delta(change) }}</p>
+    <small>{% if change > 0 %}{{ a.short }} cost more{% elif change < 0 %}{{ a.short }} cost less{% else %}No change{% endif %}{% if b.spent and change %}, {{ '%.0f'|format((change|abs) * 100 / b.spent) }}% {{ 'more' if change > 0 else 'less' }}{% endif %}</small></section>
+  <section class="tile"><h2>Income</h2><p class="figure">{{ a.income|money }}</p><small>{{ b.income|money }} in {{ b.short }}</small></section>
+</div>
+
+<section class="panel">
+  <div class="section-head"><h2>By category</h2>
+    <p class="compare-legend"><span class="key a"></span>Top bar: {{ a.short }} <span class="key b"></span>Gray bar: {{ b.short }}</p></div>
+  {% if categories %}
+  <div class="table-scroll"><table class="compare-table"><thead><tr><th>Category</th><th class="end">{{ a.short }}</th><th class="end">{{ b.short }}</th><th class="end">Change</th></tr></thead>
+    <tbody>{% for r in categories %}<tr>
+      <td>{{ catlink(r.name, a.first, a.last, keep) }}
+        <div class="compare-bars">{{ bar(r.a, top, 'c' ~ (r.name|cat)) }}{{ bar(r.b, top, 'b-then') }}</div></td>
+      <td class="end amount">{{ r.a|money }}</td><td class="end amount muted">{{ r.b|money }}</td><td class="end">{{ delta(r.change) }}</td>
+    </tr>{% endfor %}</tbody>
+    <tfoot><tr><th>Total</th><th class="end amount">{{ a.spent|money }}</th><th class="end amount">{{ b.spent|money }}</th><th class="end">{{ delta(change) }}</th></tr></tfoot>
+  </table></div>
+  <p class="muted small-note">Click a category to see its {{ a.label }} transactions. Transfers and income aren't counted as spending.</p>
+  {% else %}<p class="muted empty">No spending in either month.</p>{% endif %}
+</section>
+
+{% if merchants %}
+<section class="panel">
+  <div class="section-head"><h2>Biggest changes by merchant</h2></div>
+  <div class="table-scroll"><table class="compare-table"><thead><tr><th>Merchant</th><th class="end">{{ a.short }}</th><th class="end">{{ b.short }}</th><th class="end">Change</th></tr></thead>
+    <tbody>{% for m in merchants %}<tr>
+      <td><a href="{{ url_for('reports', q=m.name, start=b.first if b.first < a.first else a.first, end=a.last if a.last > b.last else b.last, view=keep.view) }}">{{ m.name }}</a></td>
+      <td class="end amount">{{ m.a|money }}</td><td class="end amount muted">{{ m.b|money }}</td><td class="end">{{ delta(m.change) }}</td>
+    </tr>{% endfor %}</tbody>
+  </table></div>
+</section>
+{% endif %}
+{% endblock %}

@@ -2560,6 +2560,72 @@ def create_app(config=None):
         mail = mail_config()
         return show("reports.html", can_email=bool(mail and mail["enabled"]), email_to=report_recipients(), **context)
 
+    @app.get("/reports/compare")
+    def compare_months():
+        """Two months side by side: totals, every category, and the merchants that changed most."""
+        today = date.today()
+        this_month = today.replace(day=1)
+        earliest = sql("SELECT MIN(posted) AS d FROM entry").fetchone()["d"]
+        year_back = add_months(this_month, -12)
+        first_month = min(date.fromisoformat(earliest).replace(day=1), year_back) if earliest else year_back
+        choices, cursor = [], this_month
+        while cursor >= first_month and len(choices) < 36:
+            choices.append((cursor.isoformat()[:7], cursor.strftime("%B %Y") + (" (so far)" if cursor == this_month else "")))
+            cursor = (cursor - timedelta(days=1)).replace(day=1)
+        valid = {key for key, _ in choices}
+        last_month = (this_month - timedelta(days=1)).replace(day=1)
+        default_a = last_month if last_month.isoformat()[:7] in valid else this_month
+        default_b = (default_a - timedelta(days=1)).replace(day=1)
+        a_key = request.args.get("a") if request.args.get("a") in valid else default_a.isoformat()[:7]
+        b_key = request.args.get("b") if request.args.get("b") in valid else default_b.isoformat()[:7]
+        full = request.args.get("full") == "1"
+        clause, params = scope_clause()
+        owner = params[0] if params else None
+
+        def month(key, cut_day=None):
+            first, last = month_range(key)
+            if last > today:
+                last = today
+            partial = last < month_range(key)[1]
+            if cut_day:
+                last = min(last, first.replace(day=min(cut_day, month_range(key)[1].day)))
+                partial = True
+            rows = activity_rows(first.isoformat(), last.isoformat(), owner=owner)
+            spend = [r for r in rows if is_spending(r)]
+            cats, shops = {}, {}
+            for r in spend:
+                cats[r["category"]] = cats.get(r["category"], 0) - r["amount"]
+                name = merchant_key(r["memo"])
+                shops[name] = shops.get(name, 0) - r["amount"]
+            return dict(key=key, first=first.isoformat(), last=last.isoformat(), partial=partial,
+                        label=first.strftime("%B %Y"), short=first.strftime("%b"),
+                        through=f"{first:%b} {first.day}–{last.day}" if partial else None,
+                        spent=-sum(r["amount"] for r in spend), count=len(spend),
+                        income=sum(r["amount"] for r in rows if r["category"] == "Income"),
+                        categories=cats, merchants=shops)
+
+        a = month(a_key)
+        # A month still in progress is compared with the same days of the other month, unless asked otherwise.
+        cut = int(a["last"][8:]) if a["partial"] and b_key != a_key and not full else None
+        b = month(b_key, cut)
+        if a["short"] == b["short"]:
+            a["short"], b["short"] = a["key"], b["key"]
+        top = max([*a["categories"].values(), *b["categories"].values(), 1])
+        categories = sorted(
+            (dict(name=c, a=a["categories"].get(c, 0), b=b["categories"].get(c, 0),
+                  change=a["categories"].get(c, 0) - b["categories"].get(c, 0))
+             for c in set(a["categories"]) | set(b["categories"])),
+            key=lambda r: (-max(r["a"], r["b"]), r["name"]))
+        merchants = sorted(
+            (dict(name=m, a=a["merchants"].get(m, 0), b=b["merchants"].get(m, 0),
+                  change=a["merchants"].get(m, 0) - b["merchants"].get(m, 0))
+             for m in set(a["merchants"]) | set(b["merchants"])),
+            key=lambda r: -abs(r["change"]))
+        merchants = [m for m in merchants if abs(m["change"]) >= 100][:10]
+        return show("compare.html", a=a, b=b, choices=choices, categories=categories, merchants=merchants,
+                    top=top, change=a["spent"] - b["spent"], cut=cut, full=full,
+                    in_progress=a_key == this_month.isoformat()[:7] and b_key != a_key)
+
     # ------------------------------------------------------------------ transfers to accounts not in the app
     def outside_groups(months=6):
         """Unmatched transfers from the last ``months`` months, grouped by merchant, newest first."""
