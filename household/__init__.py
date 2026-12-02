@@ -656,8 +656,25 @@ def create_app(config=None):
             lines.append(f"Paying only the minimums: debt-free in {r['minimum']['date']} ({r['minimum']['months']} months), "
                          f"{money(r['minimum']['interest'])} in interest.")
         if view["best"]:
-            lines.append(f"Lowest-cost plan{' that clears every deferred-interest promo' if any(d['promos'] for d in rows if d['included']) else ''}: {title(view['best'])}.")
+            deferred = any(p["deferred"] for d in rows if d["included"] for p in d["promos"])
+            lines.append(f"Lowest-cost plan{' that clears every deferred-interest promo' if deferred else ''}: {title(view['best'])}.")
         lines.append(f"The household chose the {title(chosen)} plan.")
+        # The differences the AI is likely to mention, worked out here so it never has to subtract.
+        base = r[chosen]
+        if base["finished"]:
+            others = [(f"The {title(k)} plan", r[k]) for k in payoff.STRATEGIES if k != chosen]
+            others.append(("Paying only the minimums", r["minimum"]))
+            for label, x in others:
+                if not x["finished"]:
+                    continue
+                cost = x["interest"] - base["interest"]
+                months = x["months"] - base["months"]
+                span = lambda n: f"{n} month{'s' if n != 1 else ''}"
+                interest = (f"costs {money(cost)} more in interest than" if cost > 0 else
+                            f"costs {money(-cost)} less in interest than" if cost < 0 else "costs the same interest as")
+                timing = (f"finishes {span(months)} later" if months > 0 else
+                          f"finishes {span(-months)} sooner" if months < 0 else "finishes the same month")
+                lines.append(f"{label} {interest} the {title(chosen)} plan and {timing}.")
         more, base = view["more"], r[chosen]
         if more["date"] and base["finished"]:
             lines.append(f"Paying $100.00 more a month on the {title(chosen)} plan: debt-free in {more['date']} "
@@ -667,7 +684,7 @@ def create_app(config=None):
         estimated = r[chosen]["estimated"]
         if estimated:
             lines.append("Minimum payments were estimated (not entered) for: " + ", ".join(estimated) + ".")
-        return lines
+        return list(dict.fromkeys(lines))  # the same sentence twice adds nothing
 
     @app.get("/debt")
     def debt_plan():

@@ -323,6 +323,7 @@ no greeting, no headings, no bullet points.
 - You may mention one spending category from the facts as a place extra money could come from,
   and what paying $100.00 more a month would do, if those facts are given.
 Copy every dollar amount, percentage, number of months and date exactly as written in the facts.
+The facts already include the differences between plans; use those instead of working any out.
 Do not calculate, round, estimate or invent any number, and do not mention anything not in the facts.
 Don't promise outcomes, and don't give investment or tax advice.
 

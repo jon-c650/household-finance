@@ -2175,6 +2175,25 @@ class DebtPageTest(AdminBase):
         self.post(self.alex, "/debt/plan", extra="200", strategy="avalanche", **{f"include_{self.ids['Visa']}": "1"})
         self.assertIn("have changed since the last explanation", self.get(self.alex, "/debt").data.decode())
 
+    def test_ai_explanation_can_quote_differences_between_plans(self):
+        visa, store = self.ids["Visa"], self.ids["Store card"]
+        self.post(self.alex, f"/debt/{visa}/terms", apr="21.99", minimum="35")
+        self.post(self.alex, f"/debt/{store}/terms", apr="29.99", minimum="40")
+        self.post(self.alex, "/debt/plan", extra="50", strategy="avalanche",
+                  **{f"include_{visa}": "1", f"include_{store}": "1"})
+        with mock.patch.dict(os.environ, {"OLLAMA_URL": "http://ollama.lan:11434"}), \
+                mock.patch.object(ai_helpers, "call_json", return_value={"summary": "Fine."}) as asked:
+            self.post(self.alex, "/debt/explain")
+        facts = asked.call_args[0][1]
+        line = re.search(r"- (The Snowball plan costs (\$[\d,.]+) more in interest than the Avalanche plan and finishes 1 month later\.)", facts)
+        self.assertTrue(line, facts)
+        self.assertEqual(len(re.findall(r"^- (.*)$", facts, re.M)), len(set(re.findall(r"^- (.*)$", facts, re.M))))
+        quoted = f"Avalanche saves {line.group(2)} in interest over Snowball."
+        with mock.patch.dict(os.environ, {"OLLAMA_URL": "http://ollama.lan:11434"}), \
+                mock.patch.object(ai_helpers, "call_json", return_value={"summary": quoted}):
+            self.post(self.alex, "/debt/explain")
+        self.assertIn(quoted, self.get(self.alex, "/debt").data.decode())
+
     def test_weekly_status_and_promo_reminder(self):
         store = self.ids["Store card"]
         self.post(self.alex, f"/debt/{store}/terms", apr="29.99", minimum="90")
