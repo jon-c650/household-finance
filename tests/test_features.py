@@ -20,7 +20,7 @@ from household import simplefin
 from household import mailer
 from household import websearch
 from household.statements import read_statement
-from household.finance import (merchant_key, allocate, budget_status, detect_recurring, flow_ratio, goal_progress,
+from household.finance import (merchant_key, add_months, goal_speedup, allocate, budget_status, detect_recurring, flow_ratio, goal_progress,
                                guess_category, parse_ofx, savings_plan,
                                parse_receipt_text, preset_range)
 
@@ -855,6 +855,48 @@ class SavingsChartTest(PlanningBase):
             response = self.get(self.alex, f"/savings?view={view}")
             self.assertEqual(response.status_code, 200)
             self.assertIn(b"$15,000.00", response.data)
+
+
+class SavingsTipsTest(PlanningBase):
+    def test_speedup_and_month_math(self):
+        goal = dict(left=120000, monthly=10000)
+        self.assertEqual(goal_speedup(goal, 20000), dict(months=4, before=12, sooner=8))
+        self.assertEqual(goal_speedup(dict(left=120000, monthly=None), 30000), dict(months=4, before=None, sooner=None))
+        self.assertIsNone(goal_speedup(dict(left=0, monthly=None), 30000))
+        self.assertEqual(add_months(date(2026, 1, 31), 1), date(2026, 2, 28))
+
+    def test_tips_point_repeat_spending_at_the_goal(self):
+        self.importing([(D(20), "DOORDASH*TACOS", "-250.00"), (D(10), "DD *DOORDASH PIZZA", "-200.00"),
+                        (D(5), "HILTON CHICAGO", "-900.00"), (D(4), "SAFEWAY 1", "-300.00")])
+        for memo, category in (("DOORDASH*TACOS", "Dining"), ("DD *DOORDASH PIZZA", "Dining"),
+                               ("HILTON CHICAGO", "Travel"), ("SAFEWAY 1", "Groceries")):
+            entry = self.app_rows("SELECT id FROM entry WHERE memo=?", (memo,))[0]["id"]
+            self.post(self.alex, f"{self.card}/entry/{entry}/category", category=category)
+        page = self.get(self.alex, "/savings").data.decode()
+        self.assertIn("at <strong>DoorDash</strong> in the last 30 days, over 2 purchases", page)
+        self.assertNotIn("Hilton", page)  # a one-off, not a habit
+        self.assertNotIn("Safeway", page)  # an essential
+        self.assertIn("Set a goal", page)  # no goal yet
+        self.post(self.alex, "/savings", name="Beach trip", target="1800", target_date=add_months(TODAY, 12).isoformat(),
+                  account="", saved="0", priority="1")
+        page = self.get(self.alex, "/savings").data.decode()
+        self.assertIn("would reach <strong>Beach trip</strong>", page)
+        self.assertIn("months sooner", page)
+
+    def test_goal_wizard_steps(self):
+        self.assertIn("What are you saving for?", self.get(self.alex, "/savings/new").data.decode())
+        step2 = self.get(self.alex, "/savings/new?kind=vacation").data.decode()
+        self.assertIn('value="Vacation"', step2)
+        bad = self.get(self.alex, "/savings/new?kind=vacation&name=Trip&target=0&when=6&review=1").data.decode()
+        self.assertIn("Enter how much you want to save.", bad)
+        review = self.get(self.alex, "/savings/new?kind=vacation&name=Beach+trip&target=1200&when=6&review=1").data.decode()
+        self.assertIn("$200.00 a month", review)  # six deposits, this month included
+        last = add_months(TODAY.replace(day=1), 5)
+        end = last.replace(day=calendar.monthrange(last.year, last.month)[1]).isoformat()
+        self.assertIn(f'name="target_date" value="{end}"', review)
+        self.post(self.alex, "/savings", name="Beach trip", target="1200.00", target_date=end, account="", saved="", priority="2")
+        self.assertEqual(self.app_rows("SELECT name, target, target_date, priority FROM savings_goal"),
+                         [dict(name="Beach trip", target=120000, target_date=end, priority=2)])
 
 
 class PartialMonthTest(PlanningBase):

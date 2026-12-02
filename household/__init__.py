@@ -35,7 +35,7 @@ from . import mailer
 from . import websearch
 from . import payoff
 from .finance import (ASSET_KINDS, CATEGORIES, DEBTS, ESSENTIAL, INSTITUTIONS, KIND_GROUPS, KINDS, MAX_FILE, MONTHS_PER,
-                      NON_SPENDING, SAVINGS_KINDS, allocate, goal_progress, savings_plan,
+                      NON_SPENDING, SAVINGS_KINDS, add_months, allocate, goal_progress, goal_speedup, months_between, savings_plan,
                       budget_status, category_slot, cents, columns, day, detect_recurring, donut, flow_ratio, guess_category,
                       merchant_aliases, merchant_key, paired_columns, rule_pattern, import_rows, keyed_rows, label, next_due, parse_ofx,
                       plan_values, preset_range, scenario)
@@ -3156,10 +3156,101 @@ def create_app(config=None):
         goals = goals_with_progress()
         essentials = essential_monthly()
         total = sum(a["balance"] for a in accounts)
-        return show("savings.html", accounts=accounts, total=total, added_month=sum(a["added_month"] for a in accounts),
+        return show("savings.html", tips=savings_tips(owner), accounts=accounts, total=total, added_month=sum(a["added_month"] for a in accounts),
                     added_avg=added_avg, trend=columns(points) if len(points) > 1 else None, goals=goals,
                     essentials=essentials, all_accounts=list(sql("SELECT id, name, kind FROM account ORDER BY name")),
                     savings_kinds=SAVINGS_KINDS)
+
+    def savings_tips(owner=None, days=30, limit=3):
+        """Where the last ``days`` of flexible spending went, by repeat merchant, and what redirecting it
+        would do for the first unfinished goal. Every figure is worked out here from the ledger,
+        never by an AI."""
+        end = date.today()
+        start = end - timedelta(days=days - 1)
+        names, merchants = merchant_names(), {}
+        for row in activity_rows(start.isoformat(), end.isoformat()):
+            if owner is None:
+                weight = 1
+            else:
+                weight = 1 if row["owner"] == owner else (0.5 if row["owner"] == 0 and row["account"] else 0)
+            if not weight or not is_spending(row) or row["category"] in ESSENTIAL or row["category"] in (OUTSIDE, "Uncategorized"):
+                continue
+            name = names.get(row["memo"]) or merchant_key(row["memo"])
+            item = merchants.setdefault(name, dict(merchant=name, category=row["category"], total=0, count=0))
+            item["total"] += int(-row["amount"] * weight)
+            item["count"] += row["amount"] < 0
+        goals = [g for g in goals_with_progress() if not g["done"]]
+        goals.sort(key=lambda g: (g["priority"], g["created"]))
+        goal = goals[0] if goals else None
+        tips = []
+        for item in sorted(merchants.values(), key=lambda m: -m["total"]):
+            # A habit, not a one-off like a hotel stay: at least two purchases, and $50 or more in all.
+            if item["total"] < 5000 or item["count"] < 2 or len(tips) >= limit:
+                continue
+            half = item["total"] // 2
+            tips.append(dict(item, half=half, goal=goal,
+                             full_effect=goal_speedup(goal, item["total"]) if goal else None,
+                             half_effect=goal_speedup(goal, half) if goal else None))
+        return dict(tips=tips, days=days, goal=goal)
+
+    GOAL_KINDS = {
+        "emergency": dict(emoji="🛟", title="Emergency fund", blurb="A cushion for surprises like a car repair or a lost paycheck."),
+        "vacation": dict(emoji="✈️", title="Vacation", blurb="A trip paid for before you go, not after."),
+        "gifts": dict(emoji="🎁", title="Holidays & gifts", blurb="Birthdays and the holidays, without the January card bill."),
+        "car": dict(emoji="🚗", title="Car", blurb="A down payment, a replacement, or repairs down the road."),
+        "home": dict(emoji="🔨", title="Home project", blurb="A repair or improvement you know is coming."),
+        "purchase": dict(emoji="🛍️", title="Big purchase", blurb="Furniture, a computer, anything worth saving up for."),
+        "other": dict(emoji="⭐", title="Something else", blurb="Name it yourself."),
+    }
+    GOAL_WHEN = (("3", "3 months"), ("6", "6 months"), ("12", "1 year"), ("24", "2 years"), ("none", "No date"))
+
+    @app.get("/savings/new")
+    def goal_wizard():
+        """A three-step way to add a goal: what it's for, how much and by when, then where the money is."""
+        args = request.args
+        kind = args.get("kind") if args.get("kind") in GOAL_KINDS else None
+        essentials = essential_monthly() if kind == "emergency" else 0
+        context = dict(kinds=GOAL_KINDS, kind=kind, when_options=GOAL_WHEN, essentials=essentials, step=1, error=None,
+                       name=args.get("name", "").strip()[:80], target_text=args.get("target", "").strip(),
+                       when=args.get("when", "6"), date_text=args.get("date", ""))
+        if kind:
+            context["step"] = 2
+            if not context["name"]:
+                context["name"] = GOAL_KINDS[kind]["title"] if kind != "other" else ""
+            if not context["target_text"] and essentials:
+                context["target_text"] = "%.2f" % (essentials * 3 / 100)
+        if kind and args.get("review"):
+            try:
+                if not context["name"]:
+                    raise ValueError("Give the goal a name.")
+                target = cents(context["target_text"])
+                if target <= 0:
+                    raise ValueError("Enter how much you want to save.")
+                today = date.today()
+                if context["when"] == "date":
+                    target_date = day(context["date_text"])
+                    if target_date <= today.isoformat():
+                        raise ValueError("Pick a date in the future.")
+                elif context["when"] == "none":
+                    target_date = None
+                elif context["when"] in dict(GOAL_WHEN):
+                    # "6 months" means six monthly deposits, this month included: done by the end of the sixth month.
+                    last = add_months(today.replace(day=1), int(context["when"]) - 1)
+                    target_date = last.replace(day=calendar.monthrange(last.year, last.month)[1]).isoformat()
+                else:
+                    raise ValueError("Choose when you'd like to reach it.")
+            except (ValueError, KeyError) as exc:
+                context["error"] = str(exc) if isinstance(exc, ValueError) else "Check the amount and date."
+            else:
+                months = months_between(today, date.fromisoformat(target_date)) if target_date else None
+                accounts = savings_accounts()
+                label_date = date.fromisoformat(target_date) if target_date else None
+                context.update(step=3, target=target, target_date=target_date, months=months,
+                               target_label=f"{label_date:%B} {label_date.day}, {label_date.year}" if label_date else None,
+                               monthly=-(-target // months) if months else None, accounts=accounts,
+                               all_accounts=list(sql("SELECT id, name, kind FROM account ORDER BY name")),
+                               tips=savings_tips(limit=1)["tips"])
+        return show("goal_wizard.html", **context)
 
     @app.post("/savings/<goal_id>/delete")
     def delete_goal(goal_id):

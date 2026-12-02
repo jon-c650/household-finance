@@ -15,11 +15,12 @@
     <div class="wide"><button class="primary">{{ 'Save goal' if goal else 'Add goal' }}</button></div>
   </form>
 {% endmacro %}
+{% macro effect(e, goal) %}{% if e.sooner %}reach <strong>{{ goal.name }}</strong> {{ e.sooner }} month{{ 's' if e.sooner != 1 }} sooner ({{ e.months }} instead of {{ e.before }}){% elif e.before %}keep <strong>{{ goal.name }}</strong> on its {{ e.before }}-month track{% else %}cover the {{ goal.left|money }} left for <strong>{{ goal.name }}</strong> in {{ e.months }} month{{ 's' if e.months != 1 }}{% endif %}{% endmacro %}
 {% block title %}Savings{% endblock %}
 {% block content %}
 <div class="page-head">
   <div><p class="eyebrow">Savings, money market, CDs, investment and retirement accounts</p><h1>Savings</h1></div>
-  <div class="inline wrap"><a class="button-link" href="{{ url_for('savings_plan_page') }}">{{ icon('target') }} How much can we save?</a>{{ scope_picker('savings', scope) }}</div>
+  <div class="inline wrap"><a class="button-link primary-link" href="{{ url_for('goal_wizard') }}">{{ icon('plus') }} New goal</a><a class="button-link" href="{{ url_for('savings_plan_page') }}">{{ icon('target') }} How much can we save?</a>{{ scope_picker('savings', scope) }}</div>
 </div>
 <div class="metrics four">
   <section class="tile featured"><span class="tile-icon">{{ icon('bank') }}</span><h2>Total saved</h2><p class="figure">{{ total|money }}</p><small>{{ accounts|length }} account{{ 's' if accounts|length != 1 }}</small></section>
@@ -27,6 +28,25 @@
   <section class="tile"><span class="tile-icon violet">{{ icon('calendar') }}</span><h2>Average per month</h2><p class="figure {{ 'negative' if added_avg < 0 }}">{{ added_avg|money }}</p><small>Over the last 6 full months</small></section>
   <section class="tile"><span class="tile-icon orange">{{ icon('target') }}</span><h2>Goals</h2><p class="figure">{{ goals|selectattr('done')|list|length }} of {{ goals|length }}</p><small>reached</small></section>
 </div>
+
+{% if tips.tips %}
+<section class="panel tips-panel">
+  <div class="section-head"><h2>{{ icon('sparkle') }} Ways to reach your goals faster</h2><small>From the last {{ tips.days }} days of spending</small></div>
+  {% for t in tips.tips %}
+  <div class="tip">
+    <p class="tip-lead">You spent <strong>{{ t.total|money }}</strong> at <strong>{{ t.merchant }}</strong> in the last {{ tips.days }} days, over {{ t.count }} purchases.</p>
+    {% if t.goal and t.full_effect %}
+    <p>Skipping it and putting that toward your goal each month would {{ effect(t.full_effect, t.goal) }}.
+      {% if t.half_effect %}Even cutting it in half, about {{ t.half|money }} a month, would {{ effect(t.half_effect, t.goal) }}.{% endif %}</p>
+    {% else %}
+    <p>That's about {{ t.total|money }} a month. <a href="{{ url_for('goal_wizard') }}">Set a goal</a> to see how much sooner it could get you there.</p>
+    {% endif %}
+    <small><a class="cat c{{ t.category|cat }}" href="{{ url_for('reports', q=t.merchant, preset='month') }}">{{ t.category }}</a></small>
+  </div>
+  {% endfor %}
+  <p class="muted small-note">The app works these out from your transactions, so every figure is exact. {% if tips.goal %}They use your top-priority goal still in progress, {{ tips.goal.name }}.{% endif %} Essentials like groceries, housing and gas aren't suggested.</p>
+</section>
+{% endif %}
 
 <div class="columns">
   <section class="panel">
@@ -61,7 +81,9 @@
     <details class="budget-edit"><summary>Edit</summary>{{ goal_form(g) }}
       <form method="post" action="{{ url_for('delete_goal', goal_id=g.id) }}" data-confirm="Delete this goal? Your accounts are not affected.">{{ csrf() }}<button class="quiet">Delete goal</button></form></details>
   </div>
-  {% else %}<p class="muted">No goals yet. Add one below. Common first goals are an emergency fund, a vacation, a car, or a home down payment.</p>{% endfor %}
+  {% else %}<div class="empty-state"><p class="muted">No goals yet. Small ones count: a trip, the holidays, a cushion for car repairs.</p>
+    <a class="button-link primary-link" href="{{ url_for('goal_wizard') }}">{{ icon('plus') }} Start a goal</a></div>{% endfor %}
+  {% if goals %}<p class="form-top"><a class="button-link" href="{{ url_for('goal_wizard') }}">{{ icon('plus') }} New goal</a></p>{% endif %}
 </section>
 
 {% if essentials %}
@@ -83,8 +105,7 @@
 </section>
 {% endif %}
 
-<section class="panel">
-  <h2>Add a goal</h2>
-  {{ goal_form() }}
+<section class="panel tools">
+  <details><summary>Add a goal by hand</summary>{{ goal_form() }}</details>
 </section>
 {% endblock %}

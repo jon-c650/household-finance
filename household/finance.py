@@ -647,6 +647,26 @@ def goal_progress(goals, balances, today=None):
     return result
 
 
+def goal_speedup(goal, extra):
+    """What putting ``extra`` more cents a month toward a goal (a goal_progress row) does:
+    how many months it would then take, and how many sooner that is than its current plan."""
+    left = goal["left"]
+    if left <= 0 or extra <= 0:
+        return None
+    current = goal["monthly"] or 0
+    months = -(-left // (current + extra))
+    before = -(-left // current) if current else None
+    return dict(months=months, before=before, sooner=(before - months) if before else None)
+
+
+def add_months(start, n):
+    """The same day ``n`` months later, or the month's last day when it is shorter."""
+    index = start.year * 12 + start.month - 1 + n
+    year, month = divmod(index, 12)
+    month += 1
+    return date(year, month, min(start.day, calendar.monthrange(year, month)[1]))
+
+
 def savings_plan(income, fixed, variable, buffer_pct=5, cut_pct=0):
     """How much is left to save each month after fixed bills, everyday spending and a
     cushion for irregular costs. All amounts are monthly cents."""

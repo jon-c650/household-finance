@@ -1,0 +1,68 @@
+{% extends "base.html" %}
+{% from "forms.html" import csrf %}
+{% from "icons.html" import icon %}
+{% block title %}New savings goal{% endblock %}
+{% block content %}
+<a class="back" href="{{ url_for('savings') }}">← Savings</a>
+<div class="wizard">
+  <ol class="wizard-steps" aria-label="Steps">
+    {% for n, text in [(1, 'What for'), (2, 'How much'), (3, 'Where it goes')] %}
+    <li class="{{ 'done' if n < step else 'current' if n == step else '' }}" {% if n == step %}aria-current="step"{% endif %}><span>{{ icon('check') if n < step else n }}</span>{{ text }}</li>
+    {% endfor %}
+  </ol>
+
+  {% if step == 1 %}
+  <section class="panel wizard-panel">
+    <h1>What are you saving for?</h1>
+    <p class="muted">Pick the closest one. You can name it anything on the next step.</p>
+    <div class="goal-kinds">
+      {% for key, k in kinds.items() %}
+      <a class="goal-kind" href="{{ url_for('goal_wizard', kind=key) }}"><span class="goal-emoji" aria-hidden="true">{{ k.emoji }}</span><strong>{{ k.title }}</strong><small>{{ k.blurb }}</small></a>
+      {% endfor %}
+    </div>
+  </section>
+
+  {% elif step == 2 %}
+  <section class="panel wizard-panel">
+    <p class="goal-emoji big" aria-hidden="true">{{ kinds[kind].emoji }}</p>
+    <h1>How much, and by when?</h1>
+    {% if error %}<p class="notice error" role="alert">{{ icon('alert') }}<span>{{ error }}</span></p>{% endif %}
+    <form method="get" action="{{ url_for('goal_wizard') }}" class="wizard-form">
+      <input type="hidden" name="kind" value="{{ kind }}"><input type="hidden" name="review" value="1">
+      <label>Name it<input name="name" maxlength="80" required value="{{ name }}" placeholder="Beach trip"></label>
+      <label>How much ($)<input name="target" inputmode="decimal" required value="{{ target_text }}" placeholder="1,500">
+        {% if essentials %}<small>3 months of your essentials is about {{ (essentials * 3)|money }}; 6 months is {{ (essentials * 6)|money }}. Starting smaller is fine.</small>{% endif %}</label>
+      <fieldset class="when-choices">
+        <legend>Reach it in</legend>
+        {% for value, text in when_options %}<label class="choice"><input type="radio" name="when" value="{{ value }}" {% if when == value %}checked{% endif %}><span>{{ text }}</span></label>{% endfor %}
+        <label class="choice"><input type="radio" name="when" value="date" {% if when == 'date' %}checked{% endif %}><span>A date</span></label>
+        <label class="date-pick">Date (if you chose “A date”)<input type="date" name="date" value="{{ date_text }}"></label>
+      </fieldset>
+      <div class="wizard-actions"><a href="{{ url_for('goal_wizard') }}">← Back</a><button class="primary">Next</button></div>
+    </form>
+  </section>
+
+  {% else %}
+  <section class="panel wizard-panel">
+    <p class="goal-emoji big" aria-hidden="true">{{ kinds[kind].emoji }}</p>
+    <h1>{{ name }}</h1>
+    <p class="wizard-summary">{% if monthly %}Set aside <strong>{{ monthly|money }} a month</strong> to have {{ target|money }} by {{ target_label }}.{% else %}Save toward {{ target|money }} at your own pace.{% endif %}</p>
+    {% if monthly %}<p class="muted small-note">That's about {{ (monthly * 12 // 52)|money }} a week. If you already have some saved, it's less.</p>{% endif %}
+    {% if tips %}{% set t = tips[0] %}
+    <p class="tip-inline">{{ icon('sparkle') }}<span>You spent {{ t.total|money }} at {{ t.merchant }} in the last 30 days.{% if monthly %} Cutting that in half would cover {{ '%.0f'|format([100, t.half * 100 / monthly]|min) }}% of this goal's monthly amount.{% else %} Cutting that in half would add about {{ t.half|money }} a month.{% endif %}</span></p>
+    {% endif %}
+    <form method="post" action="{{ url_for('savings') }}" class="wizard-form">{{ csrf() }}
+      <input type="hidden" name="name" value="{{ name }}"><input type="hidden" name="target" value="{{ '%.2f'|format(target / 100) }}">
+      <input type="hidden" name="target_date" value="{{ target_date or '' }}">
+      <label>Where will the money be?<select name="account"><option value="">I'll track it myself</option>
+        {% for a in accounts %}<option value="{{ a.id }}">{{ a.name }} ({{ a.balance|money }} now)</option>{% endfor %}
+        {% for a in all_accounts if a.kind in ('Checking', 'Cash') %}<option value="{{ a.id }}">{{ a.name }} ({{ a.kind }})</option>{% endfor %}</select>
+        <small>Pick an account and the goal fills from its balance. Several goals can share one account; higher priority fills first.</small></label>
+      <label>Already saved ($, if you're tracking it yourself)<input name="saved" inputmode="decimal" placeholder="0"></label>
+      <label>How important?<select name="priority"><option value="1">High</option><option value="2" selected>Medium</option><option value="3">Low</option></select></label>
+      <div class="wizard-actions"><a href="{{ url_for('goal_wizard', kind=kind, name=name, target=target_text, when=when, date=date_text) }}">← Back</a><button class="primary">{{ icon('check') }} Create goal</button></div>
+    </form>
+  </section>
+  {% endif %}
+</div>
+{% endblock %}
