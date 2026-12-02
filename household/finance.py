@@ -721,3 +721,91 @@ def rule_pattern(memo):
     if len(pattern) < 4 or pattern in GENERIC or len(re.findall(r"[a-z]", pattern)) < 3:
         return None
     return pattern
+
+
+# ---------------------------------------------------------------------------- plan ahead
+FORECAST_KINDS = {"cost": "New cost", "income": "Income change", "stop": "Stops"}
+FORECAST_EVERY = {"month": "Every month", "year": "Once a year", "once": "One time"}
+
+
+def month_key(day):
+    return day.isoformat()[:7]
+
+
+def month_index(key):
+    year, month = key.split("-")
+    return int(year) * 12 + int(month) - 1
+
+
+def month_from_index(index):
+    year, month = divmod(index, 12)
+    return f"{year:04d}-{month + 1:02d}"
+
+
+def forecast_change(item, key):
+    """What ``item`` changes in month ``key``: (income, spending) in cents, or None when it doesn't apply.
+    A stop takes its monthly amount off spending from its first month on; ``final`` is what's still
+    paid in that first month (a last, partial payment such as prorated rent)."""
+    m, first = month_index(key), month_index(item["starts"])
+    last = month_index(item["ends"]) if item.get("ends") else None
+    if m < first or (last is not None and m > last):
+        return None
+    amount = item["amount"]
+    if item["kind"] == "stop":
+        paid = (item.get("final") or 0) if m == first else 0
+        return 0, paid - amount
+    if item["every"] == "once" and m != first:
+        return None
+    if item["every"] == "year" and (m - first) % 12:
+        return None
+    return (amount, 0) if item["kind"] == "income" else (0, amount)
+
+
+def forecast(base_income, base_spending, items, first, count):
+    """Month-by-month income, spending and what's left, starting from today's averages and applying
+    each planned change. ``first`` is a "YYYY-MM" key; all amounts are monthly cents."""
+    months, running, before = [], 0, {}
+    for n in range(count):
+        key = month_from_index(month_index(first) + n)
+        income, spending, changes = base_income, base_spending, []
+        for item in items:
+            change = forecast_change(item, key)
+            if change is None:
+                continue
+            income += change[0]
+            spending += change[1]
+            changes.append(dict(item=item, income=change[0], spending=change[1]))
+        now = {id(c["item"]): (c["income"], c["spending"]) for c in changes}
+        for c in changes:  # new this month, or a different amount from last month
+            c["new"] = before.get(id(c["item"])) != now[id(c["item"])]
+        ended = [i for i in items if id(i) in before and id(i) not in now and i["every"] != "once"]
+        before = now
+        left = income - spending
+        running += left
+        months.append(dict(key=key, label=date(int(key[:4]), int(key[5:]), 1).strftime("%b %Y"), income=income,
+                           spending=spending, left=left, running=running, changes=changes, ended=ended,
+                           rate=(left / income) if income > 0 else None))
+    return months
+
+
+def forecast_settled(base_income, base_spending, items):
+    """A typical month for the long run: once every change has started (and any last partial payment
+    and temporary change is over). Monthly changes count in full, yearly ones are spread over the
+    year and one-time ones are left out."""
+    marks = [month_index(i["starts"]) + (1 if i["kind"] == "stop" and i.get("final") else 0) for i in items]
+    marks += [month_index(i["ends"]) + 1 for i in items if i.get("ends") and i["every"] != "once"]
+    key = month_from_index(max(marks or [0]))
+    income, spending = base_income, base_spending
+    for item in items:
+        if item.get("ends") and month_index(item["ends"]) < month_index(key):
+            continue
+        if item["kind"] == "stop":
+            spending -= item["amount"]
+        elif item["every"] != "once":
+            share = item["amount"] if item["every"] == "month" else item["amount"] // 12
+            if item["kind"] == "income":
+                income += share
+            else:
+                spending += share
+    left = income - spending
+    return dict(key=key, income=income, spending=spending, left=left, rate=(left / income) if income > 0 else None)

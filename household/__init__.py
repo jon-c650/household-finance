@@ -39,7 +39,8 @@ from .finance import (ASSET_KINDS, CATEGORIES, DEBTS, ESSENTIAL, INSTITUTIONS, K
                       NON_SPENDING, SAVINGS_KINDS, add_months, allocate, goal_progress, goal_speedup, months_between, savings_plan,
                       budget_status, category_slot, cents, columns, day, detect_recurring, donut, flow_ratio, guess_category,
                       merchant_aliases, merchant_key, paired_columns, rule_pattern, import_rows, keyed_rows, label, next_due, parse_ofx,
-                      plan_values, preset_range, scenario)
+                      plan_values, preset_range, scenario, FORECAST_EVERY, FORECAST_KINDS, forecast, forecast_settled,
+                      month_from_index, month_index)
 
 
 def create_app(config=None):
@@ -3633,6 +3634,209 @@ def create_app(config=None):
 
         keep = {k: form.get(k) for k in ("months", "buffer", "cut", "income", "fixed", "variable") if form.get(k)}
         return mutation(save, "savings_plan_page", who=who, _anchor="ways", **keep)
+
+    # ------------------------------------------------------------------ plan ahead
+    FORECAST_REACH = 60  # how many months ahead a change can start
+
+    def forecast_months():
+        """Month choices for a change: this month through five years out."""
+        now = month_index(date.today().isoformat()[:7])
+        return [(month_from_index(i), date(i // 12, i % 12 + 1, 1).strftime("%B %Y"))
+                for i in range(now, now + FORECAST_REACH + 1)]
+
+    def get_forecast(forecast_id):
+        return sql("SELECT * FROM forecast WHERE id=?", (forecast_id,)).fetchone() or abort(404)
+
+    def forecast_items(forecast_id):
+        order = {"stop": 0, "cost": 1, "income": 2}
+        return sorted((dict(r) for r in sql("SELECT * FROM forecast_item WHERE forecast=?", (forecast_id,))),
+                      key=lambda i: (i["starts"], order[i["kind"]], i["name"].casefold()))
+
+    def forecast_item_fields(form):
+        kind = form.get("kind", "")
+        every = form.get("every", "month")
+        if kind not in FORECAST_KINDS or every not in FORECAST_EVERY:
+            raise ValueError("Choose what kind of change this is.")
+        name = label(form.get("name", ""), 120)
+        if not name:
+            raise ValueError("Give the change a name, like Mortgage or Rent.")
+        try:
+            amount = cents(form.get("amount", ""))
+            final = cents(form["final"]) if kind == "stop" and form.get("final", "").strip() else None
+        except (ValueError, KeyError):
+            raise ValueError("Enter amounts like 1850 or 1,850.00.") from None
+        if amount <= 0 or (final is not None and final < 0):
+            raise ValueError("Enter amounts as positive numbers.")
+        months = {key for key, _ in forecast_months()}
+        starts, ends = form.get("starts", ""), form.get("ends", "") or None
+        if starts not in months or (ends and ends not in months):
+            raise ValueError("Pick a month from the list.")
+        if kind == "stop":
+            every = "month"
+        if every == "once":
+            ends = None
+        if ends and ends < starts:
+            raise ValueError("The last month can't be before the first.")
+        return dict(kind=kind, name=name, amount=amount, every=every, starts=starts, ends=ends, final=final,
+                    estimate=1 if form.get("estimate") else 0, note=" ".join((form.get("note") or "").split())[:300])
+
+    def stop_choices():
+        """Regular costs the household pays now, to pick from when something will stop."""
+        choices = []
+        for b in sql("SELECT id, name, amount, cadence FROM bill WHERE active=1 ORDER BY name"):
+            choices.append(dict(name=b["name"], monthly=b["amount"] // MONTHS_PER.get(b["cadence"], 1), source="Bill"))
+        for r in recurring_charges():
+            if r["active"] and r["state"] is None:
+                choices.append(dict(name=r["name"], monthly=r["monthly"], source="Recurring charge"))
+        return sorted(choices, key=lambda c: -c["monthly"])
+
+    @app.route("/ahead", methods=["GET", "POST"])
+    def forecasts():
+        if request.method == "POST":
+            name = label(request.form.get("name", ""), 120)
+            if not name:
+                flash("Give the plan a name, like Moving into the house.", "error")
+                return redirect(url_for("forecasts"))
+            forecast_id, now = uuid4().hex, datetime.now(timezone.utc).isoformat()
+            sql("INSERT INTO forecast (id, name, lookback, notes, created, created_by, updated) VALUES (?, ?, 6, '', ?, ?, ?)",
+                (forecast_id, name, now, g.user["name"], now))
+            audit("Plan ahead created", name)
+            db().commit()
+            return redirect(url_for("forecast_page", forecast_id=forecast_id))
+        rows = []
+        for f in sql("SELECT * FROM forecast ORDER BY updated DESC"):
+            items = forecast_items(f["id"])
+            inputs = plan_inputs(f["lookback"])
+            rows.append(dict(f, count=len(items), now=inputs["income"] - inputs["spending"],
+                             settled=forecast_settled(inputs["income"], inputs["spending"], items) if items else None))
+        return show("forecasts.html", plans=rows)
+
+    @app.get("/ahead/<forecast_id>")
+    def forecast_page(forecast_id):
+        plan = dict(get_forecast(forecast_id))
+        items = forecast_items(forecast_id)
+        inputs = plan_inputs(plan["lookback"])
+        income, spending = inputs["income"], inputs["spending"]
+        this_month = month_index(date.today().isoformat()[:7])
+        latest = max([month_index(i["ends"] or i["starts"]) for i in items] or [this_month])
+        count = max(12, min(24, latest - this_month + 4))
+        months = forecast(income, spending, items, month_from_index(this_month + 1), count)
+        settled = forecast_settled(income, spending, items) if items else None
+        goals = [g for g in goals_with_progress() if not g["done"]]
+        debt = debt_settings()
+        choices = forecast_months()
+        names = dict(choices)
+        top = max([max(m["income"], m["spending"]) for m in months] + [1])
+        return show("forecast.html", plan=plan, items=items, months=months, settled=settled, inputs=inputs,
+                    now=dict(income=income, spending=spending, left=income - spending,
+                             rate=(income - spending) / income if income > 0 else None),
+                    month_choices=choices, month_names=names, kinds=FORECAST_KINDS, every=FORECAST_EVERY,
+                    stops=stop_choices(), goals_need=sum(g["monthly"] or 0 for g in goals),
+                    debt_extra=debt["extra"], top=top, tight=[m for m in months if m["left"] < 0],
+                    accounts=list(sql("SELECT id, name, kind FROM account ORDER BY name")))
+
+    @app.post("/ahead/<forecast_id>/<action>")
+    def forecast_action(forecast_id, action):
+        plan = get_forecast(forecast_id)
+        form = request.form
+        now = datetime.now(timezone.utc).isoformat()
+        anchor = "changes"
+
+        def touch():
+            sql("UPDATE forecast SET updated=? WHERE id=?", (now, forecast_id))
+
+        def save():
+            nonlocal anchor
+            if action == "add":
+                fields = dict(form)
+                name, _, monthly = (form.get("pick") or "").rpartition("::")
+                if name and monthly.isdigit() and not form.get("name", "").strip():
+                    # Picked from what the household pays now: that's something that stops.
+                    fields.update(kind="stop", name=name, every="month",
+                                  amount=fields.get("amount", "").strip() or f"{int(monthly) / 100:.2f}")
+                f = forecast_item_fields(fields)
+                sql("""INSERT INTO forecast_item (id, forecast, kind, name, amount, every, starts, ends, final, estimate,
+                       note, bill, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)""",
+                    (uuid4().hex, forecast_id, f["kind"], f["name"], f["amount"], f["every"], f["starts"], f["ends"],
+                     f["final"], f["estimate"], f["note"], now))
+                audit("Plan ahead change added", f"{plan['name']} · {f['name']} {money(f['amount'])}")
+            elif action == "settings":
+                name = label(form.get("name", ""), 120) or plan["name"]
+                lookback = int(form["lookback"]) if form.get("lookback") in ("3", "6", "12") else plan["lookback"]
+                notes = " ".join((form.get("notes") or "").split())[:600]
+                sql("UPDATE forecast SET name=?, lookback=?, notes=? WHERE id=?", (name, lookback, notes, forecast_id))
+                audit("Plan ahead updated", name)
+                anchor = "top"
+            elif action == "copy":
+                copy_id = uuid4().hex
+                sql("INSERT INTO forecast (id, name, lookback, notes, created, created_by, updated) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (copy_id, label(f"{plan['name']} (copy)", 120), plan["lookback"], plan["notes"], now, g.user["name"], now))
+                for i in forecast_items(forecast_id):
+                    sql("""INSERT INTO forecast_item (id, forecast, kind, name, amount, every, starts, ends, final, estimate,
+                           note, bill, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)""",
+                        (uuid4().hex, copy_id, i["kind"], i["name"], i["amount"], i["every"], i["starts"], i["ends"],
+                         i["final"], i["estimate"], i["note"], now))
+                audit("Plan ahead copied", plan["name"])
+                flash("Copied. Change the numbers in the copy to compare the two.", "success")
+                return copy_id
+            elif action == "delete":
+                sql("DELETE FROM forecast_item WHERE forecast=?", (forecast_id,))
+                sql("DELETE FROM forecast WHERE id=?", (forecast_id,))
+                audit("Plan ahead deleted", plan["name"])
+                flash(f"Deleted {plan['name']}.", "success")
+                return None
+            else:
+                abort(404)
+            touch()
+            return forecast_id
+
+        try:
+            target = save()
+            db().commit()
+        except ValueError as exc:
+            db().rollback()
+            flash(str(exc), "error")
+            target = forecast_id
+        if target is None:
+            return redirect(url_for("forecasts"))
+        return redirect(url_for("forecast_page", forecast_id=target, _anchor=anchor if target == forecast_id else None))
+
+    @app.post("/ahead/<forecast_id>/item/<item_id>/<action>")
+    def forecast_item_action(forecast_id, item_id, action):
+        plan = get_forecast(forecast_id)
+        item = sql("SELECT * FROM forecast_item WHERE id=? AND forecast=?", (item_id, forecast_id)).fetchone() or abort(404)
+        now = datetime.now(timezone.utc).isoformat()
+
+        def save():
+            if action == "edit":
+                f = forecast_item_fields(dict(request.form, kind=item["kind"]))
+                sql("""UPDATE forecast_item SET name=?, amount=?, every=?, starts=?, ends=?, final=?, estimate=?, note=?,
+                       updated=? WHERE id=?""",
+                    (f["name"], f["amount"], f["every"], f["starts"], f["ends"], f["final"], f["estimate"], f["note"],
+                     now, item_id))
+                detail = f"{item['name']} {money(item['amount'])}"
+                if f["amount"] != item["amount"]:
+                    detail += f" → {money(f['amount'])}"
+                audit("Plan ahead change updated", f"{plan['name']} · {detail}")
+            elif action == "remove":
+                sql("DELETE FROM forecast_item WHERE id=?", (item_id,))
+                audit("Plan ahead change removed", f"{plan['name']} · {item['name']}")
+            elif action == "bill":
+                if item["kind"] != "cost" or item["every"] == "once" or item["bill"]:
+                    raise ValueError("Only a monthly or yearly cost can become a bill.")
+                account = get_account(request.form.get("account", ""))
+                day = request.form.get("day", "1")
+                day = int(day) if day.isdigit() and 1 <= int(day) <= 28 else 1
+                due = f"{item['starts']}-{day:02d}"
+                bill_id = create_bill(account, item["name"], item["amount"], due,
+                                      "Monthly" if item["every"] == "month" else "Yearly")
+                sql("UPDATE forecast_item SET bill=?, updated=? WHERE id=?", (bill_id, now, item_id))
+                flash(f"{item['name']} added to Bills, first due {due}.", "success")
+            else:
+                abort(404)
+            sql("UPDATE forecast SET updated=? WHERE id=?", (now, forecast_id))
+
+        return mutation(save, "forecast_page", forecast_id=forecast_id, _anchor="changes")
 
     # ------------------------------------------------------------------ expense reports
     WORK_HINTS = {"Travel", "Dining", "Gas & fuel", "Transport", "Auto & maintenance"}

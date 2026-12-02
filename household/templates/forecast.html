@@ -1,0 +1,131 @@
+{% extends "base.html" %}
+{% from "forms.html" import csrf %}
+{% from "icons.html" import icon %}
+{% block title %}{{ plan.name }}{% endblock %}
+{% macro months_select(name, chosen, blank=None) %}<select name="{{ name }}">{% if blank %}<option value="">{{ blank }}</option>{% endif %}{% for key, text in month_choices %}<option value="{{ key }}" {% if key == chosen %}selected{% endif %}>{{ text }}</option>{% endfor %}</select>{% endmacro %}
+{% macro signed(v) %}{% if v > 0 %}+{{ v|money }}{% elif v < 0 %}−{{ (-v)|money }}{% else %}{{ v|money }}{% endif %}{% endmacro %}
+{% macro rate(r) %}{% if r is not none %}{{ '%.0f'|format(r * 100) }}%{% else %}—{% endif %}{% endmacro %}
+{% macro when(i) %}{% if i.kind == 'stop' %}From {{ month_names[i.starts] }}{% if i.ends %} to {{ month_names[i.ends] }}{% endif %}{% if i.final %} · last payment {{ i.final|money }} in {{ month_names[i.starts] }}{% endif %}{% elif i.every == 'once' %}{{ month_names[i.starts] }}{% else %}{{ every[i.every] }} from {{ month_names[i.starts] }}{% if i.ends %} to {{ month_names[i.ends] }}{% endif %}{% endif %}{% endmacro %}
+{% block content %}
+<a class="back" href="{{ url_for('forecasts') }}">← Plan ahead</a>
+<div class="page-head" id="top">
+  <div><p class="eyebrow">Plan ahead · starts from your last {{ inputs.months }} full month{{ 's' if inputs.months != 1 }} ({{ inputs.start }} to {{ inputs.end }})</p><h1>{{ plan.name }}</h1>
+    {% if plan.notes %}<p class="muted">{{ plan.notes }}</p>{% endif %}</div>
+  <form method="post" action="{{ url_for('forecast_action', forecast_id=plan.id, action='copy') }}">{{ csrf() }}<button class="quiet">Copy to compare</button></form>
+</div>
+
+<div class="ahead-hero panel">
+  <div class="ahead-col">
+    <p class="eyebrow">Now, a typical month</p>
+    <dl class="ahead-figures">
+      <div><dt>Income</dt><dd class="amount">{{ now.income|money }}</dd></div>
+      <div><dt>Spending</dt><dd class="amount">{{ now.spending|money }}</dd></div>
+      <div class="total"><dt>Left over</dt><dd class="amount {{ 'negative' if now.left < 0 }}">{{ now.left|money }}</dd></div>
+    </dl>
+    <small class="muted">Kept {{ rate(now.rate) }} of income</small>
+  </div>
+  <div class="ahead-arrow" aria-hidden="true">→</div>
+  <div class="ahead-col">
+    <p class="eyebrow">{% if settled %}From {{ month_names.get(settled.key, settled.key) }} on, after the changes{% else %}After the changes{% endif %}</p>
+    {% if settled %}
+    <dl class="ahead-figures">
+      <div><dt>Income</dt><dd class="amount">{{ settled.income|money }} {% if settled.income - now.income %}<small class="delta-note">{{ signed(settled.income - now.income) }}</small>{% endif %}</dd></div>
+      <div><dt>Spending</dt><dd class="amount">{{ settled.spending|money }} {% if settled.spending - now.spending %}<small class="delta-note">{{ signed(settled.spending - now.spending) }}</small>{% endif %}</dd></div>
+      <div class="total"><dt>Left over</dt><dd class="amount {{ 'negative' if settled.left < 0 }}">{{ settled.left|money }} {% if settled.left - now.left %}<small class="delta-note">{{ signed(settled.left - now.left) }}</small>{% endif %}</dd></div>
+    </dl>
+    <small class="muted">Kept {{ rate(settled.rate) }} of income. Yearly costs are spread over 12 months; one-time ones are left out.</small>
+    {% else %}<p class="muted">Add the changes below to see a month after them.</p>{% endif %}
+  </div>
+  {% if settled and (goals_need or debt_extra) %}
+  <div class="ahead-also">
+    {% if goals_need %}<p>{{ icon('flag') }} Your savings goals need <strong>{{ goals_need|money }}</strong> a month{% if settled.left < goals_need %}, <span class="negative">{{ (goals_need - [settled.left, 0]|max)|money }} more than would be left</span>{% else %}, which still fits{% endif %}.</p>{% endif %}
+    {% if debt_extra %}<p>{{ icon('card') }} The debt plan pays <strong>{{ debt_extra|money }}</strong> extra a month{% if settled.left < debt_extra %}, <span class="negative">more than would be left</span>{% endif %}. Pay off debt has the details.</p>{% endif %}
+  </div>
+  {% endif %}
+</div>
+
+{% if tight %}
+<p class="notice warn">{{ icon('alert') }}<span>{{ tight|length }} month{{ 's' if tight|length != 1 }} would spend more than comes in: {% for m in tight %}{{ m.label }} ({{ signed(m.left) }}){{ ', ' if not loop.last }}{% endfor %}. Money in savings or a one-time income such as a bonus can cover a short gap.</span></p>
+{% endif %}
+
+<section class="panel" id="changes">
+  <div class="section-head"><h2>Changes</h2><small>Numbers still moving? Mark them as estimates and update them as you learn more.</small></div>
+  {% if items %}
+  <ul class="ahead-items">
+    {% for i in items %}
+    <li class="ahead-item kind-{{ i.kind }}">
+      <div class="ahead-item-line">
+        <span class="tag {{ 'ok' if i.kind == 'income' else 'warn' if i.kind == 'cost' else 'info' }}">{{ kinds[i.kind] }}</span>
+        <div class="ahead-item-name"><strong>{{ i.name }}</strong>{% if i.estimate %} <span class="tag">Estimate</span>{% endif %}{% if i.bill %} <span class="tag ok">{{ icon('check') }} In Bills</span>{% endif %}
+          <small class="muted">{{ when(i) }}{% if i.note %} · {{ i.note }}{% endif %} · updated {{ i.updated[:10] }}</small></div>
+        <strong class="amount {{ 'inflow' if i.kind != 'cost' }}">{% if i.kind == 'cost' %}−{% else %}+{% endif %}{{ i.amount|money }}{% if i.kind == 'stop' or i.every == 'month' %}<small class="muted">/mo</small>{% elif i.every == 'year' %}<small class="muted">/yr</small>{% endif %}</strong>
+      </div>
+      <details class="ahead-edit">
+        <summary>Change</summary>
+        <form class="form-grid compact" method="post" action="{{ url_for('forecast_item_action', forecast_id=plan.id, item_id=i.id, action='edit') }}">{{ csrf() }}
+          <label>Name<input name="name" maxlength="120" required value="{{ i.name }}"></label>
+          <label>{{ 'Monthly amount that stops' if i.kind == 'stop' else 'Amount' }} ($)<input name="amount" inputmode="decimal" required value="{{ '%.2f'|format(i.amount / 100) }}"></label>
+          {% if i.kind != 'stop' %}<label>How often<select name="every">{% for k, t in every.items() %}<option value="{{ k }}" {% if k == i.every %}selected{% endif %}>{{ t }}</option>{% endfor %}</select></label>{% endif %}
+          <label>{{ 'Stops from' if i.kind == 'stop' else 'Starts' }}{{ months_select('starts', i.starts) }}</label>
+          <label>{{ 'Comes back after' if i.kind == 'stop' else 'Last month' }}{{ months_select('ends', i.ends, 'No end') }}</label>
+          {% if i.kind == 'stop' %}<label>Last payment in that month ($)<input name="final" inputmode="decimal" value="{{ '%.2f'|format(i.final / 100) if i.final is not none }}"><small>Optional, such as prorated rent.</small></label>{% endif %}
+          <label class="wide">Note<input name="note" maxlength="300" value="{{ i.note }}"></label>
+          <label class="check"><input type="checkbox" name="estimate" value="1" {% if i.estimate %}checked{% endif %}> Still an estimate</label>
+          <div class="wide inline wrap"><button class="primary">Save</button></div>
+        </form>
+        <div class="inline wrap ahead-edit-more">
+          {% if i.kind == 'cost' and i.every != 'once' and not i.bill %}
+          <form class="inline wrap" method="post" action="{{ url_for('forecast_item_action', forecast_id=plan.id, item_id=i.id, action='bill') }}">{{ csrf() }}
+            <label>Paid from<select name="account">{% for a in accounts %}<option value="{{ a.id }}">{{ a.name }}</option>{% endfor %}</select></label>
+            <label>Due day<input name="day" inputmode="numeric" value="1" size="3" maxlength="2"></label>
+            <button class="quiet">Add to Bills</button>
+          </form>
+          {% endif %}
+          <form method="post" action="{{ url_for('forecast_item_action', forecast_id=plan.id, item_id=i.id, action='remove') }}" data-confirm="Remove {{ i.name }} from this plan?">{{ csrf() }}<button class="quiet">Remove</button></form>
+        </div>
+      </details>
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}<p class="muted">No changes yet. Add the first one below.</p>{% endif %}
+
+  <h3 class="ahead-add-title">Add a change</h3>
+  <form class="form-grid compact ahead-add" method="post" action="{{ url_for('forecast_action', forecast_id=plan.id, action='add') }}">{{ csrf() }}
+    <label>What changes<select name="kind">{% for k, t in kinds.items() %}<option value="{{ k }}">{{ t }}{{ ' (spending that ends)' if k == 'stop' }}</option>{% endfor %}</select></label>
+    {% if stops %}<label>Something you pay now<select name="pick"><option value="">— or type it below —</option>{% for c in stops %}<option value="{{ c.name }}::{{ c.monthly }}">{{ c.name }} · {{ c.monthly|money }}/mo ({{ c.source }})</option>{% endfor %}</select><small>Fills in the name and amount for something that stops.</small></label>{% endif %}
+    <label>Name<input name="name" maxlength="120" placeholder="Mortgage, Rent, Bonus…"></label>
+    <label>Amount ($)<input name="amount" inputmode="decimal" placeholder="1850.00"><small>For something that stops: what it costs a month now.</small></label>
+    <label>How often<select name="every">{% for k, t in every.items() %}<option value="{{ k }}">{{ t }}</option>{% endfor %}</select><small>Stops are always monthly.</small></label>
+    <label>Starts (or stops from){{ months_select('starts', month_choices[1][0]) }}</label>
+    <label>Last month{{ months_select('ends', None, 'No end') }}</label>
+    <label>Last payment when it stops ($)<input name="final" inputmode="decimal"><small>Only for something that stops, such as rent for 12 days.</small></label>
+    <label class="wide">Note<input name="note" maxlength="300" placeholder="From the loan estimate, may go down at closing"></label>
+    <label class="check"><input type="checkbox" name="estimate" value="1"> Still an estimate</label>
+    <div class="wide"><button class="primary">{{ icon('plus') }} Add change</button></div>
+  </form>
+</section>
+
+<section class="panel" id="months">
+  <div class="section-head"><h2>Month by month</h2><small>Today's averages with each change applied</small></div>
+  <div class="table-scroll"><table class="ahead-table"><thead><tr><th>Month</th><th class="end">Income</th><th class="end">Spending</th><th class="end">Left over</th><th class="end">Running total</th><th>New this month</th></tr></thead>
+    <tbody>{% for m in months %}<tr class="{{ 'short' if m.left < 0 }}">
+      <td>{{ m.label }}</td><td class="end amount">{{ m.income|money }}</td><td class="end amount">{{ m.spending|money }}</td>
+      <td class="end amount {{ 'negative' if m.left < 0 else 'inflow-text' }}">{{ signed(m.left) }}</td>
+      <td class="end amount muted">{{ signed(m.running) }}</td>
+      <td class="ahead-chips">{% for c in m.changes if c.new %}<span class="chip {{ 'up' if c.income > 0 or c.spending < 0 else 'down' }}">{{ c.item.name }} {{ signed(c.income - c.spending) }}</span>{% endfor %}{% for i in m.ended %}<span class="chip">{{ i.name }} ends</span>{% endfor %}{% if not m.ended and not (m.changes|selectattr('new')|list) %}<span class="muted">{{ 'Same as last month' if not loop.first else '' }}</span>{% endif %}</td>
+    </tr>{% endfor %}</tbody>
+  </table></div>
+  <p class="muted small-note">Income and spending start from your average month ({{ now.income|money }} in, {{ now.spending|money }} out). The running total is what would build up (or run down) from next month on, before anything already in savings.</p>
+</section>
+
+<details class="panel">
+  <summary><strong>Plan settings</strong></summary>
+  <form class="form-grid compact" method="post" action="{{ url_for('forecast_action', forecast_id=plan.id, action='settings') }}">{{ csrf() }}
+    <label>Name<input name="name" maxlength="120" required value="{{ plan.name }}"></label>
+    <label>Start from your last<select name="lookback">{% for n in (3, 6, 12) %}<option value="{{ n }}" {% if n == plan.lookback %}selected{% endif %}>{{ n }} full months</option>{% endfor %}</select></label>
+    <label class="wide">Notes<input name="notes" maxlength="600" value="{{ plan.notes }}"></label>
+    <div class="wide"><button class="primary">Save</button></div>
+  </form>
+  <form method="post" action="{{ url_for('forecast_action', forecast_id=plan.id, action='delete') }}" data-confirm="Delete this plan? Your real numbers aren't affected.">{{ csrf() }}<button class="quiet">Delete this plan</button></form>
+</details>
+{% endblock %}

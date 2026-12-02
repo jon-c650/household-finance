@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% from "forms.html" import csrf %}
+{% from "icons.html" import icon %}
+{% block title %}Plan ahead{% endblock %}
+{% block content %}
+<div class="page-head"><div><p class="eyebrow">What-ifs for money changes that haven't happened yet</p><h1>Plan ahead</h1></div></div>
+<p class="muted lead-note">Start from what you spend now, take off what's going away, add what's coming, and see every month ahead. A new mortgage, a move, a new job or a new car: plans here never change your real numbers.</p>
+{% for p in plans %}
+<a class="panel plan-card" href="{{ url_for('forecast_page', forecast_id=p.id) }}">
+  <div><strong>{{ p.name }}</strong>
+    <small class="muted">{{ p.count }} change{{ 's' if p.count != 1 }} · updated {{ p.updated[:10] }}{% if p.notes %} · {{ p.notes[:80] }}{% endif %}</small></div>
+  <div class="plan-card-figures">
+    <span><small>Left each month now</small><strong class="amount {{ 'negative' if p.now < 0 }}">{{ p.now|money }}</strong></span>
+    {% if p.settled %}<span aria-hidden="true" class="muted">→</span>
+    <span><small>After the changes</small><strong class="amount {{ 'negative' if p.settled.left < 0 }}">{{ p.settled.left|money }}</strong></span>{% endif %}
+  </div>
+</a>
+{% else %}
+<section class="panel"><h2>No plans yet</h2><p class="muted">For example, “Moving into the house”: stop the rent, add the mortgage, escrow and utilities from the month they start, and a one-time moving cost.</p></section>
+{% endfor %}
+<section class="panel">
+  <h2>Start a plan</h2>
+  <form class="form-grid compact" method="post">{{ csrf() }}
+    <label>Name<input name="name" maxlength="120" required placeholder="Moving into the house"></label>
+    <div class="wide"><button class="primary">{{ icon('plus') }} Start a plan</button></div>
+  </form>
+</section>
+{% endblock %}

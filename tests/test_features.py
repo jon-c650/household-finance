@@ -22,7 +22,7 @@ from household import websearch
 from household.statements import read_statement
 from household.finance import (merchant_key, add_months, goal_speedup, allocate, budget_status, detect_recurring, flow_ratio, goal_progress,
                                guess_category, parse_ofx, savings_plan,
-                               parse_receipt_text, preset_range)
+                               parse_receipt_text, preset_range, forecast, forecast_settled)
 
 from test_mvp import HouseholdCase
 
@@ -1872,6 +1872,103 @@ class FundTest(PlanningBase):
         report = self.get(self.alex, f"/reports?start={day}&end={TODAY.isoformat()}&funds=1").data.decode()
         self.assertIn("From Gift from Mom and Dad", report)
         self.assertRegex(self.get(self.alex, checking).data.decode(), r'<option[^>]*\bselected\b[^>]*>Gift\ received</option>')
+
+
+class ForecastMathTest(unittest.TestCase):
+    ITEMS = [dict(kind="stop", name="Rent", amount=200000, every="month", starts="2027-02", ends=None, final=80000),
+             dict(kind="cost", name="Mortgage", amount=260000, every="month", starts="2027-02", ends=None),
+             dict(kind="cost", name="Home insurance", amount=120000, every="year", starts="2027-03", ends=None),
+             dict(kind="income", name="Bonus", amount=500000, every="once", starts="2027-02", ends=None),
+             dict(kind="cost", name="Movers", amount=150000, every="once", starts="2027-01", ends=None)]
+
+    def test_months_apply_each_change_when_it_happens(self):
+        months = {m["key"]: m for m in forecast(800000, 600000, self.ITEMS, "2026-12", 16)}
+        self.assertEqual((months["2026-12"]["income"], months["2026-12"]["spending"]), (800000, 600000))
+        self.assertEqual(months["2027-01"]["spending"], 750000)  # movers, rent still full
+        # February: rent is prorated (paid 800 instead of 2,000), mortgage starts, bonus arrives.
+        self.assertEqual(months["2027-02"]["spending"], 600000 - 200000 + 80000 + 260000)
+        self.assertEqual(months["2027-02"]["income"], 1300000)
+        self.assertEqual(months["2027-03"]["spending"], 600000 - 200000 + 260000 + 120000)  # yearly insurance
+        self.assertEqual(months["2027-04"]["spending"], 660000)
+        self.assertEqual(months["2028-03"]["spending"], 780000)  # insurance again a year later
+        self.assertEqual(months["2027-01"]["running"], 200000 + 50000)
+        self.assertEqual([c["item"]["name"] for c in months["2027-02"]["changes"]], ["Rent", "Mortgage", "Bonus"])
+
+    def test_settled_month_spreads_yearly_costs_and_skips_one_time(self):
+        settled = forecast_settled(800000, 600000, self.ITEMS)
+        self.assertEqual(settled["key"], "2027-03")
+        self.assertEqual(settled["income"], 800000)
+        self.assertEqual(settled["spending"], 600000 - 200000 + 260000 + 10000)
+        self.assertEqual(settled["left"], 130000)
+
+    def test_ended_changes_drop_out(self):
+        items = [dict(kind="cost", name="Daycare", amount=100000, every="month", starts="2027-01", ends="2027-06"),
+                 dict(kind="stop", name="Gym", amount=5000, every="month", starts="2027-02", ends="2027-03")]
+        months = {m["key"]: m for m in forecast(0, 0, items, "2027-01", 8)}
+        self.assertEqual(months["2027-06"]["spending"], 100000)
+        self.assertEqual(months["2027-07"]["spending"], 0)
+        self.assertEqual(months["2027-03"]["spending"], 100000 - 5000)
+        self.assertEqual(months["2027-04"]["spending"], 100000)  # the gym is back
+        self.assertEqual([i["name"] for i in months["2027-04"]["ended"]], ["Gym"])
+        self.assertEqual([i["name"] for i in months["2027-07"]["ended"]], ["Daycare"])
+        self.assertEqual([c["new"] for c in months["2027-02"]["changes"]], [False, True])
+        once = forecast(0, 0, [dict(kind="cost", name="Movers", amount=1, every="once", starts="2027-01")], "2027-01", 3)
+        self.assertEqual(once[1]["ended"], [])
+        self.assertEqual(forecast_settled(0, 0, items)["spending"], 0)
+
+
+class ForecastPageTest(PlanningBase):
+    def test_plan_ahead_from_start_to_bill(self):
+        for n in (3, 2, 1):
+            self.importing([(months_ago(n, 1), "ACME PAYROLL", "6000.00"), (months_ago(n, 2), "SAFEWAY 1", "-1000.00")])
+        self.assertIn(b"No plans yet", self.get(self.alex, "/ahead").data)
+        response = self.post(self.alex, "/ahead", name="Moving into the house")
+        plan = response.headers["Location"].rsplit("/", 1)[1]
+        first = add_months(TODAY.replace(day=1), 2).isoformat()[:7]
+        url = f"/ahead/{plan}"
+        self.post(self.alex, url + "/add", kind="stop", name="Rent", amount="2,000", every="once",
+                  starts=first, final="800")
+        self.post(self.alex, url + "/add", kind="cost", name="Mortgage", amount="2600", every="month",
+                  starts=first, estimate="1", note="Loan estimate")
+        self.post(self.alex, url + "/add", kind="income", name="Bonus", amount="5000", every="once", starts=first)
+        self.post(self.alex, url + "/add", kind="cost", name="", amount="10", every="month", starts=first)
+        self.post(self.alex, url + "/add", kind="cost", name="Way out", amount="10", every="month", starts="1999-01")
+        items = self.app_rows("SELECT name, kind, amount, every, final, estimate FROM forecast_item ORDER BY name")
+        self.assertEqual([(i["name"], i["kind"], i["amount"], i["every"], i["final"], i["estimate"]) for i in items],
+                         [("Bonus", "income", 500000, "once", None, 0), ("Mortgage", "cost", 260000, "month", None, 1),
+                          ("Rent", "stop", 200000, "month", 80000, 0)])
+        html = self.get(self.alex, url).data.decode()
+        self.assertIn("Moving into the house", html)
+        self.assertIn("Estimate", html)
+        self.assertIn("last payment $800.00", html)
+        self.assertIn("Income</dt><dd class=\"amount\">$6,000.00", html)
+        # Settled: income 6,000, spending 1,000 - 2,000 + 2,600 = 1,600, so 4,400 left (600 less than now).
+        self.assertIn("$4,400.00", html)
+        self.assertIn("−$600.00", html)
+        self.assertIn("Bonus +$5,000.00", html)
+        # The mortgage number moves: update it in place.
+        mortgage = self.app_rows("SELECT id FROM forecast_item WHERE name='Mortgage'")[0]["id"]
+        self.post(self.alex, f"{url}/item/{mortgage}/edit", name="Mortgage", amount="2450", every="month",
+                  starts=first, ends="", note="After closing")
+        row = self.app_rows("SELECT amount, estimate, note FROM forecast_item WHERE id=?", (mortgage,))[0]
+        self.assertEqual((row["amount"], row["estimate"], row["note"]), (245000, 0, "After closing"))
+        self.assertIn("$4,550.00", self.get(self.alex, url).data.decode())
+        # Nothing real changed: no bills, no entries.
+        self.assertEqual(self.app_rows("SELECT * FROM bill"), [])
+        # When it's real, turn the mortgage into a bill.
+        checking = self.card.rsplit("/", 1)[1]
+        self.post(self.alex, f"{url}/item/{mortgage}/bill", account=checking, day="5")
+        self.assertEqual([(b["name"], b["amount"], b["due"], b["cadence"]) for b in self.app_rows("SELECT * FROM bill")],
+                         [("Mortgage", 245000, first + "-05", "Monthly")])
+        self.assertIn("In Bills", self.get(self.alex, url).data.decode())
+        # Copy to compare, then delete the original.
+        self.post(self.alex, url + "/copy")
+        self.assertEqual(len(self.app_rows("SELECT * FROM forecast")), 2)
+        self.assertEqual(len(self.app_rows("SELECT * FROM forecast_item")), 6)
+        self.post(self.alex, url + "/delete")
+        self.assertEqual([f["name"] for f in self.app_rows("SELECT name FROM forecast")], ["Moving into the house (copy)"])
+        self.assertIn(b"Moving into the house (copy)", self.get(self.alex, "/ahead").data)
+        self.assertEqual(self.get(self.alex, url).status_code, 404)
 
 
 class PublicHostTest(unittest.TestCase):

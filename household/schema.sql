@@ -486,3 +486,32 @@ CREATE TABLE IF NOT EXISTS backup_key (
     created TEXT NOT NULL,
     created_by TEXT NOT NULL
 );
+-- Plan ahead: a what-if of future money changes (a new mortgage, rent that stops, a bonus), projected
+-- month by month from today's averages. Nothing here changes the ledger, bills or reports.
+CREATE TABLE IF NOT EXISTS forecast (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    lookback INTEGER NOT NULL DEFAULT 6 CHECK (lookback IN (3, 6, 12)),
+    notes TEXT NOT NULL DEFAULT '',
+    created TEXT NOT NULL,
+    created_by TEXT NOT NULL,
+    updated TEXT NOT NULL
+);
+-- kind: cost (new spending), income (more coming in), stop (spending that ends). amount is per
+-- occurrence for cost and income, and the monthly amount that goes away for stop. final is what's
+-- still paid in a stop's first month (prorated rent). estimate marks a number that's still moving.
+CREATE TABLE IF NOT EXISTS forecast_item (
+    id TEXT PRIMARY KEY,
+    forecast TEXT NOT NULL REFERENCES forecast(id),
+    kind TEXT NOT NULL CHECK (kind IN ('cost', 'income', 'stop')),
+    name TEXT NOT NULL,
+    amount BIGINT NOT NULL CHECK (amount >= 0),
+    every TEXT NOT NULL CHECK (every IN ('month', 'year', 'once')),
+    starts TEXT NOT NULL,
+    ends TEXT,
+    final BIGINT,
+    estimate INTEGER NOT NULL DEFAULT 0,
+    note TEXT NOT NULL DEFAULT '',
+    bill TEXT,
+    updated TEXT NOT NULL
+);
