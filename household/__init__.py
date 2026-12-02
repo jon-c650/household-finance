@@ -2843,7 +2843,10 @@ def create_app(config=None):
             notes.append(f"{account['name']}: {inserted} from {first.strftime('%b %-d, %Y')}")
         if not notes:
             db().commit()
-            return "Nothing older was available. SimpleFIN already gave everything it has."
+            starts = sorted({(date.fromisoformat(get_account(l["account"])["opened"]) + timedelta(days=1))
+                             for l in links.values()})
+            since = f" Your accounts already go back to {starts[0].strftime('%b %-d, %Y')}." if starts else ""
+            return "Nothing older was available: you already have everything SimpleFIN has." + since
         matched = match_receipts()
         settle_bills(actor)
         db().commit()

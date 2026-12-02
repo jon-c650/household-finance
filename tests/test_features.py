@@ -272,7 +272,9 @@ class FeatureTest(HouseholdCase):
         self.assertIn("History extended", self.get(self.alex, "/activity").data.decode())
         with mock.patch.object(simplefin, "fetch", return_value=([remote], [])):
             self.post(self.alex, f"/connections/{connection}/backfill")
-        self.assertIn("Nothing older was available", self.get(self.alex, "/connections").data.decode())
+        page = self.get(self.alex, "/connections").data.decode()
+        self.assertIn("Nothing older was available", page)
+        self.assertIn("already go back to " + (TODAY - timedelta(days=60)).strftime("%b %-d, %Y"), page)
         self.assertEqual(simplefin.WINDOW_DAYS, 45)
 
     def test_simplefin_connect_link_and_sync(self):
