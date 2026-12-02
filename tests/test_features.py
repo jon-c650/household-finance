@@ -2232,7 +2232,7 @@ class BackupFormatTest(unittest.TestCase):
         sealed = io.BytesIO()
         backup.encrypt(io.BytesIO(plain.getvalue() + os.urandom(backup.CHUNK)), sealed, key)  # force several chunks
         data = sealed.getvalue()
-        self.assertNotIn(b'"t"', data)
+        self.assertNotIn(plain.getvalue()[:64], data)  # the contents aren't readable in the file
         opened = io.BytesIO()
         backup.decrypt(io.BytesIO(data), "correct horse battery", opened)
         self.assertEqual(opened.getvalue()[:len(plain.getvalue())], plain.getvalue())
