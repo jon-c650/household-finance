@@ -2811,6 +2811,60 @@ def create_app(config=None):
         db().commit()
         return status
 
+    def backfill_connection(connection, actor, days=365):
+        """Pull the oldest history SimpleFIN has and extend each linked account back to it.
+
+        The opening balance moves back with the start date, so every balance from the old
+        start date onward stays exactly the same."""
+        links = {row["remote"]: row for row in sql(
+            "SELECT * FROM bank_link WHERE connection=? AND account IS NOT NULL", (connection["id"],))}
+        if not links:
+            return "No bank accounts are linked yet."
+        remote_accounts, errors = simplefin.fetch(access_url(connection), date.today() - timedelta(days=days))
+        notes = []
+        for remote in remote_accounts:
+            link = links.get(remote["id"])
+            if not link:
+                continue
+            account = get_account(link["account"])
+            older = [(posted, memo, amount, "simplefin:" + txn_id)
+                     for txn_id, posted, memo, amount in remote["transactions"]
+                     if posted <= account["opened"] and amount]
+            if not older:
+                continue
+            opened = (date.fromisoformat(min(row[0] for row in older)) - timedelta(days=1)).isoformat()
+            opening = account["opening"] - sum(row[2] for row in older)
+            sql("UPDATE account SET opening=?, opened=? WHERE id=?", (opening, opened, account["id"]))
+            inserted, _ = insert_rows(get_account(account["id"]), older, strict=False, skip_out_of_range=True)
+            first = date.fromisoformat(opened) + timedelta(days=1)
+            audit("History extended", f"{inserted} older transactions back to {first.isoformat()}; "
+                  f"start {account['opened']} → {opened}, opening {account['opening']} → {opening}",
+                  account["id"], actor=actor)
+            notes.append(f"{account['name']}: {inserted} from {first.strftime('%b %-d, %Y')}")
+        if not notes:
+            db().commit()
+            return "Nothing older was available. SimpleFIN already gave everything it has."
+        matched = match_receipts()
+        settle_bills(actor)
+        db().commit()
+        refresh_suggestions()
+        status = "Older history added · " + " · ".join(notes)
+        if matched:
+            status += f" · {matched} receipts matched"
+        if errors:
+            status += " · Bank messages: " + "; ".join(errors)[:300]
+        return status
+
+    @app.post("/connections/<connection_id>/backfill")
+    def backfill_now(connection_id):
+        connection = sql("SELECT * FROM bank_connection WHERE id=?", (connection_id,)).fetchone() or abort(404)
+        try:
+            flash(backfill_connection(connection, g.user["username"]), "success")
+        except simplefin.SimpleFINError as exc:
+            db().rollback()
+            flash(str(exc), "error")
+        return redirect(url_for("connections"))
+
     @app.post("/connections/<connection_id>/sync")
     def sync_now(connection_id):
         connection = sql("SELECT * FROM bank_connection WHERE id=?", (connection_id,)).fetchone() or abort(404)

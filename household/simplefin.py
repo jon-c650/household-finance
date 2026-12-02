@@ -19,7 +19,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
 TIMEOUT = 40
-WINDOW_DAYS = 60  # SimpleFIN servers limit each request to a bounded date range
+WINDOW_DAYS = 45  # SimpleFIN asks for at most 45 days per request
 
 
 class SimpleFINError(ValueError):

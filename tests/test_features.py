@@ -243,6 +243,38 @@ class FeatureTest(HouseholdCase):
         self.post(self.alex, "/rules/apply")
         self.assertRegex(self.get(self.alex, account).data.decode(), r'<option[^>]*\bselected\b[^>]*>Income')
 
+    def test_simplefin_backfill_keeps_balance(self):
+        remote = {"id": "ACT-1", "name": "Everyday Checking", "org": "Wells Fargo", "currency": "USD",
+                  "balance": 100000, "balance_date": D(0),
+                  "transactions": [("t1", D(10), "SAFEWAY #12", -5000), ("t2", D(3), "PAYROLL", 25000)]}
+        with mock.patch.object(simplefin, "claim", return_value="https://u:p@bridge.example/simplefin"), \
+                mock.patch.object(simplefin, "fetch", return_value=([remote], [])):
+            self.post(self.alex, "/connections", token="dG9rZW4=")
+            page = self.get(self.alex, "/connections").data
+            connection = re.search(rb'/connections/([a-f0-9]+)/link', page).group(1).decode()
+            self.post(self.alex, f"/connections/{connection}/link", form="links-3", **{
+                "account-ACT-1": "new", "kind-ACT-1": "Checking", "owner-ACT-1": "0", "history": "30"})
+        self.assertIn(b"Get older history", self.get(self.alex, "/connections").data)
+        # The bank actually has two months more than the first link pulled.
+        remote["transactions"] = [("t0", D(60), "OLD RENT", -80000), ("tx", D(45), "OLD PAYROLL", 30000),
+                                  *remote["transactions"]]
+        with mock.patch.object(simplefin, "fetch", return_value=([remote], [])) as fetch:
+            self.post(self.alex, f"/connections/{connection}/backfill")
+            self.assertLessEqual(fetch.call_args.args[1], TODAY - timedelta(days=365))
+        page = self.get(self.alex, "/connections").data.decode()
+        self.assertIn("Everyday Checking: 2 from", page)
+        dashboard = self.get(self.alex, "/").data.decode()
+        self.assertIn("$1,000.00", dashboard)  # today's balance unchanged
+        account_id = re.search(r'/accounts/([a-f0-9-]+)"', dashboard).group(1)
+        page = self.get(self.alex, f"/accounts/{account_id}").data.decode()
+        self.assertIn("OLD RENT", page)
+        self.assertIn("OLD PAYROLL", page)
+        self.assertIn("History extended", self.get(self.alex, "/activity").data.decode())
+        with mock.patch.object(simplefin, "fetch", return_value=([remote], [])):
+            self.post(self.alex, f"/connections/{connection}/backfill")
+        self.assertIn("Nothing older was available", self.get(self.alex, "/connections").data.decode())
+        self.assertEqual(simplefin.WINDOW_DAYS, 45)
+
     def test_simplefin_connect_link_and_sync(self):
         remote = {"id": "ACT-1", "name": "Everyday Checking", "org": "Wells Fargo", "currency": "USD",
                   "balance": 100000, "balance_date": D(0),

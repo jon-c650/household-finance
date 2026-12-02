@@ -9,6 +9,9 @@
     <small>{% if connection.last_sync %}Last synced {{ connection.last_sync[:16]|replace('T', ' ') }} UTC · {{ connection.last_status }}{% else %}Not synced yet{% endif %}</small></div>
     <form method="post" action="{{ url_for('sync_now', connection_id=connection.id) }}">{{ csrf() }}<button class="primary" data-busy="Syncing…">Sync now</button></form>
   </div>
+  <form class="backfill" method="post" action="{{ url_for('backfill_now', connection_id=connection.id) }}" data-confirm="Pull the oldest history your bank shares and move each account's start date back? Today's balances stay the same.">{{ csrf() }}
+    <button class="quiet" data-busy="Getting history…">Get older history</button>
+    <small class="muted">Adds anything your bank shares from before each account's start date. Balances today don't change.</small></form>
   <form method="post" action="{{ url_for('link_accounts', connection_id=connection.id) }}">
     {{ csrf() }}<input type="hidden" name="form" value="{{ link_form }}">
     <div class="table-scroll"><table><thead><tr><th>Bank account</th><th class="end">Bank balance</th><th>Ledger account</th><th>Name in this app</th><th>Account type</th><th>Owner</th></tr></thead><tbody>

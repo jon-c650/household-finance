@@ -829,3 +829,7 @@ form[data-autosave] select { min-width: 10.5rem; }
 .wizard-summary { font-size: 1.15rem; }
 .wizard-actions { display: flex; justify-content: space-between; align-items: center; margin-top: .4rem; }
 .each-pick { color: var(--brand-ink); font-weight: 600; }
+
+/* Bank connections: get older history */
+.backfill { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .75rem; margin: 0 0 1rem; }
+.backfill small { flex: 1 1 16rem; }
