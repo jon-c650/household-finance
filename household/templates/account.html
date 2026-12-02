@@ -39,7 +39,7 @@
   {% if entries %}
   <div class="table-scroll"><table><thead><tr><th>Date</th><th>Description</th><th class="end">Amount</th><th>Category</th><th>Ledger status</th></tr></thead>
     <tbody>{% for entry in entries %}<tr>
-      <td>{{ entry.posted }}</td><td>{{ entry.memo }}{% set link = links.get(entry.id) %}
+      <td>{{ entry.posted }}</td><td><a class="entry-link" href="{{ url_for('entry_page', account_id=account.id, entry_id=entry.id) }}">{{ entry.memo }}</a>{% set link = links.get(entry.id) %}
         {% if link and link.role == 'source' %}<small class="link-note">{{ icon('check') }} Applied to <a href="{{ url_for('account_page', account_id=link.account) }}">{{ link.loan_name }}</a>
           <form class="inline" method="post" action="{{ url_for('undo_payment_link', entry_id=entry.id) }}" data-confirm="Unapply this payment? {% if link.added %}The payment{% if link.interest %} and interest{% endif %} entries it added to {{ link.loan_name }} are removed.{% elif link.interest %}The interest entry it added to {{ link.loan_name }} is removed.{% endif %}">{{ csrf() }}<input type="hidden" name="next" value="{{ account.id }}"><button class="quiet">Undo</button></form></small>
         {% elif link and link.role == 'payment' %}<small class="link-note">{{ icon('check') }} Linked to {% if link.from_id %}<a href="{{ url_for('account_page', account_id=link.from_id) }}">{{ link.from_name }}</a>{% else %}another account{% endif %}

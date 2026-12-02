@@ -243,6 +243,31 @@ class FeatureTest(HouseholdCase):
         self.post(self.alex, "/rules/apply")
         self.assertRegex(self.get(self.alex, account).data.decode(), r'<option[^>]*\bselected\b[^>]*>Income')
 
+    def test_transaction_detail_page(self):
+        account = self.account("Visa")
+        for n, amount in ((40, "-30.00"), (20, "-50.00"), (3, "-40.00")):
+            self.post(self.alex, account + "/entry", posted=D(n), memo=f"DOORDASH*TACOS {n}", amount=amount,
+                      category="Dining")
+        report = self.get(self.alex, "/reports?preset=all").data.decode()
+        link = re.search(r'href="(/accounts/[a-f0-9]+/entry/[a-f0-9]+\?back=[^"]+)">DOORDASH\*TACOS 3<', report)
+        self.assertIsNotNone(link, "report rows open the transaction")
+        url = link.group(1).replace("&amp;", "&")
+        page = self.get(self.alex, url).data.decode()
+        self.assertIn("DOORDASH*TACOS 3", page)
+        self.assertIn("$120.00", page)  # spent there in the last year
+        self.assertIn("$40.00", page)  # typical purchase
+        self.assertIn("DOORDASH*TACOS 40", page)  # other visits listed
+        self.assertIn('href="/reports', page)  # back to the report
+        entry_path = url.split("?")[0]
+        response = self.post(self.alex, entry_path + "/category", category="Groceries", **{"from": "entry", "back": "/reports?preset=all"})
+        self.assertIn(entry_path, response.headers["Location"])
+        self.assertIn("back=", response.headers["Location"])
+        self.assertRegex(self.get(self.alex, entry_path).data.decode(), r"<option[^>]*selected[^>]*>Groceries")
+        response = self.post(self.alex, entry_path + "/category", category="Dining", **{"from": "entry", "back": "//evil.example"})
+        self.assertNotIn("evil", response.headers["Location"])
+        self.assertEqual(self.get(self.alex, account + "/entry/nope").status_code, 404)
+        self.assertIn(entry_path, self.get(self.alex, "/").data.decode())  # Overview links too
+
     def test_simplefin_backfill_keeps_balance(self):
         remote = {"id": "ACT-1", "name": "Everyday Checking", "org": "Wells Fargo", "currency": "USD",
                   "balance": 100000, "balance_date": D(0),

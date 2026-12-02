@@ -58,7 +58,7 @@
       {% for entry in recent %}
       <div class="transaction-row">
         <span class="flow-mark {{ 'inflow' if entry.amount > 0 else 'outflow' }}">{{ icon('down' if entry.amount > 0 else 'up') }}</span>
-        <div class="transaction-description"><a href="{{ url_for('account_page', account_id=entry.account) }}">{{ entry.memo }}</a><small>{{ catlink(entry.category) }} · {{ entry.account_name }}</small></div>
+        <div class="transaction-description"><a href="{{ url_for('entry_page', account_id=entry.account, entry_id=entry.id, back='/') }}">{{ entry.memo }}</a><small>{{ catlink(entry.category) }} · {{ entry.account_name }}</small></div>
         <div class="end"><strong class="amount {{ 'inflow-text' if entry.amount > 0 else '' }}">{{ entry.amount|money }}</strong><small><time datetime="{{ entry.posted }}">{{ entry.posted }}</time></small></div>
       </div>
       {% else %}<p class="muted empty">Transactions appear here after you <a href="{{ url_for('connections') }}">connect a bank</a>, import a file, or record a transaction.</p>{% endfor %}

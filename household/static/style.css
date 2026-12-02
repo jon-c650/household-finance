@@ -833,3 +833,19 @@ form[data-autosave] select { min-width: 10.5rem; }
 /* Bank connections: get older history */
 .backfill { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .75rem; margin: 0 0 1rem; }
 .backfill small { flex: 1 1 16rem; }
+
+/* Transaction detail */
+.entry-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: .5rem 2rem; margin-bottom: 1.25rem; }
+.entry-head h1 { margin: .1rem 0 .2rem; }
+.entry-memo { margin: 0 0 .6rem; font-size: .88rem; overflow-wrap: anywhere; }
+.entry-tags { display: flex; flex-wrap: wrap; gap: .4rem; margin: 0; }
+.entry-tags .swatch { width: .6rem; height: .6rem; }
+.entry-amount { margin: 0; font-size: 2rem; font-weight: 720; letter-spacing: -.02em; }
+.entry-amount.inflow { color: var(--good-ink); }
+.entry-edit { display: grid; gap: 1rem; }
+.entry-edit form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: .4rem .75rem; }
+.entry-edit form > small { flex-basis: 100%; }
+.entry-edit label { display: grid; gap: .3rem; }
+.select-swatch { display: inline-flex; align-items: center; gap: .45rem; }
+a.entry-link { color: inherit; text-decoration: none; }
+a.entry-link:hover { color: var(--brand-ink); text-decoration: underline; }

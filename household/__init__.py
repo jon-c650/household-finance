@@ -1228,6 +1228,59 @@ def create_app(config=None):
 
         return mutation(save, "account_page", account_id=account_id)
 
+    def safe_back(value):
+        """A same-site path to return to, or None."""
+        return value if value and value.startswith("/") and not value.startswith("//") and "\\" not in value else None
+
+    def entry_mutation(save, account_id, entry_id):
+        if request.form.get("from") == "entry":
+            return mutation(save, "entry_page", account_id=account_id, entry_id=entry_id,
+                            back=safe_back(request.form.get("back")))
+        return mutation(save, "account_page", account_id=account_id, page=request.args.get("page", 1, type=int))
+
+    @app.get("/accounts/<account_id>/entry/<entry_id>")
+    def entry_page(account_id, entry_id):
+        account = get_account(account_id)
+        entry = sql("SELECT * FROM entry WHERE id=? AND account=?", (entry_id, account_id)).fetchone() or abort(404)
+        entry = dict(entry)
+        entry["excluded"] = bool(sql("SELECT 1 FROM excluded_entry WHERE entry=?", (entry_id,)).fetchone())
+        entry["receipt"] = sql("SELECT id, merchant FROM receipt WHERE entry=?", (entry_id,)).fetchone()
+        fund = fund_map().get(entry_id)
+        work = claimed()[0].get(entry_id)
+        fsa = benefit_claims()[0].get(entry_id)
+        tagged = sql("SELECT project FROM project_item WHERE entry=?", (entry_id,)).fetchone()
+        key = merchant_key(entry["memo"])
+        names = merchant_names()
+        name = names.get(entry["memo"]) or key or entry["memo"]
+        # Every other visit to the same place, from any account.
+        history = [dict(r) for r in sql(
+            """SELECT entry.id, entry.posted, entry.memo, entry.amount, entry.category, entry.account,
+                      account.name AS account_name FROM entry JOIN account ON entry.account=account.id
+               LEFT JOIN excluded_entry ON entry.id=excluded_entry.entry
+               WHERE excluded_entry.entry IS NULL ORDER BY entry.posted DESC, entry.id""")
+            if merchant_key(r["memo"]) == key]
+        today = date.today()
+        year_ago = (today - timedelta(days=365)).isoformat()
+        month = today.isoformat()[:7]
+        spent = [r for r in history if r["amount"] < 0]
+        recent = [r for r in spent if r["posted"] > year_ago]
+        first = min((r["posted"] for r in history), default=entry["posted"])
+        since = date.fromisoformat(max(first, year_ago))
+        span = max(1, min(12, (today.year - since.year) * 12 + today.month - since.month + 1))
+        stats = dict(
+            visits=len(history), first=first,
+            total_year=-sum(r["amount"] for r in recent), visits_year=len(recent),
+            average=(-sum(r["amount"] for r in spent) // len(spent)) if spent else 0,
+            this_month=-sum(r["amount"] for r in spent if r["posted"][:7] == month),
+            monthly=-sum(r["amount"] for r in recent) // span, months=span,
+            same_category=sum(1 for r in history if r["category"] == entry["category"]))
+        others = [r for r in history if r["id"] != entry_id][:12]
+        return render_template(
+            "entry.html", account=account, entry=entry, name=name, stats=stats, others=others,
+            categories=CATEGORIES, fund=fund, work=work, fsa=fsa,
+            tagged=tagged["project"] if tagged else None, project_list=project_choices(),
+            back=safe_back(request.args.get("back")))
+
     @app.post("/accounts/<account_id>/entry/<entry_id>/category")
     def categorize(account_id, entry_id):
         get_account(account_id)
@@ -1241,7 +1294,7 @@ def create_app(config=None):
                 abort(404)
             audit("Category changed", category, account_id)
 
-        return mutation(save, "account_page", account_id=account_id, page=request.args.get("page", 1, type=int))
+        return entry_mutation(save, account_id, entry_id)
 
     @app.post("/accounts/<account_id>/entry/<entry_id>/project")
     def entry_project(account_id, entry_id):
@@ -1258,7 +1311,7 @@ def create_app(config=None):
             elif sql("DELETE FROM project_item WHERE entry=?", (entry_id,)).rowcount:
                 audit("Project updated", f"Removed · {row['memo'][:60]}", account_id)
 
-        return mutation(save, "account_page", account_id=account_id, page=request.args.get("page", 1, type=int))
+        return entry_mutation(save, account_id, entry_id)
 
     @app.post("/accounts/<account_id>/entry/<entry_id>/status")
     def entry_status(account_id, entry_id):
@@ -1276,7 +1329,7 @@ def create_app(config=None):
             if result.rowcount:
                 audit("Entry excluded" if status == "exclude" else "Entry restored", row["posted"], account_id)
 
-        return mutation(save, "account_page", account_id=account_id, page=request.args.get("page", 1, type=int))
+        return entry_mutation(save, account_id, entry_id)
 
     # ---------------------------------------------------- payments applied to loans tracked by hand
     def hand_loans(exclude=None):
