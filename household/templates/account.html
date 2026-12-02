@@ -10,7 +10,7 @@
   <div class="balance"><strong>{{ current|money }}</strong><small>Recorded balance</small>
     {% if bank and bank.show_available %}<small class="bank-line">Bank shows {{ bank.available|money }} available{% if bank.pending_count %}, including pending{% endif %}</small>
     {% elif bank and bank.credit is not none %}<small class="bank-line">{{ bank.credit|money }} credit available{% if bank.credit_source == 'limit' %} of {{ bank.limit|money }}{% endif %}</small>
-    {% elif account.kind == 'Credit card' %}<small class="bank-line">Add the credit limit under “Edit account details” to see available credit.</small>{% endif %}</div>
+    {% elif account.kind == 'Credit card' %}<small class="bank-line">Add the credit limit under <a href="#manage">Edit account details</a> to see available credit.</small>{% endif %}</div>
 </div>
 {% if not in_use %}
 <div class="notice warn delete-offer">
@@ -19,7 +19,54 @@
     {{ csrf() }}<button class="danger">Delete account</button></form>
 </div>
 {% endif %}
-<div class="panel tools">
+{% if pending %}
+<section class="panel" id="pending">
+  <div class="section-head"><h2>Pending at the bank</h2><span class="group-total {{ 'negative' if bank.pending_total < 0 }}">{{ bank.pending_total|money }}</span></div>
+  <p class="muted">These haven’t posted yet, so they aren’t in the recorded balance, reports or budgets. They move to Transactions once the bank posts them.</p>
+  {% if bank.as_of_label %}<p class="{{ 'notice warn' if bank.stale else 'muted' }}">{% if bank.stale %}{{ icon('alert') }}<span>{% endif %}SimpleFIN last got this list from the bank on {{ bank.as_of_label }}.{% if bank.stale %} It updates from the bank about once a day, so anything the bank has posted since then still shows here until the next update.</span>{% endif %}</p>{% endif %}
+  <div class="table-scroll"><table class="pending-table"><thead><tr><th>Date</th><th>Description</th><th class="end">Amount</th></tr></thead>
+    <tbody>{% for item in pending %}<tr><td>{{ item.seen or '—' }}</td><td>{{ item.memo }}</td><td class="end amount">{{ item.amount|money }}</td></tr>{% endfor %}</tbody>
+  </table></div>
+</section>
+{% endif %}
+<section class="panel" id="transactions">
+  <div class="section-head"><h2>Transactions</h2>{% if search %}<small>{{ matches }} match{{ 'es' if matches != 1 }}</small>{% endif %}</div>
+  <form class="search-bar" method="get" action="{{ url_for('account_page', account_id=account.id) }}#transactions" role="search">
+    <label class="sr-only" for="account-search">Search this account's transactions</label>
+    <input id="account-search" type="search" name="q" value="{{ search }}" maxlength="60" placeholder="Search by description or amount, like Costco or 45.12">
+    <button class="primary">{{ icon('search') }} Search</button>{% if search %}<a href="{{ url_for('account_page', account_id=account.id) }}#transactions">Clear</a>{% endif %}
+  </form>
+  {% if entries %}
+  <div class="table-scroll"><table><thead><tr><th>Date</th><th>Description</th><th class="end">Amount</th><th>Category</th><th>Ledger status</th></tr></thead>
+    <tbody>{% for entry in entries %}<tr>
+      <td>{{ entry.posted }}</td><td>{{ entry.memo }}{% set link = links.get(entry.id) %}
+        {% if link and link.role == 'source' %}<small class="link-note">{{ icon('check') }} Applied to <a href="{{ url_for('account_page', account_id=link.account) }}">{{ link.loan_name }}</a>
+          <form class="inline" method="post" action="{{ url_for('undo_payment_link', entry_id=entry.id) }}" data-confirm="Unapply this payment? {% if link.added %}The payment{% if link.interest %} and interest{% endif %} entries it added to {{ link.loan_name }} are removed.{% elif link.interest %}The interest entry it added to {{ link.loan_name }} is removed.{% endif %}">{{ csrf() }}<input type="hidden" name="next" value="{{ account.id }}"><button class="quiet">Undo</button></form></small>
+        {% elif link and link.role == 'payment' %}<small class="link-note">{{ icon('check') }} Linked to {% if link.from_id %}<a href="{{ url_for('account_page', account_id=link.from_id) }}">{{ link.from_name }}</a>{% else %}another account{% endif %}
+          <form class="inline" method="post" action="{{ url_for('undo_payment_link', entry_id=entry.id) }}" data-confirm="Unapply this payment? {% if link.added %}This payment{% if link.interest %} and its interest entry{% endif %} are removed from {{ account.name }}.{% elif link.interest %}Its interest entry is removed.{% endif %}">{{ csrf() }}<input type="hidden" name="next" value="{{ account.id }}"><button class="quiet">Undo</button></form></small>
+        {% elif can_apply and entry.posted > can_apply and entry.category == 'Transfer' and entry.amount < 0 %}<small class="link-note"><a href="{{ url_for('apply_payment', account_id=account.id, entry_id=entry.id) }}">Apply to a loan…</a></small>{% endif %}
+        {% set tagged = in_project.get(entry.id) %}{% if project_list and (tagged or entry.category not in ('Income', 'Transfer', 'Gift received')) %}
+        <form class="link-note project-pick" method="post" data-autosave action="{{ url_for('entry_project', account_id=account.id, entry_id=entry.id, page=page) }}">{{ csrf() }}
+          {{ icon('hammer') }}<label class="sr-only" for="proj-{{ entry.id }}">Project for {{ entry.memo }}</label>
+          <select id="proj-{{ entry.id }}" name="project" class="{{ 'chosen' if tagged }}"><option value="">No project</option>{% for p in project_list %}<option value="{{ p.id }}" {% if p.id == tagged %}selected{% endif %}>{{ p.name }}{{ ' (done)' if p.status == 'done' }}</option>{% endfor %}</select>
+          <button class="quiet autosave-button">Save</button>{% if tagged %}<a href="{{ url_for('project_page', project_id=tagged) }}">Open</a>{% endif %}<span class="autosave-status" role="status"></span></form>{% endif %}</td>
+      <td class="end amount">{{ entry.amount|money }}</td>
+      <td><form class="inline" method="post" data-autosave action="{{ url_for('categorize', account_id=account.id, entry_id=entry.id, page=page) }}">
+        {{ csrf() }}<label class="sr-only" for="cat-{{ entry.id }}">Category for {{ entry.memo }}</label>
+        <span class="swatch c{{ entry.category|cat }}" aria-hidden="true"></span><select id="cat-{{ entry.id }}" name="category">{% for category in categories %}<option data-slot="{{ category|cat }}" {% if category == entry.category %}selected{% endif %}>{{ category }}</option>{% endfor %}</select>
+        <button class="quiet autosave-button">Save</button><span class="autosave-status" role="status"></span></form></td>
+      <td><form method="post" action="{{ url_for('entry_status', account_id=account.id, entry_id=entry.id, page=page) }}">
+        {{ csrf() }}
+        <button class="quiet" name="status" value="{{ 'include' if entry.excluded else 'exclude' }}">{{ 'Restore excluded entry' if entry.excluded else 'Exclude entry' }}</button>
+      </form></td>
+    </tr>{% endfor %}</tbody>
+  </table></div>
+  {{ pagination('account_page', page, more, {'account_id': account.id, 'q': search or None}) }}
+  {% elif search %}<p class="muted">No transactions in this account match “{{ search }}”.</p>
+  {% else %}<p class="muted">Import a CSV or add a transaction to start the ledger.</p>{% endif %}
+</section>
+<div class="panel tools" id="manage">
+  <h2>Manage this account</h2>
   <details><summary>Import an OFX or QFX file</summary>
     <p class="muted">Most banks offer a “Quicken”, “QFX” or “OFX” download. It includes stable IDs, so repeated imports are skipped automatically. For automatic syncing, connect the bank on the <a href="{{ url_for('connections') }}">Banks</a> page.</p>
     <form method="post" enctype="multipart/form-data" class="form-grid" action="{{ url_for('ofx_import', account_id=account.id) }}">
@@ -73,52 +120,6 @@
     <p class="muted">This account can't be deleted because {{ in_use }}. Only empty accounts that aren't synced with a bank, such as one created by mistake, can be deleted. To stop syncing it, choose “Don't sync” for it on the <a href="{{ url_for('connections') }}">Banks</a> page.</p>
   </details>{% endif %}
 </div>
-{% if pending %}
-<section class="panel" id="pending">
-  <div class="section-head"><h2>Pending at the bank</h2><span class="group-total {{ 'negative' if bank.pending_total < 0 }}">{{ bank.pending_total|money }}</span></div>
-  <p class="muted">These haven’t posted yet, so they aren’t in the recorded balance, reports or budgets. They move to Transactions once the bank posts them.</p>
-  {% if bank.as_of_label %}<p class="{{ 'notice warn' if bank.stale else 'muted' }}">{% if bank.stale %}{{ icon('alert') }}<span>{% endif %}SimpleFIN last got this list from the bank on {{ bank.as_of_label }}.{% if bank.stale %} It updates from the bank about once a day, so anything the bank has posted since then still shows here until the next update.</span>{% endif %}</p>{% endif %}
-  <div class="table-scroll"><table class="pending-table"><thead><tr><th>Date</th><th>Description</th><th class="end">Amount</th></tr></thead>
-    <tbody>{% for item in pending %}<tr><td>{{ item.seen or '—' }}</td><td>{{ item.memo }}</td><td class="end amount">{{ item.amount|money }}</td></tr>{% endfor %}</tbody>
-  </table></div>
-</section>
-{% endif %}
-<section class="panel" id="transactions">
-  <div class="section-head"><h2>Transactions</h2>{% if search %}<small>{{ matches }} match{{ 'es' if matches != 1 }}</small>{% endif %}</div>
-  <form class="search-bar" method="get" action="{{ url_for('account_page', account_id=account.id) }}#transactions" role="search">
-    <label class="sr-only" for="account-search">Search this account's transactions</label>
-    <input id="account-search" type="search" name="q" value="{{ search }}" maxlength="60" placeholder="Search by description or amount, like Costco or 45.12">
-    <button class="primary">{{ icon('search') }} Search</button>{% if search %}<a href="{{ url_for('account_page', account_id=account.id) }}#transactions">Clear</a>{% endif %}
-  </form>
-  {% if entries %}
-  <div class="table-scroll"><table><thead><tr><th>Date</th><th>Description</th><th class="end">Amount</th><th>Category</th><th>Ledger status</th></tr></thead>
-    <tbody>{% for entry in entries %}<tr>
-      <td>{{ entry.posted }}</td><td>{{ entry.memo }}{% set link = links.get(entry.id) %}
-        {% if link and link.role == 'source' %}<small class="link-note">{{ icon('check') }} Applied to <a href="{{ url_for('account_page', account_id=link.account) }}">{{ link.loan_name }}</a>
-          <form class="inline" method="post" action="{{ url_for('undo_payment_link', entry_id=entry.id) }}" data-confirm="Unapply this payment? {% if link.added %}The payment{% if link.interest %} and interest{% endif %} entries it added to {{ link.loan_name }} are removed.{% elif link.interest %}The interest entry it added to {{ link.loan_name }} is removed.{% endif %}">{{ csrf() }}<input type="hidden" name="next" value="{{ account.id }}"><button class="quiet">Undo</button></form></small>
-        {% elif link and link.role == 'payment' %}<small class="link-note">{{ icon('check') }} Linked to {% if link.from_id %}<a href="{{ url_for('account_page', account_id=link.from_id) }}">{{ link.from_name }}</a>{% else %}another account{% endif %}
-          <form class="inline" method="post" action="{{ url_for('undo_payment_link', entry_id=entry.id) }}" data-confirm="Unapply this payment? {% if link.added %}This payment{% if link.interest %} and its interest entry{% endif %} are removed from {{ account.name }}.{% elif link.interest %}Its interest entry is removed.{% endif %}">{{ csrf() }}<input type="hidden" name="next" value="{{ account.id }}"><button class="quiet">Undo</button></form></small>
-        {% elif can_apply and entry.posted > can_apply and entry.category == 'Transfer' and entry.amount < 0 %}<small class="link-note"><a href="{{ url_for('apply_payment', account_id=account.id, entry_id=entry.id) }}">Apply to a loan…</a></small>{% endif %}
-        {% set tagged = in_project.get(entry.id) %}{% if project_list and (tagged or entry.category not in ('Income', 'Transfer', 'Gift received')) %}
-        <form class="link-note project-pick" method="post" data-autosave action="{{ url_for('entry_project', account_id=account.id, entry_id=entry.id, page=page) }}">{{ csrf() }}
-          {{ icon('hammer') }}<label class="sr-only" for="proj-{{ entry.id }}">Project for {{ entry.memo }}</label>
-          <select id="proj-{{ entry.id }}" name="project" class="{{ 'chosen' if tagged }}"><option value="">No project</option>{% for p in project_list %}<option value="{{ p.id }}" {% if p.id == tagged %}selected{% endif %}>{{ p.name }}{{ ' (done)' if p.status == 'done' }}</option>{% endfor %}</select>
-          <button class="quiet autosave-button">Save</button>{% if tagged %}<a href="{{ url_for('project_page', project_id=tagged) }}">Open</a>{% endif %}<span class="autosave-status" role="status"></span></form>{% endif %}</td>
-      <td class="end amount">{{ entry.amount|money }}</td>
-      <td><form class="inline" method="post" data-autosave action="{{ url_for('categorize', account_id=account.id, entry_id=entry.id, page=page) }}">
-        {{ csrf() }}<label class="sr-only" for="cat-{{ entry.id }}">Category for {{ entry.memo }}</label>
-        <span class="swatch c{{ entry.category|cat }}" aria-hidden="true"></span><select id="cat-{{ entry.id }}" name="category">{% for category in categories %}<option data-slot="{{ category|cat }}" {% if category == entry.category %}selected{% endif %}>{{ category }}</option>{% endfor %}</select>
-        <button class="quiet autosave-button">Save</button><span class="autosave-status" role="status"></span></form></td>
-      <td><form method="post" action="{{ url_for('entry_status', account_id=account.id, entry_id=entry.id, page=page) }}">
-        {{ csrf() }}
-        <button class="quiet" name="status" value="{{ 'include' if entry.excluded else 'exclude' }}">{{ 'Restore excluded entry' if entry.excluded else 'Exclude entry' }}</button>
-      </form></td>
-    </tr>{% endfor %}</tbody>
-  </table></div>
-  {{ pagination('account_page', page, more, {'account_id': account.id, 'q': search or None}) }}
-  {% elif search %}<p class="muted">No transactions in this account match “{{ search }}”.</p>
-  {% else %}<p class="muted">Import a CSV or add a transaction to start the ledger.</p>{% endif %}
-</section>
 <section class="panel" id="reconcile">
   <h2>Reconcile statements</h2>
   <p class="muted">Opening balance {{ account.opening|money }} on {{ account.opened }}. Compare a statement's closing balance with the ledger on the same date.</p>

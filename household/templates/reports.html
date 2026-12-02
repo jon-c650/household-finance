@@ -48,21 +48,20 @@
     {% else %}<button class="primary" form="report-filters" name="range" value="all">{{ icon('search') }} Search all time</button>{% endif %}
     {% if search %}<a href="{{ url_for('reports', view=scope, start=start if picked else None, end=end if picked else None) }}">Clear</a>{% endif %}
   </div>
-  <details class="filter-details" {% if chosen|length != 1 and not search %}open{% endif %}><summary>Dates, account, grouping and categories</summary>
   <form class="form-grid" id="report-filters" method="get" action="{{ url_for('reports') }}">
     <input type="hidden" name="view" value="{{ scope }}">
     <label>From<input type="date" name="start" value="{{ start }}" required></label>
     <label>To<input type="date" name="end" value="{{ end }}" required></label>
     <label>Account<select name="account"><option value="">All accounts and receipts</option>{% for a in accounts %}<option value="{{ a.id }}" {% if a.id == account %}selected{% endif %}>{{ a.name }}</option>{% endfor %}</select></label>
     <label>Group by<select name="group">{% for key, text in [('category','Category'),('month','Month'),('merchant','Merchant'),('account','Account')] %}<option value="{{ key }}" {% if key == group %}selected{% endif %}>{{ text }}</option>{% endfor %}</select></label>
-    <fieldset class="wide categories">
-      <legend>Categories <small>· none selected means all</small></legend>
+    <details class="wide category-picker" {% if chosen %}open{% endif %}><summary>Categories: {{ chosen|join(', ') if chosen else 'all' }}</summary>
+    <fieldset class="categories">
+      <legend class="sr-only">Categories (none selected means all)</legend>
       {% for c in categories %}<label class="check"><input type="checkbox" name="category" value="{{ c }}" {% if c in chosen %}checked{% endif %}><span class="cat c{{ c|cat }}">{{ c }}</span></label>{% endfor %}
-    </fieldset>
+    </fieldset></details>
     <div class="wide inline wrap"><button class="primary">Run report</button>
       <label class="check"><input type="checkbox" name="funds" value="1" {% if include_funds %}checked{% endif %}> Include money from funds</label></div>
   </form>
-  </details>
 </section>
 <div class="metrics">
   <section class="tile featured"><span class="tile-icon">{{ icon('up') }}</span><h2>Spent{% if chosen %} · {{ chosen|join(', ') }}{% endif %}</h2><p class="figure">{{ spending|money }}</p><small>Net of refunds, excluding transfers{% if not chosen %} and income{% endif %}{% if funds_paid and not include_funds %} · {{ funds_paid|money }} paid from funds not included{% endif %}</small></section>

@@ -1250,7 +1250,7 @@ class ProjectTest(AdminBase):
         self.post(self.alex, "/assets", name="Our house", kind="Property", owner="0", value="400000",
                   description="1 Elm St, Springfield, IL 62701")
         house = re.search(r'/accounts/([a-f0-9-]+)">Our house', self.get(self.alex, "/assets").data.decode()).group(1)
-        self.assertIn('href="/projects"', self.get(self.alex, "/").data.decode())
+        self.assertIn('href="/projects"', self.get(self.alex, "/savings").data.decode())  # a Goals tab
 
         response = self.post(self.alex, "/projects", name="Kitchen remodel", kind="improvement", status="planned",
                              asset=house, budget="5000", notes="New counters and cabinets")
@@ -1589,7 +1589,8 @@ class AskTest(AIBase):
         page = self.ask(intent="largest", limit=2)
         self.assertIn("The 2 largest purchases", page)
         largest = page[page.index("<h2>Largest</h2>"):]
-        self.assertLess(largest.index("Safeway"), largest.index("Amazon"))
+        largest = largest[:largest.index("</section>")]
+        self.assertLess(largest.index("Safeway"), largest.index("Amzn Mktp"))
         self.assertNotIn("Chipotle", largest)
         page = self.ask(intent="transactions", merchant="Amazon")
         self.assertIn("at Amazon", page)  # matched through the AI's clean merchant name
