@@ -828,3 +828,4 @@ form[data-autosave] select { min-width: 10.5rem; }
 .date-pick { flex-basis: 100%; margin-top: .3rem; }
 .wizard-summary { font-size: 1.15rem; }
 .wizard-actions { display: flex; justify-content: space-between; align-items: center; margin-top: .4rem; }
+.each-pick { color: var(--brand-ink); font-weight: 600; }

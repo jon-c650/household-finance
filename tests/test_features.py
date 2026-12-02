@@ -836,7 +836,10 @@ class SavingsPageTest(PlanningBase):
         self.assertIn("+$150.00", plan)  # half as much
         self.assertIn("$3,600.00 a year", plan)  # stopping
         before = re.search(r'Available to save</strong></span><strong class="amount[^"]*">([^<]+)<', plan).group(1)
-        cut = self.get(self.alex, "/savings/plan?months=3&trim=Dining:50&trim=").data.decode()
+        # Choices are saved; from the combined view they apply to each person's own share.
+        response = self.post(self.alex, "/savings/plan/trims", months="3", trim=["Dining:50", "Shopping:0"])
+        self.assertEqual(response.location, "/savings/plan?months=3#ways")
+        cut = self.get(self.alex, "/savings/plan?months=3").data.decode()
         after = re.search(r'Available to save</strong></span><strong class="amount[^"]*">([^<]+)<', cut).group(1)
         money_value = lambda text: float(text.replace("$", "").replace(",", "").replace("−", "-"))
         self.assertAlmostEqual(money_value(after) - money_value(before), 150.0)
@@ -844,6 +847,20 @@ class SavingsPageTest(PlanningBase):
         self.assertIn('value="Dining:50" selected', cut)
         groceries_section = plan.split('id="ways"')[1].split("</section>")[0]
         self.assertNotIn("Groceries", groceries_section)  # essentials aren't offered
+        self.assertEqual(sorted((r["who"], r["category"], r["pct"]) for r in self.app_rows("SELECT * FROM plan_trim")),
+                         [(1, "Dining", 50), (2, "Dining", 50)])
+        # One person changes their own; the combined view keeps both choices and adds them up.
+        self.post(self.alex, "/savings/plan/trims", who="1", months="3", trim="Dining:100")
+        mine = self.get(self.alex, "/savings/plan?months=3&who=1").data.decode()
+        self.assertIn('value="Dining:100" selected', mine)
+        both = self.get(self.alex, "/savings/plan?months=3").data.decode()
+        self.assertIn('value="Dining:keep" selected', both)
+        self.assertIn("saves $225.00/mo", both)  # half of $300 stopped, plus half of the other half of $300
+        # Leaving "Each set their own" alone keeps both; clearing from the combined view clears both.
+        self.post(self.alex, "/savings/plan/trims", months="3", trim="Dining:keep")
+        self.assertEqual(len(self.app_rows("SELECT * FROM plan_trim")), 2)
+        self.post(self.alex, "/savings/plan/trims", months="3", clear="1")
+        self.assertEqual(self.app_rows("SELECT * FROM plan_trim"), [])
 
 
 class SavingsChartTest(PlanningBase):

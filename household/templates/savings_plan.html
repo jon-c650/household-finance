@@ -10,8 +10,8 @@
   <div><p class="eyebrow">Based on {{ months }} full month{{ 's' if months != 1 }} of {{ 'your own' if not who else people[who] ~ "'s" }} data ({{ start }} to {{ end }})</p><h1>How much can {{ 'we' if not who else people[who] }} save each month?</h1></div>
   <div class="plan-switches">
     <nav class="segmented" aria-label="Whose plan">
-      <a href="{{ url_for('savings_plan_page', months=lookback) }}" {% if not who %}aria-current="true"{% endif %}>Both of us</a>
-      {% for slot, name in people.items() %}<a href="{{ url_for('savings_plan_page', months=lookback, who=slot) }}" {% if who == slot %}aria-current="true"{% endif %}>{{ name }}</a>{% endfor %}
+      <a href="{{ url_for('savings_plan_page', months=lookback, buffer=buffer_pct, cut=cut_pct) }}" {% if not who %}aria-current="true"{% endif %}>Both of us</a>
+      {% for slot, name in people.items() %}<a href="{{ url_for('savings_plan_page', months=lookback, who=slot, buffer=buffer_pct, cut=cut_pct) }}" {% if who == slot %}aria-current="true"{% endif %}>{{ name }}</a>{% endfor %}
     </nav>
     <nav class="segmented" aria-label="Months of history">
       {% for n in (3, 6, 12) %}<a href="{{ url_for('savings_plan_page', months=n, who=who) }}" {% if lookback == n %}aria-current="true"{% endif %}>Last {{ n }} months</a>{% endfor %}
@@ -71,22 +71,30 @@
 {% if ways %}
 <section class="panel" id="ways">
   <div class="section-head"><h2>Ways to save</h2><small>{{ 'Your' if not who else people[who] ~ "'s" }} spending outside the essentials, a month on average</small></div>
-  <p class="muted small-note">Pick a cut to see it in the plan above. Housing, groceries, utilities, insurance, health and other essentials aren't listed.</p>
+  <p class="muted small-note">Pick a cut and apply it to see it in the plan above. Choices are saved{% if people %}{% if who %} for {{ people[who] }}{% else %}: here they apply to both of you, and each person's own page can set their own{% endif %}{% endif %}. Housing, groceries, utilities, insurance, health and other essentials aren't listed.</p>
+  <form method="post" action="{{ url_for('save_plan_trims') }}">{{ csrf() }}
+  {% if who %}<input type="hidden" name="who" value="{{ who }}">{% endif %}
+  <input type="hidden" name="months" value="{{ lookback }}"><input type="hidden" name="buffer" value="{{ buffer_pct }}"><input type="hidden" name="cut" value="{{ cut_pct }}">
+  {% if income_set %}<input type="hidden" name="income" value="{{ '%.2f'|format(plan.income / 100) }}">{% endif %}
+  {% if fixed_set %}<input type="hidden" name="fixed" value="{{ '%.2f'|format(plan.fixed / 100) }}">{% endif %}
+  {% if variable_set %}<input type="hidden" name="variable" value="{{ '%.2f'|format(plan.variable_before / 100) }}">{% endif %}
   <div class="ways-list">
   {% for w in ways %}
-    <div class="way-row {{ 'chosen' if w.cut }}">
+    <div class="way-row {{ 'chosen' if w.saved }}">
       <div class="way-name"><span class="cat c{{ w.category|cat }}">{{ w.category }}</span>
         <strong class="amount">{{ w.monthly|money }}<span class="muted"> /mo</span></strong>
-        {% if w.merchants %}<small class="muted">Mostly {% for m, v in w.merchants %}{{ m }} ({{ v|money }}){{ ', ' if not loop.last }}{% endfor %}</small>{% endif %}</div>
+        {% if w.merchants %}<small class="muted">Mostly {% for m, v in w.merchants %}{{ m }} ({{ v|money }}){{ ', ' if not loop.last }}{% endfor %}</small>{% endif %}
+        {% if w.picks %}<small class="each-pick">{% for name, pct in w.picks.items() %}{{ name }}: {{ {0: 'no change', 25: 'a quarter less', 50: 'half as much', 100: 'stop'}[pct] }}{{ ' · ' if not loop.last }}{% endfor %} · saves {{ w.saved|money }}/mo</small>{% endif %}</div>
       <div class="way-options">
         {% for pct, saved in w.options %}<span class="way-option"><small>{{ {25: 'A quarter less', 50: 'Half as much', 100: 'Stop'}[pct] }}</small><strong class="amount inflow-text">+{{ saved|money }}</strong><small class="muted">{{ (saved * 12)|money }} a year</small></span>{% endfor %}
       </div>
       <label class="way-pick"><span class="sr-only">Cut back on {{ w.category }}</span>
-        <select name="trim" form="plan-form"><option value="">No change</option>{% for pct, saved in w.options %}<option value="{{ w.category }}:{{ pct }}" {% if w.cut == pct %}selected{% endif %}>{{ {25: 'Cut a quarter', 50: 'Cut in half', 100: 'Stop'}[pct] }}</option>{% endfor %}</select></label>
+        <select name="trim">{% if w.cut is none %}<option value="{{ w.category }}:keep" selected>Each set their own</option>{% endif %}<option value="{{ w.category }}:0" {% if w.cut == 0 %}selected{% endif %}>No change</option>{% for pct, saved in w.options %}<option value="{{ w.category }}:{{ pct }}" {% if w.cut == pct %}selected{% endif %}>{{ {25: 'Cut a quarter', 50: 'Cut in half', 100: 'Stop'}[pct] }}</option>{% endfor %}</select></label>
     </div>
   {% endfor %}
   </div>
-  <div class="inline wrap"><button class="primary" form="plan-form">Apply to the plan</button>{% if cuts %}<a href="{{ url_for('savings_plan_page', months=lookback, who=who, buffer=buffer_pct, cut=cut_pct) }}">Clear cuts</a>{% endif %}</div>
+  <div class="inline wrap"><button class="primary">Apply to the plan</button>{% if cuts %}<button class="quiet" name="clear" value="1">Clear cuts{{ '' if who or not people else ' for both of us' }}</button>{% endif %}</div>
+  </form>
 </section>
 {% endif %}
 

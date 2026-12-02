@@ -467,3 +467,11 @@ CREATE TABLE IF NOT EXISTS transfer_rule (
     spending INTEGER NOT NULL,
     updated TEXT NOT NULL
 );
+-- Cut-back choices from the savings planner's Ways to save, per person (0 when the household has no named people).
+CREATE TABLE IF NOT EXISTS plan_trim (
+    who INTEGER NOT NULL,
+    category TEXT NOT NULL,
+    pct INTEGER NOT NULL CHECK (pct IN (25, 50, 100)),
+    updated TEXT NOT NULL,
+    PRIMARY KEY (who, category)
+);

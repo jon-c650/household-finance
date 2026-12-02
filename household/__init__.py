@@ -3341,18 +3341,42 @@ def create_app(config=None):
         buffer_pct = int(buffer_pct) if buffer_pct in ("0", "5", "10", "15") else 5
         cut_pct = args.get("cut", "0")
         cut_pct = int(cut_pct) if cut_pct in ("0", "5", "10", "15", "20", "25") else 0
-        # Cutting back on particular categories ("Dining: half"), chosen in Ways to save.
-        cuts = {}
-        for raw in args.getlist("trim"):
-            category, _, pct = raw.partition(":")
-            if pct in ("25", "50", "100") and any(w["category"] == category for w in inputs["ways"]):
-                cuts[category] = int(pct)
-        ways = [dict(w, cut=cuts.get(w["category"], 0), options=[(p, w["monthly"] * p // 100) for p in (25, 50, 100)])
-                for w in inputs["ways"]]
-        category_cut = min(variable, sum(w["monthly"] * w["cut"] // 100 for w in ways))
+        # Cutting back on particular categories ("Dining: half"), chosen in Ways to save and saved per
+        # person. The combined view adds up what each person chose for their own spending.
+        def trims(slot):
+            return {r["category"]: r["pct"] for r in sql("SELECT category, pct FROM plan_trim WHERE who=?", (slot,))}
+
+        def trimmed(ways_list, chosen):
+            return sum(w["monthly"] * chosen.get(w["category"], 0) // 100 for w in ways_list)
+
+        person_inputs = {slot: plan_inputs(lookback, slot) for slot in people} if who is None else {}
+        ways = [dict(w, options=[(p, w["monthly"] * p // 100) for p in (25, 50, 100)]) for w in inputs["ways"]]
+        if who is not None or not people:
+            cuts = trims(who or 0)
+            for w in ways:
+                w["cut"] = cuts.get(w["category"], 0)
+                w["saved"] = w["monthly"] * w["cut"] // 100
+        else:
+            chosen = {slot: trims(slot) for slot in people}
+            cuts = {}
+            for w in ways:
+                picks = {}
+                w["saved"] = 0
+                for slot, name in people.items():
+                    mine = next((x for x in person_inputs[slot]["ways"] if x["category"] == w["category"]), None)
+                    pct = chosen[slot].get(w["category"], 0)
+                    if mine:
+                        picks[name] = pct
+                        w["saved"] += mine["monthly"] * pct // 100
+                values = set(picks.values())
+                w["cut"] = values.pop() if len(values) == 1 else None  # None: each person chose differently
+                w["picks"] = picks if len(set(picks.values())) > 1 else {}
+                if w["saved"]:
+                    cuts[w["category"]] = w["cut"]
+        category_cut = min(variable, sum(w["saved"] for w in ways))
         plan = savings_plan(income, fixed, variable - category_cut, buffer_pct, cut_pct)
         plan["category_cut"], plan["variable_before"] = category_cut, variable
-        plan["cut_names"] = [w["category"] for w in ways if w["cut"]]
+        plan["cut_names"] = [w["category"] for w in ways if w["saved"]]
         goals = goals_with_progress()
         open_goals = [g for g in goals if not g["done"]]
         allocation, unassigned = allocate(open_goals, plan["safe"])
@@ -3368,8 +3392,10 @@ def create_app(config=None):
         essentials = essential_monthly(lookback)
         # Each person's plan from their own numbers, with the same cushion and trim, for the combined view.
         each = [] if who is not None else [
-            dict(slot=slot, name=name, plan=savings_plan(p["income"], p["fixed"], p["variable"], buffer_pct, cut_pct))
-            for slot, name in people.items() for p in [plan_inputs(lookback, slot)]]
+            dict(slot=slot, name=name, plan=savings_plan(p["income"], p["fixed"],
+                                                         p["variable"] - min(p["variable"], trimmed(p["ways"], trims(slot))),
+                                                         buffer_pct, cut_pct))
+            for slot, name in people.items() for p in [person_inputs[slot]]]
         top = max(plan["income"], plan["fixed"] + plan["variable"] + plan["buffer"], 1)
         return show("savings_plan.html", plan=plan, lookback=lookback, start=inputs["start"],
                     end=end, months=inputs["months"], who=who, people=people, each=each, ways=ways, cuts=cuts,
@@ -3381,6 +3407,34 @@ def create_app(config=None):
                     need_total=sum(g["monthly"] or 0 for g in open_goals), actual=actual,
                     essentials=essentials, saved_total=saved_total, top=top,
                     unsorted=inputs["unsorted"], all_accounts=list(sql("SELECT id, name, kind FROM account ORDER BY name")))
+
+    @app.post("/savings/plan/trims")
+    def save_plan_trims():
+        """Save Ways to save choices for one person, or for each person from the combined view."""
+        form = request.form
+        people = [slot for slot in owner_labels() if slot in (1, 2)]
+        who = int(form["who"]) if form.get("who") in ("1", "2") else None
+        slots = [who] if who is not None else (people or [0])
+
+        def save():
+            now = datetime.now(timezone.utc).isoformat()
+            for raw in ([] if form.get("clear") else form.getlist("trim")):
+                category, _, pct = raw.partition(":")
+                if category not in CATEGORIES or pct == "keep":
+                    continue
+                for slot in slots:
+                    if pct in ("25", "50", "100"):
+                        sql("""INSERT INTO plan_trim VALUES (?, ?, ?, ?) ON CONFLICT (who, category)
+                               DO UPDATE SET pct=excluded.pct, updated=excluded.updated""", (slot, category, int(pct), now))
+                    else:
+                        sql("DELETE FROM plan_trim WHERE who=? AND category=?", (slot, category))
+            if form.get("clear"):
+                for slot in slots:
+                    sql("DELETE FROM plan_trim WHERE who=?", (slot,))
+            audit("Savings plan cut-backs", "Cleared" if form.get("clear") else "Updated")
+
+        keep = {k: form.get(k) for k in ("months", "buffer", "cut", "income", "fixed", "variable") if form.get(k)}
+        return mutation(save, "savings_plan_page", who=who, _anchor="ways", **keep)
 
     # ------------------------------------------------------------------ expense reports
     WORK_HINTS = {"Travel", "Dining", "Gas & fuel", "Transport", "Auto & maintenance"}
