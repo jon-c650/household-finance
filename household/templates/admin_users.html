@@ -7,7 +7,7 @@
 {% block content %}
 <div class="page-head">
   <div><p class="eyebrow">Admin · unlocked until {{ unlocked_until }}</p><h1>Users & access</h1></div>
-  <nav class="segmented" aria-label="Admin sections"><a href="{{ url_for('admin_users') }}" aria-current="true">People</a><a href="{{ url_for('admin_ai') }}">AI services</a><a href="{{ url_for('admin_email') }}">Email</a></nav>
+  <nav class="segmented" aria-label="Admin sections"><a href="{{ url_for('admin_users') }}" aria-current="true">People</a><a href="{{ url_for('admin_ai') }}">AI services</a><a href="{{ url_for('admin_email') }}">Email</a><a href="{{ url_for('admin_backups') }}">Backups</a></nav>
 </div>
 <section class="panel">
   <div class="section-head"><h2>People who can sign in</h2><small>{{ users|selectattr('active')|list|length }} active</small></div>

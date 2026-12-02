@@ -5,8 +5,8 @@
 #
 # Steps: confirm an existing deployment, take an encrypted database backup on the VM,
 # copy the code (never .env, backups or local data), rebuild, and wait until every
-# service reports healthy. Set AGE_RECIPIENT to your age public key for the backup,
-# or SKIP_BACKUP=1 to deploy without one (not recommended).
+# service reports healthy. The backup uses the password set in Admin > Backups; AGE_RECIPIENT
+# (an age public key) is only a fallback. SKIP_BACKUP=1 deploys without one (not recommended).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -31,9 +31,13 @@ ssh "$host" "test -f '$stack/.env' && test -f '$stack/compose.yaml'" || {
 }
 
 if [[ "${SKIP_BACKUP:-}" != 1 ]]; then
-  : "${AGE_RECIPIENT:?Set AGE_RECIPIENT=age1... to back up first, or SKIP_BACKUP=1 to skip}"
   echo "==> Encrypted backup of the live database"
-  ssh "$host" "cd '$stack' && mkdir -p backups && ./scripts/backup.sh '$AGE_RECIPIENT' '$stack/backups'"
+  # The app's own backup, locked with the password from Admin > Backups. Before one is set (or on a
+  # version of the app without backups), fall back to an age key if AGE_RECIPIENT is given.
+  if ! ssh "$host" "cd '$stack' && docker compose exec -T web flask --app household backup --kind before-deploy --keep-days 30"; then
+    : "${AGE_RECIPIENT:?The app could not make a backup (set a backup password in Admin > Backups), and no AGE_RECIPIENT fallback was given. Use SKIP_BACKUP=1 to deploy anyway.}"
+    ssh "$host" "cd '$stack' && mkdir -p backups && ./scripts/backup.sh '$AGE_RECIPIENT' '$stack/backups'"
+  fi
 fi
 
 echo "==> Copying code"

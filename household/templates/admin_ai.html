@@ -5,7 +5,7 @@
 {% block content %}
 <div class="page-head">
   <div><p class="eyebrow">Admin · unlocked until {{ unlocked_until }}</p><h1>AI services</h1></div>
-  <nav class="segmented" aria-label="Admin sections"><a href="{{ url_for('admin_users') }}">People</a><a href="{{ url_for('admin_ai') }}" aria-current="true">AI services</a><a href="{{ url_for('admin_email') }}">Email</a></nav>
+  <nav class="segmented" aria-label="Admin sections"><a href="{{ url_for('admin_users') }}">People</a><a href="{{ url_for('admin_ai') }}" aria-current="true">AI services</a><a href="{{ url_for('admin_email') }}">Email</a><a href="{{ url_for('admin_backups') }}">Backups</a></nav>
 </div>
 <section class="panel">
   <div class="section-head"><h2>Reading receipts</h2><small>Tried in this order; if one fails the next is used</small></div>

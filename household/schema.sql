@@ -475,3 +475,14 @@ CREATE TABLE IF NOT EXISTS plan_trim (
     updated TEXT NOT NULL,
     PRIMARY KEY (who, category)
 );
+CREATE TABLE IF NOT EXISTS backup_key (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    salt TEXT NOT NULL,
+    n INTEGER NOT NULL,
+    r INTEGER NOT NULL,
+    p INTEGER NOT NULL,
+    public TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    created TEXT NOT NULL,
+    created_by TEXT NOT NULL
+);

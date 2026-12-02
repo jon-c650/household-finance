@@ -5,7 +5,7 @@
 {% block content %}
 <div class="page-head">
   <div><p class="eyebrow">Admin · unlocked until {{ unlocked_until }}</p><h1>Email</h1></div>
-  <nav class="segmented" aria-label="Admin sections"><a href="{{ url_for('admin_users') }}">People</a><a href="{{ url_for('admin_ai') }}">AI services</a><a href="{{ url_for('admin_email') }}" aria-current="true">Email</a></nav>
+  <nav class="segmented" aria-label="Admin sections"><a href="{{ url_for('admin_users') }}">People</a><a href="{{ url_for('admin_ai') }}">AI services</a><a href="{{ url_for('admin_email') }}" aria-current="true">Email</a><a href="{{ url_for('admin_backups') }}">Backups</a></nav>
 </div>
 <div class="columns">
   <section class="panel">

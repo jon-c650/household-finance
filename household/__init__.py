@@ -28,6 +28,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from . import ai as ai_helpers
+from . import backup as backups
 from . import receipts as receipt_ocr
 from . import simplefin
 from . import statements as statement_pdf
@@ -60,6 +61,8 @@ def create_app(config=None):
         # the 64 KB chunk size or binary uploads (PDFs, photos) are refused as too large.
         MAX_FORM_MEMORY_SIZE=500_000,
         MAX_FORM_PARTS=32,
+        BACKUP_DIR=os.environ.get("BACKUP_DIR", "/backups"),
+        BACKUP_SCRYPT_N=backups.SCRYPT_N,
     )
     app.config.update(config or {})
     if not app.config["SECRET_KEY"] or len(app.config["SECRET_KEY"]) < 32:
@@ -189,6 +192,8 @@ def create_app(config=None):
             return
         if request.endpoint == "statement_upload":  # statements can be much larger than receipt photos
             request.max_content_length = statement_pdf.MAX_STATEMENT + 65536
+        if request.endpoint == "admin_backup_restore" and session.get("admin_until", 0) > time.time():
+            request.max_content_length = RESTORE_MAX  # only for an unlocked admin session
         if request.method == "POST":
             expected = session.get("csrf", "")
             candidate = request.form.get("csrf", "")
@@ -5180,6 +5185,339 @@ def create_app(config=None):
                 abort(404)
 
         return mutation(save, "admin_ai")
+
+    # ------------------------------------------------------------------ backups
+    BACKUP_NAME = re.compile(r"household-\d{8}T\d{6}Z-(manual|nightly|before-deploy|before-restore)-[a-z0-9]{6}\.hfbackup")
+    BACKUP_KINDS = {"manual": "Made here", "nightly": "Nightly", "before-deploy": "Before an update",
+                    "before-restore": "Before a restore"}
+    RESTORE_MAX = 2_000_000_000
+
+    def backup_dir():
+        path = Path(app.config["BACKUP_DIR"])
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def backup_key():
+        row = sql("SELECT * FROM backup_key WHERE id=1").fetchone()
+        return dict(row) if row else None
+
+    def schema_tables():
+        """Every table in the order schema.sql creates it, which is also a safe order for foreign keys."""
+        text = Path(__file__).with_name("schema.sql").read_text()
+        return re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)", text)
+
+    def table_columns(table):
+        cursor = sql(f"SELECT * FROM {table} LIMIT 0")
+        return [d[0] for d in cursor.description]
+
+    def make_backup(kind, actor=None):
+        """Write an encrypted backup of every table. Returns (path, row counts)."""
+        key = backup_key()
+        if not key:
+            raise backups.BackupError("Set a backup password first (Admin → Backups).")
+        tables = schema_tables()
+
+        def contents():
+            for table in tables:
+                columns = table_columns(table)
+                yield table, columns, (tuple(row[c] for c in columns) if isinstance(row, dict) else tuple(row)
+                                       for row in sql(f"SELECT * FROM {table}"))
+
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        name = f"household-{stamp}-{kind}-{secrets.token_hex(3)}{backups.SUFFIX}"
+        folder = backup_dir()
+        partial = folder / f".{name}.partial"
+        import tempfile
+        try:
+            with tempfile.TemporaryFile() as plain:
+                counts = backups.write_contents(plain, contents(), dict(
+                    created=datetime.now(timezone.utc).isoformat(timespec="seconds"), kind=kind,
+                    by=actor or (g.user["name"] if g.get("user") else "system"), tables=tables))
+                plain.seek(0)
+                with open(os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as out:
+                    backups.encrypt(plain, out, key)
+            partial.rename(folder / name)
+        finally:
+            partial.unlink(missing_ok=True)
+        audit("Backup made", f"{name} · {counts.get('entry', 0)} transactions", actor=actor)
+        db().commit()
+        return folder / name, counts
+
+    def backup_files():
+        found = []
+        for path in backup_dir().glob("household-*" + backups.SUFFIX):
+            match = BACKUP_NAME.fullmatch(path.name)
+            if not match:
+                continue
+            try:
+                with open(path, "rb") as f:
+                    header, _ = backups.read_header(f)
+            except (OSError, backups.BackupError):
+                header = {}
+            stat = path.stat()
+            found.append(dict(name=path.name, kind=match.group(1), label=BACKUP_KINDS[match.group(1)],
+                              size=stat.st_size, created=header.get("created") or "",
+                              fingerprint=backups.fingerprint(header["key"]) if header.get("key") else None))
+        return sorted(found, key=lambda b: b["name"][10:26], reverse=True)
+
+    def prune_backups(keep_days):
+        """Remove automatic backups older than ``keep_days``; manual ones stay until deleted, and the newest always stays."""
+        files = backup_files()
+        cutoff = datetime.now(timezone.utc) - timedelta(days=keep_days)
+        removed = []
+        for item in files[1:]:
+            if item["kind"] == "manual":
+                continue
+            made = datetime.strptime(item["name"][10:26], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+            if made < cutoff:
+                (backup_dir() / item["name"]).unlink(missing_ok=True)
+                removed.append(item["name"])
+        return removed
+
+    def read_backup_summary(path):
+        counts, meta = {}, {}
+        with open(path, "rb") as f:
+            for table, *rest in backups.read_contents(f):
+                if table == "meta":
+                    meta = rest[0]
+                else:
+                    counts[table] = len(rest[1])
+        return meta, counts
+
+    def restore_contents(path):
+        """Replace every table with the backup's rows, all in one transaction."""
+        tables = schema_tables()
+        known = {t: set(table_columns(t)) for t in tables}
+        data = {}
+        with open(path, "rb") as f:
+            for table, *rest in backups.read_contents(f):
+                if table != "meta" and table in known:
+                    data[table] = rest
+        conn = db()
+        postgres = not isinstance(conn, sqlite3.Connection)
+        try:
+            for table in reversed(tables):
+                sql(f"DELETE FROM {table}")
+            for table in tables:
+                if table not in data:
+                    continue
+                columns, rows = data[table]
+                keep = [i for i, c in enumerate(columns) if c in known[table]]
+                if not rows or not keep:
+                    continue
+                names = ", ".join(columns[i] for i in keep)
+                marks = ", ".join(["%s" if postgres else "?"] * len(keep))
+                values = [tuple(row[i] for i in keep) for row in rows]
+                statement = f"INSERT INTO {table} ({names}) VALUES ({marks})"
+                if postgres:
+                    with conn.cursor() as cursor:
+                        cursor.executemany(statement, values)
+                else:
+                    conn.executemany(statement, values)
+        except Exception:
+            conn.rollback()
+            raise
+
+    def restore_tmp(token):
+        if not re.fullmatch(r"[A-Za-z0-9_-]{20,64}", token or ""):
+            abort(404)
+        return Path("/tmp") / f"household-restore-{token}.gz"
+
+    def forget_old_restores():
+        for path in Path("/tmp").glob("household-restore-*.gz"):
+            if time.time() - path.stat().st_mtime > 30 * 60:
+                path.unlink(missing_ok=True)
+
+    def from_public_address():
+        hosts = {h.strip().lower() for h in os.environ.get("PUBLIC_HOST", "").split(",") if h.strip()}
+        return request.host.split(":")[0].lower() in hosts
+
+    def admin_page(template, **kwargs):
+        return show(template, unlocked_until=datetime.fromtimestamp(session.get("admin_until", 0)).strftime("%-I:%M %p"),
+                    **kwargs)
+
+    @app.get("/admin/backups")
+    def admin_backups():
+        key = backup_key()
+        files = backup_files()
+        latest = next((f for f in files if key and f["fingerprint"] == key["fingerprint"]), None)
+        return admin_page("admin_backups.html", key=key, files=files, latest=latest, kinds=BACKUP_KINDS,
+                          public=from_public_address(), min_password=backups.MIN_PASSWORD)
+
+    @app.post("/admin/backups/password")
+    def admin_backup_password():
+        def save():
+            password = request.form.get("password", "")
+            if len(password) > 256:
+                raise ValueError("That password is too long.")
+            if password != request.form.get("confirm", ""):
+                raise ValueError("The two passwords don't match.")
+            existing = backup_key()
+            if existing and request.form.get("understand") != "1":
+                raise ValueError("Tick the box to confirm that older backups will still need the old password.")
+            try:
+                key = backups.new_key(password, n=app.config["BACKUP_SCRYPT_N"])
+            except backups.BackupError as exc:
+                raise ValueError(str(exc)) from exc
+            sql("DELETE FROM backup_key")
+            sql("INSERT INTO backup_key VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (key["salt"], key["n"], key["r"], key["p"], key["public"], key["fingerprint"],
+                 datetime.now(timezone.utc).isoformat(), g.user["name"]))
+            audit("Backup password " + ("changed" if existing else "set"), f"Key {key['fingerprint']}")
+            flash("Backup password saved. Store it in your password manager: without it, backups can't be opened, "
+                  "and nobody can recover it.", "success")
+
+        return mutation(save, "admin_backups")
+
+    @app.post("/admin/backups/create")
+    def admin_backup_create():
+        try:
+            path, counts = make_backup("manual")
+            flash(f"Backup made: {counts.get('entry', 0)} transactions, {counts.get('account', 0)} accounts, "
+                  f"{counts.get('receipt', 0)} receipts. Download it below to keep a copy somewhere else.", "success")
+        except backups.BackupError as exc:
+            flash(str(exc), "error")
+        return redirect(url_for("admin_backups"))
+
+    @app.get("/admin/backups/file/<name>")
+    def admin_backup_download(name):
+        if not BACKUP_NAME.fullmatch(name) or not (backup_dir() / name).is_file():
+            abort(404)
+        audit("Backup downloaded", name)
+        db().commit()
+        return send_file(backup_dir() / name, mimetype="application/octet-stream", as_attachment=True, download_name=name)
+
+    @app.post("/admin/backups/file/<name>/delete")
+    def admin_backup_delete(name):
+        if not BACKUP_NAME.fullmatch(name):
+            abort(404)
+        if len(backup_files()) <= 1:
+            flash("That's the only backup on the server, so it was kept.", "error")
+            return redirect(url_for("admin_backups"))
+        (backup_dir() / name).unlink(missing_ok=True)
+        audit("Backup deleted", name)
+        db().commit()
+        flash("Backup deleted from the server.", "success")
+        return redirect(url_for("admin_backups"))
+
+    @app.post("/admin/backups/restore")
+    def admin_backup_restore():
+        if from_public_address():
+            abort(403, "Restoring only works from your home network.")
+        forget_old_restores()
+        password = request.form.get("password", "")
+        upload = request.files.get("file")
+        name = request.form.get("name", "")
+        rate_limit(f"restore:{g.user['id']}", 10)
+        db().commit()
+        token = secrets.token_urlsafe(24)
+        target = restore_tmp(token)
+        try:
+            if upload and upload.filename:
+                source = upload.stream
+            elif BACKUP_NAME.fullmatch(name) and (backup_dir() / name).is_file():
+                source = open(backup_dir() / name, "rb")
+            else:
+                raise backups.BackupError("Choose a backup file to upload, or one already on the server.")
+            try:
+                with open(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as out:
+                    backups.decrypt(source, password, out)
+            finally:
+                if source is not getattr(upload, "stream", None):
+                    source.close()
+            read_backup_summary(target)  # make sure the contents are readable before asking to confirm
+        except backups.BackupError as exc:
+            target.unlink(missing_ok=True)
+            flash(str(exc), "error")
+            return redirect(url_for("admin_backups"))
+        session["restore"] = token
+        return redirect(url_for("admin_backup_confirm", token=token))
+
+    @app.route("/admin/backups/restore/<token>", methods=["GET", "POST"])
+    def admin_backup_confirm(token):
+        if from_public_address():
+            abort(403, "Restoring only works from your home network.")
+        target = restore_tmp(token)
+        if session.get("restore") != token or not target.is_file():
+            flash("That restore expired. Choose the backup again.", "error")
+            return redirect(url_for("admin_backups"))
+        meta, counts = read_backup_summary(target)
+        if request.method == "POST":
+            rate_limit(f"restore:{g.user['id']}", 10)
+            password = request.form.get("account_password", "")
+            if len(password) > 256 or not check_password_hash(g.user["password"], password) \
+                    or not check_code(g.user, request.form.get("code", "")):
+                db().commit()
+                flash("Enter your sign-in password and a current authenticator code.", "error")
+                return redirect(url_for("admin_backup_confirm", token=token))
+            actor = g.user["name"]
+            safety = None
+            if backup_key():
+                try:
+                    safety, _ = make_backup("before-restore", actor=actor)
+                except backups.BackupError as exc:
+                    flash(f"Couldn't save the current data first, so nothing was restored: {exc}", "error")
+                    return redirect(url_for("admin_backups"))
+            try:
+                restore_contents(target)
+                audit("Backup restored", f"From {meta.get('created', '?')} ({meta.get('kind', '?')}) · "
+                      f"{counts.get('entry', 0)} transactions" + (f" · previous data saved as {safety.name}" if safety else ""),
+                      actor=actor)
+                db().commit()
+            except Exception:
+                db().rollback()
+                app.logger.exception("Restore failed")
+                flash("The restore failed and nothing was changed." + (f" Your data is also saved in {safety.name}." if safety else ""), "error")
+                return redirect(url_for("admin_backups"))
+            finally:
+                target.unlink(missing_ok=True)
+            session.clear()
+            flash("Backup restored. Everyone has been signed out; sign in again."
+                  + (" The data from before the restore was saved as a backup." if safety else ""), "success")
+            return redirect(url_for("login"))
+        people = counts.get("app_user", 0)
+        return admin_page("admin_restore.html", token=token, meta=meta, counts=counts, people=people,
+                          kinds=BACKUP_KINDS)
+
+    @app.cli.command("backup")
+    @click.option("--kind", type=click.Choice(["manual", "nightly", "before-deploy"]), default="manual")
+    @click.option("--keep-days", type=int, default=None, help="Also remove automatic backups older than this.")
+    def backup_cli(kind, keep_days):
+        """Write an encrypted backup to BACKUP_DIR (exit 3 if no backup password is set)."""
+        if not backup_key():
+            click.echo("No backup password is set yet. Set one in Admin → Backups.", err=True)
+            raise SystemExit(3)
+        path, counts = make_backup(kind, actor="scheduled backup" if kind == "nightly" else "command line")
+        click.echo(f"{path} ({path.stat().st_size // 1024} KB, {counts.get('entry', 0)} transactions)")
+        if keep_days:
+            for name in prune_backups(keep_days):
+                click.echo(f"removed {name}")
+
+    @app.cli.command("restore")
+    @click.argument("path", type=click.Path(exists=True, dir_okay=False))
+    def restore_cli(path):
+        """Restore a backup file, replacing all current data (asks for the backup password)."""
+        import tempfile
+        password = click.prompt("Backup password", hide_input=True)
+        with tempfile.NamedTemporaryFile(suffix=".gz") as plain:
+            try:
+                with open(path, "rb") as source:
+                    backups.decrypt(source, password, plain)
+                plain.flush()
+                meta, counts = read_backup_summary(plain.name)
+            except backups.BackupError as exc:
+                raise click.ClickException(str(exc))
+            click.echo(f"Backup from {meta.get('created')} ({meta.get('kind')}): {counts.get('account', 0)} accounts, "
+                       f"{counts.get('entry', 0)} transactions, {counts.get('receipt', 0)} receipts, "
+                       f"{counts.get('app_user', 0)} people.")
+            click.confirm("Replace ALL current data with this backup?", abort=True)
+            if backup_key():
+                safety, _ = make_backup("before-restore", actor="command line")
+                click.echo(f"Current data saved first as {safety}")
+            restore_contents(plain.name)
+            audit("Backup restored", f"From {meta.get('created')} via the command line", actor="command line")
+            db().commit()
+        click.echo("Restored.")
 
     # ------------------------------------------------------------------ email
     def mail_config():

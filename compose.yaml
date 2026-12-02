@@ -45,6 +45,9 @@ services:
     command: ["sh", "-ec", "flask --app household init-db && exec gunicorn --bind=0.0.0.0:8000 --workers=2 --threads=4 --timeout=180 'household:create_app()'"]
     read_only: true
     tmpfs: ["/tmp"]
+    # Encrypted backups made by the app (Admin > Backups and the nightly job).
+    volumes:
+      - app_backups:/backups
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     healthcheck:
@@ -81,3 +84,4 @@ volumes:
   pgdata:
   caddy_data:
   caddy_config:
+  app_backups:

@@ -16,7 +16,7 @@
 - **AI that can't make numbers up.** AI reads receipts, suggests categories and answers questions, but the totals always come from the ledger. Every figure an AI writes or finds is checked against its source (your data, or the public page it cites) and rejected if it doesn't match. Nothing it suggests is saved until you accept it. It works with a local model through [Ollama](https://ollama.com), so receipts and questions can stay on your network; Claude is optional.
 - **Built for two.** Each person has their own login and authenticator (TOTP is required), with Mine / Spouse's / Combined views.
 - **Made for the phone too.** Installs to the home screen; snap a receipt and it's read and matched to the card charge when it arrives.
-- **Careful with your money's history.** Encrypted nightly backups (age), audit log of every change, and no data ever leaves except what you set up (bank sync, optional email, optional AI).
+- **Careful with your money's history.** Password-protected nightly backups with restore from the admin panel, audit log of every change, and no data ever leaves except what you set up (bank sync, optional email, optional AI).
 
 ### What it does
 
@@ -175,29 +175,23 @@ Set each account’s opening balance at the close of a specific statement date, 
 
 ## Encrypted backups and recovery
 
-Generate an age key on a trusted machine. Keep the private identity offline or in your password manager’s secure file storage. Copy the printed **public recipient** to the VM. Use a backup directory on a separate disk or copy the encrypted files off the VM.
+Backups are made by the app and locked with a **backup password** set in **Admin → Backups**. The password is never stored: it is stretched with scrypt into a key pair and only the public half is kept, so the server (and the nightly job) can lock backups but nothing on it can open them. Each `.hfbackup` file holds every table, including receipt photos, statement PDFs, people and settings, compressed and encrypted (X25519 + ChaCha20-Poly1305). **If the password is lost, the backups can't be opened.** Changing it only affects new backups; older ones still need the password they were made with.
+
+In **Admin → Backups** you can back up now, download any backup to keep off the server, and restore. A restore shows what the backup contains and asks for your sign-in password and an authenticator code. It saves the current data as a backup first, replaces everything in one transaction, and signs everyone out. For safety, restoring only works from the home network, not through `PUBLIC_HOST`.
+
+Backups live in the `app_backups` Docker volume. For nightly backups with 30-day retention, schedule `scripts/daily-backup.sh` from cron (see the comment at the top of the script; the VM clock is UTC, so `30 10 * * *` is 2:30 AM Pacific). It logs to `backups/backup.log`. `scripts/deploy.sh` makes a backup before each update. Manual backups are kept until you delete them.
+
+Keep a copy of `.env` somewhere safe as well. Its `MFA_KEY` encrypts authenticator enrollments and stored service passwords (bank connection, email, AI keys); after restoring onto a new server with a different key, people must re-enroll their authenticator and those passwords must be entered again. Protect Proxmox snapshots and the live VM disk too, since the database is readable by VM administrators.
+
+To recover onto a **fresh deployment**, restore the original `.env`, start the stack, copy the backup into the container and restore it from the command line (it asks for the backup password and shows what it contains before replacing anything):
 
 ```bash
-age-keygen -o household-backup-key.txt
-./scripts/backup.sh age1YOUR_PUBLIC_RECIPIENT /path/to/backup-directory
-./scripts/restore-check.sh /secure/path/household-backup-key.txt /path/to/backup.dump.age
-```
-
-For nightly backups with 30-day retention, schedule `scripts/daily-backup.sh AGE_RECIPIENT` from cron (see the comment at the top of the script; the VM clock is UTC, so `30 10 * * *` is 2:30 AM Pacific). It logs to `backups/backup.log`. The backup streams a consistent PostgreSQL dump directly into age without creating a plaintext dump on disk. The restore check decrypts into an isolated temporary database, reports restored record counts, and removes that database. Schedule the backup script daily from the VM account that manages Docker. Review its exit status and regularly run an actual restore check. Keep encrypted copies off the VM and retain several recovery dates.
-
-Keep an encrypted copy of `.env` separately. It contains the MFA key required to recover existing authenticator enrollments. Protect Proxmox snapshots and the live VM disk as well, since the database is readable by VM administrators. On recovery, restore the original `.env` or preserve its MFA key while generating new database and session credentials. If Caddy gets a new root certificate, re-enroll device trust.
-
-For full recovery, use a **fresh deployment with an empty database**. Start only `db` so the app does not initialize tables before the restore. Decrypt the backup and import it over a pipe. The shell example uses Bash.
-
-```bash
-set -o pipefail
-docker compose up -d --wait db
-age -d -i /secure/path/household-backup-key.txt /path/to/backup.dump.age |
-  docker compose exec -T db pg_restore -U household -d household --exit-on-error --no-owner --no-acl
 docker compose up -d --build --wait
+docker compose cp /path/to/household-....hfbackup web:/backups/
+docker compose exec -it web flask --app household restore /backups/household-....hfbackup
 ```
 
-A failed full restore may leave partial data. Retry into a fresh empty recovery database. Verify HTTPS, both spouse logins and MFA, ledger balances, and statement records before using the recovered deployment. Run a new encrypted backup before app or image upgrades. Preserve Compose volumes when stopping or rebuilding the stack.
+Verify HTTPS, sign-ins and MFA, ledger balances, and statement records before relying on the recovered deployment. Preserve Compose volumes when stopping or rebuilding the stack. Older `.dump.age` backups from before Admin → Backups can still be restored with `pg_restore` and the age key (`scripts/restore-check.sh` tests one).
 
 ## Run tests and a local copy
 

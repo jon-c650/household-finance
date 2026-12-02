@@ -2215,3 +2215,91 @@ class DebtPageTest(AdminBase):
         response = self.post(self.alex, "/debt/statement-terms", account=[visa],
                              **{f"use_{visa}": "1", f"file_{visa}": file_id, f"{visa}_apr": "1"})
         self.assertEqual(response.status_code, 404)
+
+
+class BackupFormatTest(unittest.TestCase):
+    def test_round_trip_and_rejections(self):
+        from household import backup
+        key = backup.new_key("correct horse battery", n=1 << 12)
+        self.assertTrue(backup.check_password(key, "correct horse battery"))
+        self.assertFalse(backup.check_password(key, "wrong horse battery"))
+        with self.assertRaises(backup.BackupError):
+            backup.new_key("short", n=1 << 12)
+        plain = io.BytesIO()
+        blob = os.urandom(3 * backup.CHUNK // 2)  # spans two chunks, and bytes survive
+        counts = backup.write_contents(plain, iter([("t", ["id", "data"], [(1, blob), (2, None)])]), {"kind": "manual"})
+        self.assertEqual(counts, {"t": 2})
+        sealed = io.BytesIO()
+        backup.encrypt(io.BytesIO(plain.getvalue() + os.urandom(backup.CHUNK)), sealed, key)  # force several chunks
+        data = sealed.getvalue()
+        self.assertNotIn(b'"t"', data)
+        opened = io.BytesIO()
+        backup.decrypt(io.BytesIO(data), "correct horse battery", opened)
+        self.assertEqual(opened.getvalue()[:len(plain.getvalue())], plain.getvalue())
+        items = list(backup.read_contents(io.BytesIO(plain.getvalue())))
+        self.assertEqual(items[1], ("t", ["id", "data"], [[1, blob], [2, None]]))
+        for bad, message in ((data, "doesn't open"), (data[:-10], "incomplete"), (data[:-1] + bytes([data[-1] ^ 1]), "damaged"),
+                             (data + b"x", "extra data"), (b"hello\n", "isn't a Household Finance backup")):
+            with self.assertRaises(backup.BackupError) as caught:
+                backup.decrypt(io.BytesIO(bad), "wrong horse battery" if bad is data else "correct horse battery", io.BytesIO())
+            self.assertIn(message, str(caught.exception))
+
+
+class BackupAdminTest(AdminBase):
+    def test_backup_and_restore(self):
+        result = self.runner.invoke(args=["backup"])
+        self.assertEqual(result.exit_code, 3)  # no password yet
+        self.enroll(self.alex, "alex")
+        self.unlock_admin(self.alex, "alex")
+        self.assertIn(b"Set a backup password", self.get(self.alex, "/admin/backups").data)
+        self.post(self.alex, "/admin/backups/password", password="correct horse battery", confirm="different")
+        self.assertIn(b"don&#39;t match", self.get(self.alex, "/admin/backups").data)
+        self.post(self.alex, "/admin/backups/password", password="correct horse battery", confirm="correct horse battery")
+        self.assertEqual(len(self.app_rows("SELECT public FROM backup_key")), 1)
+        self.post(self.alex, "/accounts", name="Keeper", owner="0", kind="Checking", institution="Citi",
+                  opened="2025-01-01", opening="100.00")
+        self.post(self.alex, "/admin/backups/create")
+        folder = self.app.config["BACKUP_DIR"]
+        made = [n for n in os.listdir(folder) if n.endswith(".hfbackup")]
+        self.assertEqual(len(made), 1)
+        page = self.get(self.alex, "/admin/backups").data.decode()
+        self.assertIn("Made here", page)
+        self.assertIn("Current", page)
+        download = self.get(self.alex, f"/admin/backups/file/{made[0]}")
+        self.assertEqual(download.status_code, 200)
+        content = download.data
+        download.close()
+        self.assertEqual(self.get(self.alex, "/admin/backups/file/..%2F..%2Fetc%2Fpasswd").status_code, 404)
+
+        # Later changes that the restore should undo.
+        self.post(self.alex, "/accounts", name="Later", owner="0", kind="Checking", institution="Citi",
+                  opened="2025-01-01", opening="5.00")
+        self.post(self.alex, "/admin/backups/restore", password="wrong horse battery",
+                  file=(io.BytesIO(content), "backup.hfbackup"))
+        self.assertIn(b"doesn&#39;t open this backup", self.get(self.alex, "/admin/backups").data)
+        with mock.patch.dict(os.environ, {"PUBLIC_HOST": "localhost"}):
+            blocked = self.post(self.alex, "/admin/backups/restore", password="correct horse battery",
+                                file=(io.BytesIO(content), "backup.hfbackup"))
+            self.assertEqual(blocked.status_code, 403)
+        opened = self.post(self.alex, "/admin/backups/restore", password="correct horse battery",
+                           file=(io.BytesIO(content), "backup.hfbackup"))
+        confirm = opened.location
+        self.assertIn("/admin/backups/restore/", confirm)
+        page = self.get(self.alex, confirm).data.decode()
+        self.assertIn("Restore this backup?", page)
+        self.assertIn("<dt>Accounts</dt><dd>1</dd>", page)
+        self.post(self.alex, confirm, account_password="long-test-passphrase", code="000000")
+        self.assertEqual({r["name"] for r in self.app_rows("SELECT name FROM account")}, {"Keeper", "Later"})
+        later = time.time() + 60
+        with mock.patch("time.time", return_value=later):
+            done = self.post(self.alex, confirm, account_password="long-test-passphrase",
+                             code=pyotp.TOTP(self.seeds["alex"]).at(int(later)))
+        self.assertEqual(done.location, "/login")
+        self.assertEqual({r["name"] for r in self.app_rows("SELECT name FROM account")}, {"Keeper"})
+        names = os.listdir(folder)
+        self.assertTrue(any("before-restore" in n for n in names))
+        self.assertTrue(self.app_rows("SELECT action FROM audit WHERE action='Backup restored'"))
+        self.assertEqual(self.get(self.alex, "/").location, "/login")  # signed out
+        result = self.runner.invoke(args=["backup", "--kind", "nightly", "--keep-days", "30"])
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(len([n for n in os.listdir(folder) if n.endswith(".hfbackup")]), 3)

@@ -39,7 +39,8 @@ settings = json.loads(settings_file.read_text())
 from household import create_app  # noqa: E402
 
 app = create_app({"SECRET_KEY": settings["SECRET_KEY"], "MFA_KEY": settings["MFA_KEY"],
-                  "SQLITE_PATH": str(database), "TRUSTED_HOSTS": ["localhost", "127.0.0.1"]})
+                  "SQLITE_PATH": str(database), "TRUSTED_HOSTS": ["localhost", "127.0.0.1"],
+                  "BACKUP_DIR": str(database.parent / "backups"), "BACKUP_SCRYPT_N": 1 << 14})
 runner = app.test_cli_runner()
 runner.invoke(args=["init-db"])
 if b"demo" not in database.read_bytes():

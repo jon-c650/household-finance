@@ -867,3 +867,17 @@ a.entry-link:hover { color: var(--brand-ink); text-decoration: underline; }
 .delta { font-weight: 680; white-space: nowrap; color: var(--muted); }
 .delta.up { color: var(--critical-ink); }
 .delta.down { color: var(--good-ink); }
+
+/* Backups */
+button.primary.danger { background: var(--critical); border-color: var(--critical); color: #fff; }
+button.primary.danger:hover { background: var(--critical-ink); }
+.backup-start h2 { display: flex; align-items: center; gap: .5rem; }
+.backup-actions { white-space: nowrap; }
+.backup-actions form { margin-left: .4rem; }
+.restore-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr)); gap: .8rem 1.5rem; margin: 1rem 0 1.2rem; }
+.restore-facts dt { font-size: .75rem; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+.restore-facts dd { margin: .2rem 0 0; font-size: 1.1rem; font-weight: 680; }
+details.panel > summary { cursor: pointer; }
+details.panel[open] > summary { margin-bottom: .6rem; }
+.restore-facts > div { display: block; padding: 0; border: 0; }
+.restore-facts dd { white-space: normal; }

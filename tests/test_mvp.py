@@ -56,6 +56,7 @@ class HouseholdCase(unittest.TestCase):
             settings["DATABASE_URL"] = psycopg.conninfo.make_conninfo(pg, options=f"-c search_path={schema}")
         else:
             settings["SQLITE_PATH"] = str(Path(self.temp.name) / "test.sqlite3")
+        settings.update(BACKUP_DIR=str(Path(self.temp.name) / "backups"), BACKUP_SCRYPT_N=1 << 12)
         self.app = create_app(settings)
         self.runner = self.app.test_cli_runner()
         self.cli("init-db")

@@ -1,0 +1,77 @@
+{% extends "base.html" %}
+{% from "forms.html" import csrf %}
+{% from "icons.html" import icon %}
+{% block title %}Backups{% endblock %}
+{% macro size(n) %}{% if n >= 1048576 %}{{ '%.1f'|format(n / 1048576) }} MB{% else %}{{ (n // 1024) or 1 }} KB{% endif %}{% endmacro %}
+{% block content %}
+<div class="page-head">
+  <div><p class="eyebrow">Admin · unlocked until {{ unlocked_until }}</p><h1>Backups</h1></div>
+  <nav class="segmented" aria-label="Admin sections"><a href="{{ url_for('admin_users') }}">People</a><a href="{{ url_for('admin_ai') }}">AI services</a><a href="{{ url_for('admin_email') }}">Email</a><a href="{{ url_for('admin_backups') }}" aria-current="true">Backups</a></nav>
+</div>
+
+{% if not key %}
+<section class="panel backup-start">
+  <h2>{{ icon('lock') }} Set a backup password</h2>
+  <p>Every backup is compressed and locked with this password. It covers everything: accounts, transactions, receipts and statement PDFs, people, and settings.</p>
+  <p class="muted">The password itself is never stored, not even on this server. <strong>If you lose it, nobody can open your backups</strong>, so save it in your password manager first.</p>
+  <form class="form-grid compact" method="post" action="{{ url_for('admin_backup_password') }}">{{ csrf() }}
+    <label>Backup password<input type="password" name="password" minlength="{{ min_password }}" maxlength="256" required autocomplete="new-password"><small>At least {{ min_password }} characters. Four or five random words work well.</small></label>
+    <label>Type it again<input type="password" name="confirm" minlength="{{ min_password }}" maxlength="256" required autocomplete="new-password"></label>
+    <div class="wide"><button class="primary" data-busy="Saving…">Save backup password</button></div>
+  </form>
+</section>
+{% else %}
+<div class="metrics">
+  <section class="tile featured"><h2>Latest backup</h2><p class="figure">{% if latest %}{{ latest.created[:10] }}{% else %}None yet{% endif %}</p>
+    <small>{% if latest %}{{ latest.label }} · {{ size(latest.size) }}{% else %}Make the first one below{% endif %}</small></section>
+  <section class="tile"><h2>Nightly backups</h2><p class="figure">{{ files|selectattr('kind', 'equalto', 'nightly')|list|length }}</p><small>Kept for 30 days on the server</small></section>
+  <section class="tile"><h2>Backup password</h2><p class="figure">Set</p><small>{{ key.created[:10] }} by {{ key.created_by }} · key {{ key.fingerprint[:6] }}</small></section>
+</div>
+
+<section class="panel">
+  <div class="section-head"><h2>Make a backup</h2></div>
+  <p class="muted">Takes a few seconds. Then download it and keep a copy off this server, such as on your computer or a USB drive.</p>
+  <form method="post" action="{{ url_for('admin_backup_create') }}">{{ csrf() }}<button class="primary" data-busy="Backing up…">{{ icon('lock') }} Back up now</button></form>
+</section>
+
+<section class="panel">
+  <div class="section-head"><h2>Backups on the server</h2><small>{{ files|length }} file{{ 's' if files|length != 1 }}</small></div>
+  {% if files %}
+  <div class="table-scroll"><table><thead><tr><th>Made</th><th>Type</th><th class="end">Size</th><th>Password</th><th></th></tr></thead>
+    <tbody>{% for f in files %}<tr>
+      <td>{{ f.created[:16]|replace('T', ' ') }} UTC</td><td>{{ f.label }}</td><td class="end">{{ size(f.size) }}</td>
+      <td>{% if f.fingerprint == key.fingerprint %}<span class="tag ok">Current</span>{% else %}<span class="tag warn">Older password</span>{% endif %}</td>
+      <td class="end backup-actions"><a class="button-link" href="{{ url_for('admin_backup_download', name=f.name) }}">{{ icon('down') }} Download</a>
+        {% if files|length > 1 %}<form class="inline" method="post" action="{{ url_for('admin_backup_delete', name=f.name) }}" data-confirm="Delete this backup from the server? Copies you downloaded aren't affected.">{{ csrf() }}<button class="quiet">Delete</button></form>{% endif %}</td>
+    </tr>{% endfor %}</tbody>
+  </table></div>
+  {% else %}<p class="muted empty">No backups yet.</p>{% endif %}
+</section>
+
+<section class="panel" id="restore">
+  <h2>Restore</h2>
+  {% if public %}
+  <p class="notice warn">{{ icon('alert') }}<span>For safety, restoring only works from your home network, not through the public web address.</span></p>
+  {% else %}
+  <p class="muted">Replaces <strong>all</strong> current data with a backup. The current data is backed up first, so a restore can be undone. You'll check what's in the backup and confirm before anything changes.</p>
+  <form class="form-grid compact" method="post" action="{{ url_for('admin_backup_restore') }}" enctype="multipart/form-data">{{ csrf() }}
+    <label>Backup file<input type="file" name="file" accept=".hfbackup"><small>Or pick one already on the server below.</small></label>
+    <label>On the server<select name="name"><option value="">—</option>{% for f in files %}<option value="{{ f.name }}">{{ f.created[:16]|replace('T', ' ') }} · {{ f.label }}</option>{% endfor %}</select></label>
+    <label>Backup password<input type="password" name="password" required maxlength="256" autocomplete="off"><small>The password that was set when the backup was made.</small></label>
+    <div class="wide"><button class="primary" data-busy="Opening backup…">Open backup</button></div>
+  </form>
+  {% endif %}
+</section>
+
+<details class="panel">
+  <summary><strong>Change the backup password</strong></summary>
+  <p class="muted">New backups will use the new password. <strong>Backups already made still need the old one</strong>, so keep it until you no longer need them.</p>
+  <form class="form-grid compact" method="post" action="{{ url_for('admin_backup_password') }}">{{ csrf() }}
+    <label>New backup password<input type="password" name="password" minlength="{{ min_password }}" maxlength="256" required autocomplete="new-password"></label>
+    <label>Type it again<input type="password" name="confirm" minlength="{{ min_password }}" maxlength="256" required autocomplete="new-password"></label>
+    <label class="check wide"><input type="checkbox" name="understand" value="1" required> I understand older backups still need the old password</label>
+    <div class="wide"><button class="primary">Change password</button></div>
+  </form>
+</details>
+{% endif %}
+{% endblock %}

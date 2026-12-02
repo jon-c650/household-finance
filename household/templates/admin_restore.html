@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% from "forms.html" import csrf %}
+{% from "icons.html" import icon %}
+{% block title %}Restore a backup{% endblock %}
+{% block content %}
+<a class="back" href="{{ url_for('admin_backups') }}">← Backups</a>
+<div class="page-head"><div><p class="eyebrow">Admin · unlocked until {{ unlocked_until }}</p><h1>Restore this backup?</h1></div></div>
+<section class="panel">
+  <p>The password opened the backup. Here's what's in it:</p>
+  <dl class="restore-facts">
+    <div><dt>Made</dt><dd>{{ (meta.created or '')[:10] }} {{ (meta.created or '')[11:16] }} UTC</dd></div>
+    <div><dt>Type</dt><dd>{{ kinds.get(meta.kind, meta.kind) }}{% if meta.by %} · {{ meta.by }}{% endif %}</dd></div>
+    <div><dt>Accounts</dt><dd>{{ counts.get('account', 0) }}</dd></div>
+    <div><dt>Transactions</dt><dd>{{ counts.get('entry', 0) }}</dd></div>
+    <div><dt>Receipts</dt><dd>{{ counts.get('receipt', 0) }}</dd></div>
+    <div><dt>People who can sign in</dt><dd>{{ people }}</dd></div>
+  </dl>
+  <p class="notice warn">{{ icon('alert') }}<span><strong>Everything now in the app will be replaced</strong> with this backup, including people and passwords. Anything added since it was made goes away. The current data is backed up first, and everyone is signed out afterward.</span></p>
+  <form class="form-grid compact" method="post">{{ csrf() }}
+    <label>Your sign-in password<input type="password" name="account_password" required maxlength="256" autocomplete="current-password"></label>
+    <label>Authenticator code<input name="code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required autocomplete="one-time-code"></label>
+    <div class="wide inline wrap"><button class="primary danger" data-busy="Restoring…">Replace everything with this backup</button><a href="{{ url_for('admin_backups') }}">Cancel</a></div>
+  </form>
+</section>
+{% endblock %}
