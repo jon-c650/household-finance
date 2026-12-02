@@ -1280,7 +1280,7 @@ def create_app(config=None):
             monthly=-sum(r["amount"] for r in recent) // span, months=span,
             same_category=sum(1 for r in history if r["category"] == entry["category"]))
         others = [r for r in history if r["id"] != entry_id][:12]
-        return render_template(
+        return show(
             "entry.html", account=account, entry=entry, name=name, stats=stats, others=others,
             categories=CATEGORIES, fund=fund, work=work, fsa=fsa,
             tagged=tagged["project"] if tagged else None, project_list=project_choices(),

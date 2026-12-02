@@ -54,7 +54,7 @@
   <p class="notice warn">{{ icon('alert') }}<span>For safety, restoring only works from your home network, not through the public web address.</span></p>
   {% else %}
   <p class="muted">Replaces <strong>all</strong> current data with a backup. The current data is backed up first, so a restore can be undone. You'll check what's in the backup and confirm before anything changes.</p>
-  <form class="form-grid compact" method="post" action="{{ url_for('admin_backup_restore') }}" enctype="multipart/form-data">{{ csrf() }}
+  <form class="form-grid compact restore-form" method="post" action="{{ url_for('admin_backup_restore') }}" enctype="multipart/form-data">{{ csrf() }}
     <label>Backup file<input type="file" name="file" accept=".hfbackup"><small>Or pick one already on the server below.</small></label>
     <label>On the server<select name="name"><option value="">—</option>{% for f in files %}<option value="{{ f.name }}">{{ f.created[:16]|replace('T', ' ') }} · {{ f.label }}</option>{% endfor %}</select></label>
     <label>Backup password<input type="password" name="password" required maxlength="256" autocomplete="off"><small>The password that was set when the backup was made.</small></label>

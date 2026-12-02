@@ -881,3 +881,5 @@ details.panel > summary { cursor: pointer; }
 details.panel[open] > summary { margin-bottom: .6rem; }
 .restore-facts > div { display: block; padding: 0; border: 0; }
 .restore-facts dd { white-space: normal; }
+.restore-form { align-items: start; }
+.restore-form input[type=file] { max-width: 100%; }
