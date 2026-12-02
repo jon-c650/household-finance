@@ -90,18 +90,27 @@
   {% else %}<p class="muted">No changes yet. Add the first one below.</p>{% endif %}
 
   <h3 class="ahead-add-title">Add a change</h3>
-  <form class="form-grid compact ahead-add" method="post" action="{{ url_for('forecast_action', forecast_id=plan.id, action='add') }}">{{ csrf() }}
-    <label>What changes<select name="kind">{% for k, t in kinds.items() %}<option value="{{ k }}">{{ t }}{{ ' (spending that ends)' if k == 'stop' }}</option>{% endfor %}</select></label>
-    {% if stops %}<label>Something you pay now<select name="pick"><option value="">— or type it below —</option>{% for c in stops %}<option value="{{ c.name }}::{{ c.monthly }}">{{ c.name }} · {{ c.monthly|money }}/mo ({{ c.source }})</option>{% endfor %}</select><small>Fills in the name and amount for something that stops.</small></label>{% endif %}
-    <label>Name<input name="name" maxlength="120" placeholder="Mortgage, Rent, Bonus…"></label>
-    <label>Amount ($)<input name="amount" inputmode="decimal" placeholder="1850.00"><small>For something that stops: what it costs a month now.</small></label>
-    <label>How often<select name="every">{% for k, t in every.items() %}<option value="{{ k }}">{{ t }}</option>{% endfor %}</select><small>Stops are always monthly.</small></label>
-    <label>Starts (or stops from){{ months_select('starts', month_choices[1][0]) }}</label>
-    <label>Last month{{ months_select('ends', None, 'No end') }}</label>
-    <label>Last payment when it stops ($)<input name="final" inputmode="decimal"><small>Only for something that stops, such as rent for 12 days.</small></label>
-    <label class="wide">Note<input name="note" maxlength="300" placeholder="From the loan estimate, may go down at closing"></label>
-    <label class="check"><input type="checkbox" name="estimate" value="1"> Still an estimate</label>
-    <div class="wide"><button class="primary">{{ icon('plus') }} Add change</button></div>
+  <form class="ahead-add" method="post" action="{{ url_for('forecast_action', forecast_id=plan.id, action='add') }}">{{ csrf() }}
+    <fieldset class="ahead-kinds"><legend>What changes?</legend>
+      <label class="check"><input type="radio" name="kind" value="cost" checked> A new cost</label>
+      <label class="check"><input type="radio" name="kind" value="income"> More income</label>
+      <label class="check"><input type="radio" name="kind" value="stop"> Something stops</label>
+    </fieldset>
+    <div class="ahead-fields">
+      {% if stops %}<label class="for-stop wide-2">Pick something you pay now<select name="pick"><option value="">— or type the name below —</option>{% for c in stops %}<option value="{{ c.name }}::{{ c.monthly }}">{{ c.name }} · {{ c.monthly|money }}/mo</option>{% endfor %}</select></label>{% endif %}
+      <label>Name<input name="name" maxlength="120" placeholder="Mortgage, Rent, Bonus…"></label>
+      <label><span class="not-stop">Amount ($)</span><span class="for-stop">Costs a month now ($)</span><input name="amount" inputmode="decimal" placeholder="0.00"></label>
+      <label class="not-stop">How often<select name="every">{% for k, t in every.items() %}<option value="{{ k }}">{{ t }}</option>{% endfor %}</select></label>
+      <label><span class="not-stop">Starts</span><span class="for-stop">Stops from</span>{{ months_select('starts', month_choices[1][0]) }}</label>
+      <label class="not-once"><span class="not-stop">Last month</span><span class="for-stop">Comes back after</span>{{ months_select('ends', None, 'No end') }}</label>
+      <label class="for-stop">Last payment that month ($)<input name="final" inputmode="decimal" placeholder="Optional"></label>
+    </div>
+    <div class="ahead-fields">
+      <label class="wide-3">Note<input name="note" maxlength="300" placeholder="Optional, like “from the loan estimate”"></label>
+      <label class="check ahead-estimate"><input type="checkbox" name="estimate" value="1"> Still an estimate</label>
+    </div>
+    <p class="muted small-note for-stop">Something that stops comes off spending from that month on. If part of it is still paid that month, such as rent for 12 days, put that in “Last payment that month”.</p>
+    <button class="primary">{{ icon('plus') }} Add change</button>
   </form>
 </section>
 

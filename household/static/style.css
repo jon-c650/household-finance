@@ -925,3 +925,21 @@ a.plan-card:hover { border-color: var(--brand); }
 .ahead-figures dd, .ahead-item-line > .amount { white-space: nowrap; }
 .ahead-item-line > .amount small { margin-left: .15rem; }
 .ahead-figures dd small.delta-note, .ahead-item-line > .amount small { display: inline; }
+.ahead-add { display: grid; gap: .9rem; }
+.ahead-add > button { justify-self: start; }
+.ahead-kinds { display: flex; flex-wrap: wrap; gap: .45rem; margin: 0; padding: 0; border: 0; }
+.ahead-kinds legend { padding: 0; margin-bottom: .45rem; font-size: .86rem; font-weight: 650; color: var(--ink-2); }
+.ahead-kinds .check { padding: .4rem .85rem; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); font-size: .9rem; cursor: pointer; }
+.ahead-kinds .check:has(input:checked) { border-color: var(--brand); background: var(--brand-tint); color: var(--brand-ink); font-weight: 600; }
+.ahead-kinds input { accent-color: var(--brand); }
+.ahead-fields { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(190px, 100%), 1fr)); gap: .9rem; align-items: end; }
+.ahead-fields .wide-2 { grid-column: span 2; }
+.ahead-fields .wide-3 { grid-column: span 3; }
+@media (max-width: 700px) { .ahead-fields .wide-2, .ahead-fields .wide-3 { grid-column: 1 / -1; } }
+.ahead-estimate { padding-bottom: .65rem; }
+.ahead-add .for-stop { display: none; }
+.ahead-add:has(input[name=kind][value=stop]:checked) .for-stop { display: revert; }
+.ahead-add:has(input[name=kind][value=stop]:checked) label.for-stop, .ahead-add:has(input[name=kind][value=stop]:checked) .ahead-fields > .for-stop { display: grid; }
+.ahead-add:has(input[name=kind][value=stop]:checked) .not-stop { display: none; }
+.ahead-add:has(input[name=kind][value=stop]:checked) .ahead-fields > .not-once { display: grid; }
+.ahead-add:has(select[name=every] option[value=once]:checked):not(:has(input[name=kind][value=stop]:checked)) .not-once { display: none; }
