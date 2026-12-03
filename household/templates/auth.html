@@ -19,11 +19,28 @@
 <img class="qr" src="{{ url_for('mfa_qr') }}" width="208" height="208" alt="Authenticator setup QR code">
 <p class="setup-key"><code>{{ seed }}</code></p>
 {% endif %}
+{% if passkey %}
+<form class="stack" method="post" data-passkey="get" data-options="{{ passkey }}">
+  {{ csrf() }}<input type="hidden" name="credential">
+  <p class="muted">Confirm with Face ID, Touch ID or your device PIN.</p>
+  <button class="primary" autofocus>Use passkey</button>
+  <p class="passkey-status muted" role="status"></p>
+</form>
+<details class="code-instead" data-passkey-fallback>
+  <summary>Use your authenticator code instead</summary>
+  <form class="stack" method="post">
+    {{ csrf() }}
+    <label>Six-digit code<input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required></label>
+    <button>Verify</button>
+  </form>
+</details>
+{% else %}
 <form class="stack" method="post">
   {{ csrf() }}
   <label>Six-digit code<input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required autofocus></label>
   <button class="primary">Verify</button>
 </form>
+{% endif %}
 <form method="post" action="{{ url_for('logout') }}">{{ csrf() }}<button class="quiet">Start over</button></form>
 {% endif %}
 </section>

@@ -3,6 +3,7 @@ import io
 import os
 import sqlite3
 import time
+import hashlib
 import json
 import re
 import unittest
@@ -2070,6 +2071,120 @@ class TaxPageTest(PlanningBase):
         self.assertIn("895.00", self.get(self.alex, page).data.decode())
         self.assertEqual(self.get(self.alex, "/taxes?year=1990").status_code, 200)
         self.assertEqual(self.get(self.alex, "/taxes/1990/export").status_code, 404)
+
+
+class SoftPasskey:
+    """A software passkey that answers the browser API the way a phone does (P-256, no attestation)."""
+    def __init__(self, origin="https://localhost", rp_id="localhost"):
+        from cryptography.hazmat.primitives.asymmetric import ec
+        self.key = ec.generate_private_key(ec.SECP256R1())
+        self.id = os.urandom(16)
+        self.origin, self.rp_id = origin, rp_id
+
+    @staticmethod
+    def b64(data):
+        import base64
+        return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+    @staticmethod
+    def options(html):
+        import html as markup
+        return json.loads(markup.unescape(re.search(r'data-options="([^"]+)"', html).group(1)))
+
+    def client_data(self, kind, options):
+        return json.dumps({"type": kind, "challenge": options["challenge"], "origin": self.origin,
+                           "crossOrigin": False}).encode()
+
+    def create(self, options):
+        import cbor2
+        numbers = self.key.public_key().public_numbers()
+        cose = cbor2.dumps({1: 2, 3: -7, -1: 1, -2: numbers.x.to_bytes(32, "big"), -3: numbers.y.to_bytes(32, "big")})
+        auth = (hashlib.sha256(self.rp_id.encode()).digest() + bytes([0x45]) + (0).to_bytes(4, "big") + bytes(16)
+                + len(self.id).to_bytes(2, "big") + self.id + cose)
+        attestation = cbor2.dumps({"fmt": "none", "attStmt": {}, "authData": auth})
+        return json.dumps({"id": self.b64(self.id), "rawId": self.b64(self.id), "type": "public-key",
+                           "clientExtensionResults": {},
+                           "response": {"clientDataJSON": self.b64(self.client_data("webauthn.create", options)),
+                                        "attestationObject": self.b64(attestation), "transports": ["internal"]}})
+
+    def get(self, options):
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import ec
+        client = self.client_data("webauthn.get", options)
+        auth = hashlib.sha256(self.rp_id.encode()).digest() + bytes([0x05]) + (0).to_bytes(4, "big")
+        signature = self.key.sign(auth + hashlib.sha256(client).digest(), ec.ECDSA(hashes.SHA256()))
+        return json.dumps({"id": self.b64(self.id), "rawId": self.b64(self.id), "type": "public-key",
+                           "clientExtensionResults": {},
+                           "response": {"clientDataJSON": self.b64(client), "authenticatorData": self.b64(auth),
+                                        "signature": self.b64(signature)}})
+
+
+class PasskeyTest(AdminBase):
+    def test_passkey_replaces_the_code(self):
+        self.enroll(self.alex, "alex")
+        phone = SoftPasskey()
+        page = self.get(self.alex, "/account/settings").data.decode()
+        self.assertIn("Add a passkey", page)
+        answer = phone.create(phone.options(page))
+        self.post(self.alex, "/account/settings", action="passkey-add", name="Test phone", credential=answer)
+        self.assertEqual([r["name"] for r in self.app_rows("SELECT name FROM passkey")], ["Test phone"])
+        # The same answer can't be used twice: its challenge is gone.
+        self.post(self.alex, "/account/settings", action="passkey-add", name="Again", credential=answer)
+        self.assertEqual(len(self.app_rows("SELECT * FROM passkey")), 1)
+
+        # Signing in: password, then the passkey instead of a code.
+        self.post(self.alex, "/logout")
+        page = self.start(self.alex, "alex").data.decode()
+        self.assertIn("Use passkey", page)
+        self.assertIn("Use your authenticator code instead", page)
+        signed = phone.get(phone.options(page))
+        self.assertEqual(self.post(self.alex, "/mfa", credential=signed).location, "/")
+        self.assertEqual(self.get(self.alex, "/").status_code, 200)
+        self.assertIsNotNone(self.app_rows("SELECT last_used FROM passkey")[0]["last_used"])
+
+        # A replayed answer, another site's answer, or another key all fail.
+        self.post(self.alex, "/logout")
+        page = self.start(self.alex, "alex").data.decode()
+        self.assertEqual(self.post(self.alex, "/mfa", credential=signed).location, "/mfa")
+        self.assertEqual(self.get(self.alex, "/").location, "/mfa")
+        page = self.get(self.alex, "/mfa").data.decode()
+        fake = SoftPasskey(origin="https://evil.example")
+        fake.key, fake.id = phone.key, phone.id
+        self.post(self.alex, "/mfa", credential=fake.get(fake.options(page)))
+        self.assertEqual(self.get(self.alex, "/").location, "/mfa")
+        page = self.get(self.alex, "/mfa").data.decode()
+        stranger = SoftPasskey()
+        stranger.id = phone.id
+        self.post(self.alex, "/mfa", credential=stranger.get(stranger.options(page)))
+        self.assertEqual(self.get(self.alex, "/").location, "/mfa")
+        # The code still works as the backup.
+        self.assertEqual(self.post(self.alex, "/mfa", code=self.next_code("alex")).location, "/")
+
+        # The admin area unlocks with the passkey too.
+        page = self.get(self.alex, "/admin/verify").data.decode()
+        self.assertIn("Unlock with passkey", page)
+        self.assertEqual(self.post(self.alex, "/admin/verify", credential=phone.get(phone.options(page))).location, "/admin")
+
+        # Adding a passkey long after signing in needs a code; removing one is immediate.
+        with self.alex.session_transaction(base_url="https://localhost") as state:
+            state["verified_at"] -= 3600
+        page = self.get(self.alex, "/account/settings").data.decode()
+        self.assertIn("Needed because you signed in", page)
+        laptop = SoftPasskey()
+        self.post(self.alex, "/account/settings", action="passkey-add", name="Laptop", credential=laptop.create(laptop.options(page)))
+        self.assertEqual(len(self.app_rows("SELECT * FROM passkey")), 1)
+        key = self.app_rows("SELECT id FROM passkey")[0]["id"]
+        self.post(self.alex, "/account/settings", action="passkey-remove", passkey=key)
+        self.assertEqual(self.app_rows("SELECT * FROM passkey"), [])
+        self.post(self.alex, "/logout")
+        self.assertNotIn("Use passkey", self.start(self.alex, "alex").data.decode())
+
+    def test_passkeys_only_at_their_address(self):
+        self.app.config["PASSKEY_HOST"] = "finance.example.com"
+        self.enroll(self.alex, "alex")
+        page = self.get(self.alex, "/account/settings").data.decode()
+        self.assertIn("Passkeys work only at", page)
+        self.assertNotIn("data-passkey", page)
 
 
 class PublicHostTest(unittest.TestCase):

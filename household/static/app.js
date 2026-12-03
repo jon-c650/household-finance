@@ -22,6 +22,70 @@
     });
   });
 
+  // Passkeys: ask the device (Face ID, Touch ID, PIN), then send its signed answer with the form.
+  function fromB64url(text) {
+    var b64 = text.replace(/-/g, "+").replace(/_/g, "/");
+    while (b64.length % 4) b64 += "=";
+    return Uint8Array.from(atob(b64), function (c) { return c.charCodeAt(0); }).buffer;
+  }
+  function toB64url(buffer) {
+    var bytes = new Uint8Array(buffer), text = "";
+    for (var i = 0; i < bytes.length; i++) text += String.fromCharCode(bytes[i]);
+    return btoa(text).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  }
+  function passkeyOptions(raw, create) {
+    var o = JSON.parse(raw);
+    o.challenge = fromB64url(o.challenge);
+    if (create) o.user.id = fromB64url(o.user.id);
+    (o.excludeCredentials || o.allowCredentials || []).forEach(function (c) { c.id = fromB64url(c.id); });
+    return o;
+  }
+  function passkeyJSON(cred) {
+    var r = cred.response, out = { id: cred.id, rawId: toB64url(cred.rawId), type: cred.type,
+      clientExtensionResults: cred.getClientExtensionResults ? cred.getClientExtensionResults() : {},
+      authenticatorAttachment: cred.authenticatorAttachment || null,
+      response: { clientDataJSON: toB64url(r.clientDataJSON) } };
+    if (r.attestationObject) {
+      out.response.attestationObject = toB64url(r.attestationObject);
+      out.response.transports = r.getTransports ? r.getTransports() : [];
+    } else {
+      out.response.authenticatorData = toB64url(r.authenticatorData);
+      out.response.signature = toB64url(r.signature);
+      if (r.userHandle) out.response.userHandle = toB64url(r.userHandle);
+    }
+    return out;
+  }
+  document.querySelectorAll("form[data-passkey]").forEach(function (form) {
+    var create = form.getAttribute("data-passkey") === "create";
+    var status = form.querySelector(".passkey-status");
+    var fallback = document.querySelector("[data-passkey-fallback]");
+    if (!window.PublicKeyCredential || !navigator.credentials) {
+      form.hidden = true;
+      if (fallback) fallback.open = true;
+      return;
+    }
+    form.addEventListener("submit", function (event) {
+      event.preventDefault();
+      if (!form.reportValidity()) return;
+      var button = form.querySelector("button");
+      var options = passkeyOptions(form.getAttribute("data-options"), create);
+      status.textContent = "Waiting for your device…";
+      button.disabled = true;
+      (create ? navigator.credentials.create({ publicKey: options }) : navigator.credentials.get({ publicKey: options }))
+        .then(function (cred) {
+          form.querySelector("input[name=credential]").value = JSON.stringify(passkeyJSON(cred));
+          status.textContent = "Checking…";
+          form.submit();
+        })
+        .catch(function (err) {
+          button.disabled = false;
+          status.textContent = err && err.name === "InvalidStateError" ? "This device already has a passkey for you."
+            : "No passkey was used. Try again" + (fallback ? ", or use your authenticator code below." : ".");
+          if (fallback && !create) fallback.open = true;
+        });
+    });
+  });
+
   // Snap-receipt page: show a preview and upload as soon as a photo is taken.
   document.querySelectorAll("form[data-autosubmit]").forEach(function (form) {
     var input = form.querySelector("input[type=file]");

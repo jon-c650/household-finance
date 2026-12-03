@@ -557,3 +557,23 @@ CREATE TABLE IF NOT EXISTS tax_extra (
     created TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS tax_extra_year ON tax_extra(year);
+-- Passkeys (WebAuthn): used in place of the authenticator code once a person has added one. id is the
+-- credential id and public_key the COSE key, both base64url. The authenticator code stays as the backup.
+CREATE TABLE IF NOT EXISTS passkey (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES app_user(id),
+    name TEXT NOT NULL,
+    public_key TEXT NOT NULL,
+    sign_count BIGINT NOT NULL DEFAULT 0,
+    transports TEXT NOT NULL DEFAULT '',
+    created TEXT NOT NULL,
+    last_used TEXT
+);
+-- One-time challenges handed to the browser. Each is deleted when used, so a passkey answer can't be replayed.
+CREATE TABLE IF NOT EXISTS passkey_challenge (
+    id TEXT PRIMARY KEY,
+    challenge TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    purpose TEXT NOT NULL,
+    created BIGINT NOT NULL
+);

@@ -18,6 +18,7 @@ from uuid import uuid4
 import click
 import psycopg
 import pyotp
+import webauthn
 import qrcode
 from cryptography.fernet import Fernet
 from flask import (Flask, abort, flash, g, redirect, render_template, request,
@@ -65,8 +66,12 @@ def create_app(config=None):
         MAX_FORM_PARTS=32,
         BACKUP_DIR=os.environ.get("BACKUP_DIR", "/backups"),
         BACKUP_SCRYPT_N=backups.SCRYPT_N,
+        # Passkeys belong to one web address: the public name when there is one.
+        PASSKEY_HOST=(os.environ.get("PASSKEY_HOST") or os.environ.get("PUBLIC_HOST", "").split(",")[0].strip()
+                      or os.environ.get("APP_HOST", "localhost")).lower(),
     )
     app.config.update(config or {})
+    app.config.setdefault("PASSKEY_ORIGIN", f"https://{app.config['PASSKEY_HOST']}")
     if not app.config["SECRET_KEY"] or len(app.config["SECRET_KEY"]) < 32:
         raise RuntimeError("APP_SECRET must be a random secret of at least 32 characters.")
     if not app.config["DATABASE_URL"] and not app.config.get("SQLITE_PATH"):
@@ -172,8 +177,10 @@ def create_app(config=None):
         if not sql(f"UPDATE app_user SET secret=NULL,last_step=-1,version=version+1 WHERE {column}=?",
                    (int(who) if column == "slot" else who,)).rowcount:
             raise click.ClickException("No such user.")
+        sql(f"DELETE FROM passkey WHERE user_id IN (SELECT id FROM app_user WHERE {column}=?)",
+            (int(who) if column == "slot" else who,))
         db().commit()
-        click.echo("Authenticator reset. The user must sign in and enroll again.")
+        click.echo("Authenticator and passkeys reset. The user must sign in and enroll again.")
 
     def audit(action, detail, account=None, actor=None):
         sql("INSERT INTO audit VALUES (?, ?, ?, ?, ?, ?)",
@@ -297,6 +304,84 @@ def create_app(config=None):
         content.seek(0)
         return send_file(content, mimetype="image/svg+xml")
 
+    # ------------------------------------------------------------------ passkeys
+    def passkeys_here():
+        """Passkeys only work at the address they were made for."""
+        return request.host.split(":")[0].lower() == app.config["PASSKEY_HOST"]
+
+    def user_passkeys(user_id):
+        return [dict(r) for r in sql("SELECT * FROM passkey WHERE user_id=? ORDER BY created", (user_id,))]
+
+    def passkey_descriptors(keys):
+        known = {t.value for t in webauthn.helpers.structs.AuthenticatorTransport}
+        return [webauthn.helpers.structs.PublicKeyCredentialDescriptor(
+            id=webauthn.base64url_to_bytes(k["id"]),
+            transports=[webauthn.helpers.structs.AuthenticatorTransport(t) for t in k["transports"].split(",") if t in known] or None)
+            for k in keys]
+
+    def remember_challenge(user_id, purpose, challenge):
+        now = int(time.time())
+        sql("DELETE FROM passkey_challenge WHERE created < ? OR (user_id=? AND purpose=?)", (now - 600, user_id, purpose))
+        token = secrets.token_urlsafe(16)
+        sql("INSERT INTO passkey_challenge VALUES (?, ?, ?, ?, ?)",
+            (token, webauthn.helpers.bytes_to_base64url(challenge), user_id, purpose, now))
+        db().commit()
+        session[f"passkey_{purpose}"] = token
+
+    def take_challenge(user_id, purpose):
+        """The challenge this session was given for ``purpose``, used up so it works only once."""
+        token = session.pop(f"passkey_{purpose}", "")
+        row = sql("SELECT * FROM passkey_challenge WHERE id=? AND user_id=? AND purpose=? AND created >= ?",
+                  (token, user_id, purpose, int(time.time()) - 600)).fetchone()
+        if not row or not sql("DELETE FROM passkey_challenge WHERE id=?", (token,)).rowcount:
+            return None
+        return webauthn.base64url_to_bytes(row["challenge"])
+
+    def passkey_request(user, purpose):
+        """Options (JSON) for the browser to sign in with one of ``user``'s passkeys, or None."""
+        keys = user_passkeys(user["id"])
+        if not keys or not passkeys_here():
+            return None
+        options = webauthn.generate_authentication_options(
+            rp_id=app.config["PASSKEY_HOST"], allow_credentials=passkey_descriptors(keys),
+            user_verification=webauthn.helpers.structs.UserVerificationRequirement.REQUIRED)
+        remember_challenge(user["id"], purpose, options.challenge)
+        return webauthn.options_to_json(options)
+
+    PASSKEY_FRESH = 15 * 60  # adding a passkey right after signing in needs no extra code
+
+    PASSKEY_ERRORS = (ValueError, KeyError, TypeError, webauthn.helpers.exceptions.WebAuthnException)
+
+    def check_passkey(user, raw, purpose):
+        """True when ``raw`` (the browser's answer, JSON) signs the challenge this session was given with one
+        of ``user``'s passkeys, verified by face, fingerprint or device PIN."""
+        challenge = take_challenge(user["id"], purpose)
+        if not challenge or not raw or len(raw) > 20000:
+            return False
+        try:
+            key = sql("SELECT * FROM passkey WHERE id=? AND user_id=?", (json.loads(raw)["id"], user["id"])).fetchone()
+            if not key:
+                return False
+            result = webauthn.verify_authentication_response(
+                credential=raw, expected_challenge=challenge, expected_rp_id=app.config["PASSKEY_HOST"],
+                expected_origin=app.config["PASSKEY_ORIGIN"], credential_public_key=webauthn.base64url_to_bytes(key["public_key"]),
+                credential_current_sign_count=key["sign_count"], require_user_verification=True)
+        except PASSKEY_ERRORS:
+            return False
+        sql("UPDATE passkey SET sign_count=?, last_used=? WHERE id=?",
+            (result.new_sign_count, datetime.now(timezone.utc).isoformat(), key["id"]))
+        return True
+
+    def finish_sign_in(how):
+        audit("Sign-in", how)
+        db().commit()
+        session.pop("pending", None)
+        session.pop("started", None)
+        session["verified"] = True
+        session["verified_at"] = int(time.time())
+        session["csrf"] = secrets.token_urlsafe(32)
+        return redirect(url_for("dashboard"))
+
     @app.route("/mfa", methods=["GET", "POST"])
     def mfa():
         if session.get("verified") and g.user and g.user["secret"]:
@@ -305,6 +390,14 @@ def create_app(config=None):
         if not user:
             return redirect(url_for("login"))
         seed = cipher.decrypt(user["secret"].encode()).decode() if user["secret"] else pending_secret()
+        if request.method == "POST" and request.form.get("credential") and user["secret"]:
+            rate_limit(f"mfa:{user['id']}", 10)
+            if check_passkey(user, request.form["credential"], "signin"):
+                sql("UPDATE app_user SET last_login=? WHERE id=?", (datetime.now().astimezone().isoformat(), user["id"]))
+                return finish_sign_in("Passkey verified")
+            db().commit()
+            flash("That passkey didn't work. Try again, or use your authenticator code.", "error")
+            return redirect(url_for("mfa"))
         if request.method == "POST":
             rate_limit(f"mfa:{user['id']}", 10)
             code = request.form.get("code", "")
@@ -319,17 +412,11 @@ def create_app(config=None):
                                   (user["secret"] or session["pending"], step, datetime.now().astimezone().isoformat(),
                                    user["id"], user["version"], step, user["secret"] or ""))
                     if updated.rowcount:
-                        audit("Sign-in", "Authenticator verified")
-                        db().commit()
-                        session.pop("pending", None)
-                        session.pop("started", None)
-                        session["verified"] = True
-                        session["verified_at"] = int(time.time())
-                        session["csrf"] = secrets.token_urlsafe(32)
-                        return redirect(url_for("dashboard"))
+                        return finish_sign_in("Authenticator verified")
                     break
             flash("Enter a current authenticator code that has not been used.", "error")
-        return render_template("auth.html", mode="mfa", seed=None if user["secret"] else seed)
+        return render_template("auth.html", mode="mfa", seed=None if user["secret"] else seed,
+                               passkey=passkey_request(user, "signin") if user["secret"] else None)
 
     @app.post("/logout")
     def logout():
@@ -5413,14 +5500,17 @@ def create_app(config=None):
     def admin_verify():
         if request.method == "POST":
             rate_limit(f"admin:{g.user['id']}", 10)
-            if check_code(g.user, request.form.get("code", "")):
+            by_passkey = bool(request.form.get("credential"))
+            if (check_passkey(g.user, request.form["credential"], "admin") if by_passkey
+                    else check_code(g.user, request.form.get("code", ""))):
                 session["admin_until"] = int(time.time()) + 15 * 60
-                audit("Admin area unlocked", "Authenticator confirmed")
+                audit("Admin area unlocked", "Passkey confirmed" if by_passkey else "Authenticator confirmed")
                 db().commit()
                 return redirect(url_for("admin_users"))
             db().commit()
-            flash("Enter a current authenticator code that has not been used.", "error")
-        return show("admin_verify.html")
+            flash("That passkey didn't work. Try again, or use your authenticator code." if by_passkey
+                  else "Enter a current authenticator code that has not been used.", "error")
+        return show("admin_verify.html", passkey=passkey_request(g.user, "admin"))
 
     @app.get("/admin")
     def admin_users():
@@ -5504,6 +5594,7 @@ def create_app(config=None):
             if person["id"] == g.user["id"]:
                 raise ValueError("You can't reset your own authenticator here. Use the server console if it's lost.")
             sql("UPDATE app_user SET secret=NULL, last_step=-1, version=version+1 WHERE id=?", (person["id"],))
+            sql("DELETE FROM passkey WHERE user_id=?", (person["id"],))
             audit("User authenticator reset", person["username"])
             flash(f"{person['name']} will scan a new QR code at their next sign-in.", "success")
 
@@ -5537,6 +5628,7 @@ def create_app(config=None):
                 raise ValueError("Household members own accounts. Move them out of the household slot first, or deactivate them.")
             sql("DELETE FROM mail_preference WHERE user_id=?", (person["id"],))
             sql("DELETE FROM mail_log WHERE user_id=?", (person["id"],))
+            sql("DELETE FROM passkey WHERE user_id=?", (person["id"],))
             sql("DELETE FROM app_user WHERE id=?", (person["id"],))
             audit("User deleted", person["username"])
             flash(f"{person['name']} was deleted. Their activity history is kept.", "success")
@@ -6386,6 +6478,45 @@ def create_app(config=None):
                         flash(f"Status email sent to {pref['email']}.", "success")
                     except mailer.MailError as exc:
                         flash(str(exc), "error")
+            elif action == "passkey-add":
+                rate_limit(f"passkey:{g.user['id']}", 10)
+                fresh = time.time() - session.get("verified_at", 0) < PASSKEY_FRESH
+                challenge = take_challenge(g.user["id"], "register")
+                raw = request.form.get("credential", "")
+                if not fresh and not check_code(g.user, request.form.get("code", "")):
+                    db().commit()
+                    flash("Enter a current authenticator code to add a passkey.", "error")
+                elif not challenge or not raw or len(raw) > 20000:
+                    flash("The passkey wasn't saved. Try again.", "error")
+                else:
+                    try:
+                        result = webauthn.verify_registration_response(
+                            credential=raw, expected_challenge=challenge, expected_rp_id=app.config["PASSKEY_HOST"],
+                            expected_origin=app.config["PASSKEY_ORIGIN"], require_user_verification=True)
+                        transports = json.loads(raw).get("response", {}).get("transports") or []
+                    except PASSKEY_ERRORS:
+                        result = None
+                    if not result:
+                        flash("The passkey wasn't saved. Try again.", "error")
+                    else:
+                        name = " ".join((request.form.get("name") or "").split())[:60] or "Passkey"
+                        key_id = webauthn.helpers.bytes_to_base64url(result.credential_id)
+                        sql("""INSERT INTO passkey (id, user_id, name, public_key, sign_count, transports, created)
+                               VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING""",
+                            (key_id, g.user["id"], name, webauthn.helpers.bytes_to_base64url(result.credential_public_key),
+                             result.sign_count, ",".join(str(t) for t in transports if isinstance(t, str))[:100],
+                             datetime.now(timezone.utc).isoformat()))
+                        audit("User added a passkey", f"{g.user['username']} · {name}")
+                        db().commit()
+                        flash(f"Passkey “{name}” added. Next time, sign in with it instead of a code.", "success")
+            elif action == "passkey-remove":
+                row = sql("SELECT name FROM passkey WHERE id=? AND user_id=?",
+                          (request.form.get("passkey", ""), g.user["id"])).fetchone()
+                if row:
+                    sql("DELETE FROM passkey WHERE id=? AND user_id=?", (request.form["passkey"], g.user["id"]))
+                    audit("User removed a passkey", f"{g.user['username']} · {row['name']}")
+                    db().commit()
+                    flash(f"Passkey “{row['name']}” removed. Also delete it from that device's password settings.", "success")
             elif action == "signout-others":
                 sql("UPDATE app_user SET version=version+1 WHERE id=?", (g.user["id"],))
                 session["version"] = g.user["version"] + 1
@@ -6393,7 +6524,21 @@ def create_app(config=None):
                 db().commit()
                 flash("Every other device was signed out.", "success")
             return redirect(url_for("my_account"))
-        return show("account_settings.html", roles=ROLES, mail_pref=sql(
+        register = None
+        if passkeys_here() and not g.user["must_change"]:
+            keys = user_passkeys(g.user["id"])
+            options = webauthn.generate_registration_options(
+                rp_id=app.config["PASSKEY_HOST"], rp_name="Household Finance", user_id=g.user["id"].encode(),
+                user_name=g.user["username"], user_display_name=g.user["name"],
+                exclude_credentials=passkey_descriptors(keys),
+                authenticator_selection=webauthn.helpers.structs.AuthenticatorSelectionCriteria(
+                    resident_key=webauthn.helpers.structs.ResidentKeyRequirement.PREFERRED,
+                    user_verification=webauthn.helpers.structs.UserVerificationRequirement.REQUIRED))
+            remember_challenge(g.user["id"], "register", options.challenge)
+            register = webauthn.options_to_json(options)
+        return show("account_settings.html", roles=ROLES, passkeys=user_passkeys(g.user["id"]), register=register,
+                    passkey_host=app.config["PASSKEY_HOST"],
+                    needs_code=time.time() - session.get("verified_at", 0) >= PASSKEY_FRESH, mail_pref=sql(
             "SELECT * FROM mail_preference WHERE user_id=?", (g.user["id"],)).fetchone(), mail_ready=bool(mail_config()))
 
     @app.context_processor

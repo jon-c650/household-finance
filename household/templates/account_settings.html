@@ -21,13 +21,37 @@
       <div><dt>Name</dt><dd>{{ g.user.name }}</dd></div>
       <div><dt>Username</dt><dd>{{ g.user.username }}</dd></div>
       <div><dt>Access</dt><dd>{{ roles[g.user.role] }}</dd></div>
-      <div><dt>Authenticator</dt><dd>{{ 'Set up' if g.user.secret else 'Not set up' }}</dd></div>
+      <div><dt>Authenticator</dt><dd>{{ 'Set up' if g.user.secret else 'Not set up' }}{% if passkeys %} · backup to your passkey{{ 's' if passkeys|length != 1 }}{% endif %}</dd></div>
+      <div><dt>Passkeys</dt><dd>{{ passkeys|length or 'None yet' }}</dd></div>
     </dl>
     {% if not g.user.must_change %}
     <form method="post" class="form-top">{{ csrf() }}<input type="hidden" name="action" value="signout-others"><button>Sign out my other devices</button></form>
     {% endif %}
-    <p class="muted small-note">Lost your phone? Ask an admin to reset your authenticator.</p>
+    <p class="muted small-note">Lost your phone? Ask an admin to reset your authenticator. That also removes your passkeys.</p>
   </section>
+  {% if not g.user.must_change %}
+  <section class="panel" id="passkeys">
+    <h2>{{ icon('lock') }} Passkeys</h2>
+    <p class="muted">Sign in with Face ID, Touch ID or your device PIN instead of typing a six-digit code. Add one on each phone or computer you use; with iCloud Keychain or Google Password Manager, one passkey follows you to your other devices. Keep your authenticator app as the backup.</p>
+    {% if passkeys %}
+    <ul class="passkey-list">{% for k in passkeys %}<li>
+      <span><strong>{{ k.name }}</strong><small class="muted">Added {{ k.created[:10] }}{% if k.last_used %} · last used {{ k.last_used[:10] }}{% else %} · not used yet{% endif %}</small></span>
+      <form method="post" data-confirm="Remove the passkey “{{ k.name }}”? You can still sign in with your authenticator code.">{{ csrf() }}<input type="hidden" name="action" value="passkey-remove"><input type="hidden" name="passkey" value="{{ k.id }}"><button class="quiet">Remove</button></form>
+    </li>{% endfor %}</ul>
+    {% endif %}
+    {% if register %}
+    <form class="stack form-top" method="post" data-passkey="create" data-options="{{ register }}">{{ csrf() }}
+      <input type="hidden" name="action" value="passkey-add"><input type="hidden" name="credential">
+      <label>Name for this device<input name="name" maxlength="60" placeholder="My iPhone" autocomplete="off"></label>
+      {% if needs_code %}<label>Authenticator code<input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required><small>Needed because you signed in more than 15 minutes ago.</small></label>{% endif %}
+      <button class="primary">{{ icon('plus') }} Add a passkey</button>
+      <p class="passkey-status muted" role="status"></p>
+    </form>
+    {% else %}
+    <p class="notice">{{ icon('alert') }}<span>Passkeys work only at <strong>https://{{ passkey_host }}</strong>. Open the app there to add one.</span></p>
+    {% endif %}
+  </section>
+  {% endif %}
   {% if not g.user.must_change %}
   <section class="panel">
     <h2>Email</h2>

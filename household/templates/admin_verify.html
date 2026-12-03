@@ -6,10 +6,18 @@
 <section class="panel narrow-panel">
   <span class="big-check lock">{{ icon('lock') }}</span>
   <h1>Confirm it's you</h1>
-  <p class="muted">Managing users needs a fresh code from your authenticator app. The admin area then stays unlocked for 15 minutes.</p>
-  <form class="stack" method="post">{{ csrf() }}
-    <label>Six-digit code<input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required autofocus></label>
-    <button class="primary">Unlock admin area</button>
+  <p class="muted">Managing users needs {{ 'your passkey or ' if passkey }}a fresh code from your authenticator app. The admin area then stays unlocked for 15 minutes.</p>
+  {% if passkey %}
+  <form class="stack" method="post" data-passkey="get" data-options="{{ passkey }}">{{ csrf() }}<input type="hidden" name="credential">
+    <button class="primary" autofocus>Unlock with passkey</button>
+    <p class="passkey-status muted" role="status"></p>
   </form>
+  <details class="code-instead" data-passkey-fallback><summary>Use your authenticator code instead</summary>
+  {% endif %}
+  <form class="stack" method="post">{{ csrf() }}
+    <label>Six-digit code<input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required {{ '' if passkey else 'autofocus' }}></label>
+    <button class="{{ '' if passkey else 'primary' }}">Unlock admin area</button>
+  </form>
+  {% if passkey %}</details>{% endif %}
 </section>
 {% endblock %}
