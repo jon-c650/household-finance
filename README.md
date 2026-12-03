@@ -9,8 +9,8 @@
 | ![Transaction detail](docs/screenshots/transaction.jpg) | ![Compare months](docs/screenshots/compare.jpg) | ![Goal wizard](docs/screenshots/goal-wizard.jpg) |
 | **Credit cards** | **Assets and equity** | **Home projects** |
 | ![Credit cards](docs/screenshots/credit-cards.jpg) | ![Assets](docs/screenshots/assets.jpg) | ![Project](docs/screenshots/project.jpg) |
-| **Password-locked backups** | | |
-| ![Backups](docs/screenshots/backups.jpg) | | |
+| **Plan ahead** | **Taxes** | **Password-locked backups** |
+| ![Plan ahead](docs/screenshots/plan-ahead.jpg) | ![Taxes](docs/screenshots/taxes.jpg) | ![Backups](docs/screenshots/backups.jpg) |
 
 <img src="docs/screenshots/phone.jpg" alt="The overview on a phone" width="260" align="right">
 
