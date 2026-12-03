@@ -1,6 +1,7 @@
 {% extends "base.html" %}
 {% from "forms.html" import csrf %}
 {% from "icons.html" import icon %}
+{% from "tax_forms.html" import mark_form with context %}
 {% block title %}{{ name }}{% endblock %}
 {% block content %}
 {% if back %}<a class="back" href="{{ back }}">← Back</a>{% else %}<a class="back" href="{{ url_for('account_page', account_id=account.id) }}">← {{ account.name }}</a>{% endif %}
@@ -13,6 +14,7 @@
       {% if entry.excluded %}<span class="tag warn">Excluded from totals</span>{% endif %}
       {% if fund %}<span class="tag ai">{{ icon('gift') }} {{ 'From ' if fund[1] == 'spend' else 'Into ' }}{{ fund[0] }}</span>{% endif %}
       {% if work %}<span class="tag info">{{ icon('briefcase') }} Work expense · {{ work }}</span>{% endif %}
+      {% if tax.kind and tax.kind != 'none' %}<a class="tag info" href="{{ url_for('taxes', year=entry.posted[:4]|int) }}">{{ icon('briefcase') if tax.kind == 'business' else icon('tag') }} For taxes · {{ tax_kinds[tax.kind] }}{% if tax.type %} · {{ tax.type }}{% endif %}</a>{% endif %}
       {% if fsa %}<span class="tag info">{{ icon('health') }} FSA/HRA · {{ fsa[0] }}</span>{% endif %}
       {% if entry.receipt %}<a class="tag info" href="{{ url_for('receipt_page', receipt_id=entry.receipt.id) }}">{{ icon('receipt') }} Receipt</a>{% endif %}</p>
   </div>
@@ -45,6 +47,13 @@
       <button class="quiet autosave-button">Save</button>{% if tagged %} <a href="{{ url_for('project_page', project_id=tagged) }}">Open project</a>{% endif %}<span class="autosave-status" role="status"></span>
     </form>
     {% endif %}
+    <div class="entry-tax">
+      <h3>For taxes</h3>
+      {% set back_here = url_for('entry_page', account_id=account.id, entry_id=entry.id, back=back) if back else url_for('entry_page', account_id=account.id, entry_id=entry.id) %}
+      {{ mark_form(entry.id, tax if tax.kind else None, back_here, tax_kinds, business_types, 'Every ' ~ name ~ ' purchase, from now on too') }}
+      {% if tax.rule and not tax.own %}<small class="muted">Marked because every {{ name }} purchase is set to {{ tax_kinds.get(tax.rule.kind, 'Not tax-related')|lower }}. Changing it here changes only this one, unless you tick the box.</small>
+      {% elif tax.rule %}<small class="muted">Other {{ name }} purchases are set to {{ tax_kinds.get(tax.rule.kind, 'Not tax-related')|lower }}.</small>{% endif %}
+    </div>
     <form method="post" action="{{ url_for('entry_status', account_id=account.id, entry_id=entry.id) }}">{{ csrf() }}
       <input type="hidden" name="from" value="entry"><input type="hidden" name="back" value="{{ back or '' }}">
       <button class="quiet" name="status" value="{{ 'include' if entry.excluded else 'exclude' }}">{{ 'Count it again' if entry.excluded else 'Exclude from totals' }}</button>

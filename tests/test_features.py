@@ -22,7 +22,8 @@ from household import websearch
 from household.statements import read_statement
 from household.finance import (merchant_key, add_months, goal_speedup, allocate, budget_status, detect_recurring, flow_ratio, goal_progress,
                                guess_category, parse_ofx, savings_plan,
-                               parse_receipt_text, preset_range, forecast, forecast_settled)
+                               parse_receipt_text, preset_range, forecast, forecast_settled, home_office,
+                               tax_deductible)
 
 from test_mvp import HouseholdCase
 
@@ -1999,6 +2000,76 @@ class ForecastStopTest(PlanningBase):
         self.assertIn("Enter the amount", html)
         self.assertIn('value="Mortgage"', html)
         self.assertIn('value="From the estimate"', html)
+
+
+class TaxMathTest(unittest.TestCase):
+    def test_home_office_both_methods(self):
+        office = home_office(150, 1500, 12, 600000)
+        self.assertEqual((office["simplified"], office["regular"], office["better"], office["amount"]),
+                         (75000, 60000, "simplified", 75000))
+        # Simplified stops at 300 square feet; part of a year counts that share of both.
+        office = home_office(400, 2000, 6, 3000000)
+        self.assertEqual((office["simplified"], office["regular"], office["better"]), (75000, 300000, "regular"))
+        self.assertIsNone(home_office(0, 1500, 12, 100))
+        self.assertIsNone(home_office(150, 0, 12, 100)["regular"])
+
+    def test_deductible_share_and_meals(self):
+        self.assertEqual(tax_deductible(10000, "business", "Phone & internet", 50), 5000)
+        self.assertEqual(tax_deductible(6000, "business", "Meals", 100), 3000)
+        self.assertEqual(tax_deductible(6000, "charity", "", 100), 6000)
+
+
+class TaxPageTest(PlanningBase):
+    def test_mark_business_expenses_and_total_the_year(self):
+        today = TODAY.isoformat()
+        year = TODAY.year
+        self.importing([(today, "STAPLES 0042", "-45.00"), (today, "STAPLES 0042", "-20.00"),
+                        (today, "VERIZON WIRELESS", "-100.00"), (today, "OLIVE GARDEN 12", "-60.00"),
+                        (today, "BRIGHT POWER CO", "-80.00")])
+        ids = {r["memo"] + str(r["amount"]): r["id"] for r in self.app_rows("SELECT id, memo, amount FROM entry")}
+        page = f"/taxes?year={year}"
+        self.assertIn("Nothing marked yet", self.get(self.alex, page).data.decode())
+        # Search finds it; "every purchase" marks the other Staples visit too.
+        html = self.get(self.alex, page + "&q=staples").data.decode()
+        self.assertEqual(html.count('name="entry"'), 2)
+        self.post(self.alex, "/taxes/mark", entry=ids["STAPLES 0042-4500"], kind="business", type="Supplies",
+                  share="100", every="1", back=page)
+        self.post(self.alex, "/taxes/mark", entry=ids["VERIZON WIRELESS-10000"], kind="business",
+                  type="Phone & internet", share="50%", back=page)
+        self.post(self.alex, "/taxes/mark", entry=ids["OLIVE GARDEN 12-6000"], kind="business", type="Meals", back=page)
+        response = self.post(self.alex, "/taxes/mark", entry=ids["BRIGHT POWER CO-8000"], kind="business",
+                             type="Other", share="150", back=page)
+        self.assertIn("1 to 100", self.get(self.alex, response.headers["Location"].split("localhost")[-1]).data.decode())
+        self.post(self.alex, f"/taxes/{year}/settings", office_sqft="150", home_sqft="1,500", office_months="12",
+                  miles="100", mile_rate="70", notes="Back bedroom")
+        self.post(self.alex, f"/taxes/{year}/extra", kind="mortgage_interest", name="Lender 1098", amount="6,000")
+        self.post(self.alex, f"/taxes/{year}/extra", kind="charity", name="Cash at church", amount="200")
+        self.post(self.alex, f"/taxes/{year}/extra", kind="charity", name="Nothing", amount="-5")
+        self.assertEqual(len(self.app_rows("SELECT * FROM tax_extra")), 2)
+        html = self.get(self.alex, page).data.decode()
+        # 65 Staples + half of 100 Verizon + half of 60 meals = 145; office 150 sq ft x $5 = 750; 100 miles at 70c = 70.
+        self.assertIn("965.00", html)
+        self.assertIn("145.00", html)
+        self.assertIn("750.00", html)
+        self.assertIn("6,200.00", html)  # mortgage interest and charity
+        csv_text = self.get(self.alex, f"/taxes/{year}/export").data.decode()
+        self.assertIn("Supplies", csv_text)
+        self.assertIn("Home office, simplified method", csv_text)
+        self.assertIn("Home office, regular method", csv_text)
+        self.assertIn("Business mileage", csv_text)
+        # The transaction page shows the mark and can take it off.
+        account = self.card.rsplit("/", 1)[1]
+        verizon = ids["VERIZON WIRELESS-10000"]
+        self.assertIn("For taxes · Business expense", self.get(self.alex, f"{self.card}/entry/{verizon}").data.decode())
+        self.post(self.alex, "/taxes/mark", entry=verizon, kind="", back=f"/accounts/{account}/entry/{verizon}")
+        self.assertEqual(self.app_rows("SELECT * FROM tax_mark WHERE entry=?", (verizon,)), [])
+        self.assertIn("915.00", self.get(self.alex, page).data.decode())
+        # A purchase can be left out of its merchant's rule.
+        other = next(i for k, i in ids.items() if k == "STAPLES 0042-2000")
+        self.post(self.alex, "/taxes/mark", entry=other, kind="none", back=page)
+        self.assertIn("895.00", self.get(self.alex, page).data.decode())
+        self.assertEqual(self.get(self.alex, "/taxes?year=1990").status_code, 200)
+        self.assertEqual(self.get(self.alex, "/taxes/1990/export").status_code, 404)
 
 
 class PublicHostTest(unittest.TestCase):

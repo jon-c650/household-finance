@@ -1,0 +1,28 @@
+{% from "forms.html" import csrf %}
+{# One transaction's tax mark. every_label adds "mark every purchase from this place" as a choice. #}
+{% macro mark_form(entry_id, mark, back, kinds, types, every_label=None) %}
+<form class="tax-mark" method="post" action="{{ url_for('tax_mark') }}">{{ csrf() }}
+  <input type="hidden" name="entry" value="{{ entry_id }}"><input type="hidden" name="back" value="{{ back }}">
+  <label>Counts as<select name="kind">
+    <option value="">Not marked</option>
+    {% for k, t in kinds.items() %}<option value="{{ k }}" {% if mark and mark.kind == k %}selected{% endif %}>{{ t }}</option>{% endfor %}
+    <option value="none" {% if mark and mark.kind == 'none' %}selected{% endif %}>Not tax-related</option></select></label>
+  <label class="for-business">Type<select name="type">{% for t in types %}<option {% if mark and mark.type == t %}selected{% endif %}>{{ t }}</option>{% endfor %}</select></label>
+  <label class="for-business share">Business share %<input name="share" inputmode="numeric" maxlength="4" value="{{ mark.share if mark and mark.share else 100 }}"></label>
+  {% if every_label %}<label class="check"><input type="checkbox" name="every" value="1"> {{ every_label }}</label>{% endif %}
+  <button class="quiet">Save</button>
+</form>
+{% endmacro %}
+
+{# Same choices for every purchase from one merchant. #}
+{% macro rule_form(merchant, kind, type, share, back, kinds, types, button='Mark all') %}
+<form class="tax-mark" method="post" action="{{ url_for('tax_rule') }}">{{ csrf() }}
+  <input type="hidden" name="merchant" value="{{ merchant }}"><input type="hidden" name="back" value="{{ back }}">
+  <label><span class="sr-only">{{ merchant }} counts as</span><select name="kind">
+    {% for k, t in kinds.items() %}<option value="{{ k }}" {% if kind == k %}selected{% endif %}>{{ t }}</option>{% endfor %}
+    <option value="none" {% if kind == 'none' %}selected{% endif %}>Not tax-related</option></select></label>
+  <label class="for-business"><span class="sr-only">Type</span><select name="type">{% for t in types %}<option {% if type == t %}selected{% endif %}>{{ t }}</option>{% endfor %}</select></label>
+  <label class="for-business share"><span class="sr-only">Business share %</span><input name="share" inputmode="numeric" maxlength="4" value="{{ share or 100 }}" aria-label="Business share percent"></label>
+  <button class="quiet">{{ button }}</button>
+</form>
+{% endmacro %}

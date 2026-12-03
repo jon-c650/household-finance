@@ -943,3 +943,33 @@ a.plan-card:hover { border-color: var(--brand); }
 .ahead-add:has(input[name=kind][value=stop]:checked) .not-stop { display: none; }
 .ahead-add:has(input[name=kind][value=stop]:checked) .ahead-fields > .not-once { display: grid; }
 .ahead-add:has(select[name=every] option[value=once]:checked):not(:has(input[name=kind][value=stop]:checked)) .not-once { display: none; }
+
+/* Taxes */
+.tax-mark { display: flex; flex-wrap: wrap; align-items: flex-end; gap: .4rem .6rem; }
+.tax-mark label { display: grid; gap: .2rem; }
+.tax-mark label.check { display: flex; align-self: center; }
+.tax-mark .share input { width: 5.5rem; }
+.tax-mark:not(:has(select[name=kind] option[value=business]:checked)) .for-business { display: none; }
+.tax-extra-form:not(:has(select[name=kind] option[value=business]:checked)) .for-business { display: none; }
+.entry-tax { display: grid; gap: .45rem; padding-top: .2rem; }
+.entry-tax h3 { margin: 0; font-size: .95rem; }
+.tax-search { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; margin: .5rem 0 .25rem; }
+.tax-search input[name=q] { flex: 1 1 16rem; max-width: 26rem; }
+.tax-found, .tax-extras { list-style: none; margin: .75rem 0 0; padding: 0; }
+.tax-found li, .tax-extras li { display: grid; grid-template-columns: minmax(10rem, 1fr) auto; align-items: center; gap: .45rem 1rem; padding: .65rem 0; border-top: 1px solid var(--border); }
+.tax-found li > form, .tax-found li > .tax-mark { grid-column: 1 / -1; }
+@media (min-width: 1100px) { .tax-found li { grid-template-columns: minmax(12rem, 1fr) 7rem auto; } .tax-found li > form, .tax-found li > .tax-mark { grid-column: auto; justify-content: flex-end; } }
+.tax-found-what { display: grid; gap: .1rem; min-width: 0; }
+.tax-found .amount, .tax-extras .amount { text-align: right; white-space: nowrap; }
+.tax-extras li { grid-template-columns: 1fr auto auto; }
+.tax-group { display: flex; justify-content: space-between; margin: 1rem 0 .3rem; font-size: .95rem; }
+.tax-methods { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr)); gap: .75rem; margin: .25rem 0 1rem; }
+.tax-methods > div { display: grid; gap: .15rem; padding: .8rem 1rem; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.tax-methods > div.better { border-color: var(--brand); background: var(--brand-tint); }
+.tax-methods > div.better dt::after { content: " · higher"; color: var(--brand-ink); font-weight: 600; }
+.tax-methods dt { font-weight: 640; }
+.tax-methods dd { margin: 0; font-size: 1.35rem; font-weight: 700; }
+.tax-kind { border-top: 1px solid var(--border); }
+.tax-kind summary { display: flex; justify-content: space-between; gap: 1rem; padding: .65rem 0; cursor: pointer; }
+.tax-kind[aria-disabled=true] summary .amount { color: var(--muted); }
+.small-print { font-size: .85rem; }

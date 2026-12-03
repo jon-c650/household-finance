@@ -515,3 +515,45 @@ CREATE TABLE IF NOT EXISTS forecast_item (
     bill TEXT,
     updated TEXT NOT NULL
 );
+-- Taxes: transactions marked as tax-related (a business expense, a home cost for the home office,
+-- charity, medical, property tax or a tax payment). kind 'none' means looked at and not tax-related.
+-- share is the business-use percent (a phone used half for work is 50).
+CREATE TABLE IF NOT EXISTS tax_mark (
+    entry TEXT PRIMARY KEY REFERENCES entry(id),
+    kind TEXT NOT NULL CHECK (kind IN ('business', 'home', 'charity', 'medical', 'property_tax', 'tax_paid', 'none')),
+    type TEXT NOT NULL DEFAULT '',
+    share INTEGER NOT NULL DEFAULT 100 CHECK (share BETWEEN 1 AND 100),
+    updated TEXT NOT NULL,
+    updated_by TEXT NOT NULL DEFAULT ''
+);
+-- Marks every purchase from one merchant (merchant_key) the same way, unless a purchase has its own mark.
+CREATE TABLE IF NOT EXISTS tax_rule (
+    merchant TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('business', 'home', 'charity', 'medical', 'property_tax', 'tax_paid', 'none')),
+    type TEXT NOT NULL DEFAULT '',
+    share INTEGER NOT NULL DEFAULT 100 CHECK (share BETWEEN 1 AND 100),
+    created TEXT NOT NULL
+);
+-- Home office size and business miles for one tax year. mile_rate is in tenths of a cent (725 = 72.5¢).
+CREATE TABLE IF NOT EXISTS tax_year (
+    year INTEGER PRIMARY KEY,
+    office_sqft INTEGER NOT NULL DEFAULT 0 CHECK (office_sqft >= 0),
+    home_sqft INTEGER NOT NULL DEFAULT 0 CHECK (home_sqft >= 0),
+    office_months INTEGER NOT NULL DEFAULT 12 CHECK (office_months BETWEEN 1 AND 12),
+    miles INTEGER NOT NULL DEFAULT 0 CHECK (miles >= 0),
+    mile_rate INTEGER NOT NULL DEFAULT 0 CHECK (mile_rate >= 0),
+    notes TEXT NOT NULL DEFAULT '',
+    updated TEXT NOT NULL
+);
+-- Amounts that aren't bank transactions: mortgage interest from the 1098, property tax paid at closing,
+-- a cash donation. kind adds mortgage_interest to the tax_mark kinds.
+CREATE TABLE IF NOT EXISTS tax_extra (
+    id TEXT PRIMARY KEY,
+    year INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('business', 'home', 'charity', 'medical', 'property_tax', 'tax_paid', 'mortgage_interest')),
+    type TEXT NOT NULL DEFAULT '',
+    name TEXT NOT NULL,
+    amount BIGINT NOT NULL CHECK (amount > 0),
+    created TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS tax_extra_year ON tax_extra(year);

@@ -809,3 +809,38 @@ def forecast_settled(base_income, base_spending, items):
                 spending += share
     left = income - spending
     return dict(key=key, income=income, spending=spending, left=left, rate=(left / income) if income > 0 else None)
+
+
+# ---- taxes
+TAX_KINDS = {"business": "Business expense", "home": "Home cost (for the home office)", "charity": "Charity",
+             "medical": "Medical", "property_tax": "Property tax", "tax_paid": "Tax payment"}
+TAX_EXTRA_KINDS = dict(TAX_KINDS, mortgage_interest="Mortgage interest (Form 1098)")
+BUSINESS_TYPES = ("Supplies", "Software & subscriptions", "Phone & internet", "Equipment", "Advertising",
+                  "Travel", "Meals", "Vehicle", "Professional fees", "Education & training", "Other")
+# Categories whose purchases are worth a look at tax time, and the mark they most likely get.
+TAX_GUESS = {"Gifts & donations": "charity", "Health": "medical", "Taxes": "tax_paid",
+             "Utilities": "home", "Insurance": "home", "Housing": "home"}
+SIMPLIFIED_RATE = 500  # cents per square foot, up to SIMPLIFIED_MAX square feet
+SIMPLIFIED_MAX = 300
+
+
+def tax_deductible(amount, kind, type_, share):
+    """The part of a tax-marked amount (cents, positive) that counts: the business-use share,
+    and half of business meals."""
+    value = amount * share // 100
+    return value // 2 if kind == "business" and type_ == "Meals" else value
+
+
+def home_office(office_sqft, home_sqft, months, home_costs):
+    """Both home-office methods for one year, in cents. Simplified: $5 a square foot, up to 300 square
+    feet, for the months the office was used. Regular: the office's share of the home's costs for the
+    year (home_costs: rent or mortgage interest, property tax, insurance, utilities and repairs), for
+    the months the office was used. Depreciation and the business-income limit are left to the preparer."""
+    if office_sqft <= 0:
+        return None
+    simplified = min(office_sqft, SIMPLIFIED_MAX) * SIMPLIFIED_RATE * months // 12
+    share = office_sqft / home_sqft if home_sqft > office_sqft else None
+    regular = round(home_costs * share * months / 12) if share else None
+    better = "regular" if regular is not None and regular > simplified else "simplified"
+    return dict(simplified=simplified, regular=regular, share=share, better=better,
+                amount=max(simplified, regular or 0))

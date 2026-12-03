@@ -40,7 +40,8 @@ from .finance import (ASSET_KINDS, CATEGORIES, DEBTS, ESSENTIAL, INSTITUTIONS, K
                       budget_status, category_slot, cents, columns, day, detect_recurring, donut, flow_ratio, guess_category,
                       merchant_aliases, merchant_key, paired_columns, rule_pattern, import_rows, keyed_rows, label, next_due, parse_ofx,
                       plan_values, preset_range, scenario, FORECAST_EVERY, FORECAST_KINDS, forecast, forecast_settled,
-                      month_from_index, month_index)
+                      month_from_index, month_index, BUSINESS_TYPES, TAX_EXTRA_KINDS, TAX_GUESS, TAX_KINDS,
+                      home_office, tax_deductible)
 
 
 def create_app(config=None):
@@ -1298,9 +1299,14 @@ def create_app(config=None):
             monthly=-sum(r["amount"] for r in recent) // span, months=span,
             same_category=sum(1 for r in history if r["category"] == entry["category"]))
         others = [r for r in history if r["id"] != entry_id][:12]
+        own = sql("SELECT * FROM tax_mark WHERE entry=?", (entry_id,)).fetchone()
+        rule = sql("SELECT * FROM tax_rule WHERE merchant=?", (key or entry["memo"],)).fetchone()
+        tax = dict(own or (rule if entry["amount"] < 0 and entry["category"] != "Transfer" else None) or {},
+                   own=bool(own), rule=dict(rule) if rule else None)
         return show(
             "entry.html", account=account, entry=entry, name=name, stats=stats, others=others,
-            categories=CATEGORIES, fund=fund, work=work, fsa=fsa,
+            categories=CATEGORIES, fund=fund, work=work, fsa=fsa, tax=tax, tax_kinds=TAX_KINDS,
+            business_types=BUSINESS_TYPES, merchant=key or entry["memo"],
             tagged=tagged["project"] if tagged else None, project_list=project_choices(),
             back=safe_back(request.args.get("back")))
 
@@ -3853,6 +3859,285 @@ def create_app(config=None):
             sql("UPDATE forecast SET updated=? WHERE id=?", (now, forecast_id))
 
         return mutation(save, "forecast_page", forecast_id=forecast_id, _anchor="changes")
+
+    # ------------------------------------------------------------------ taxes
+    def tax_years():
+        row = sql("SELECT MIN(posted) AS first, MAX(posted) AS last FROM entry").fetchone()
+        this = date.today().year
+        first = int(row["first"][:4]) if row and row["first"] else this
+        return list(range(this, min(first, this) - 1, -1))
+
+    def tax_year_or_404(year):
+        if year not in tax_years():
+            abort(404)
+        return year
+
+    def tax_settings(year):
+        row = sql("SELECT * FROM tax_year WHERE year=?", (year,)).fetchone()
+        return dict(row) if row else dict(year=year, office_sqft=0, home_sqft=0, office_months=12, miles=0,
+                                          mile_rate=0, notes="")
+
+    def tax_entries(year):
+        """Every counted transaction in ``year``, each with the tax mark that applies to it: its own,
+        or the rule for its merchant (rules only mark money going out)."""
+        marks = {r["entry"]: dict(r) for r in sql(
+            """SELECT tax_mark.* FROM tax_mark JOIN entry ON tax_mark.entry=entry.id
+               WHERE entry.posted BETWEEN ? AND ?""", (f"{year}-01-01", f"{year}-12-31"))}
+        rules = {r["merchant"]: dict(r) for r in sql("SELECT * FROM tax_rule")}
+        rows = []
+        for r in sql("""SELECT entry.id, entry.posted, entry.memo, entry.amount, entry.category, entry.account,
+                               account.name AS account_name FROM entry JOIN account ON entry.account=account.id
+                        LEFT JOIN excluded_entry ON entry.id=excluded_entry.entry
+                        WHERE excluded_entry.entry IS NULL AND entry.posted BETWEEN ? AND ?
+                        ORDER BY entry.posted, entry.id""", (f"{year}-01-01", f"{year}-12-31")):
+            r = dict(r)
+            r["merchant"] = merchant_key(r["memo"]) or r["memo"]
+            own = marks.get(r["id"])
+            rule = rules.get(r["merchant"]) if not own and r["amount"] < 0 and r["category"] != "Transfer" else None
+            r["mark"], r["by_rule"] = own or rule, bool(rule)
+            rows.append(r)
+        return rows
+
+    def tax_summary(year):
+        work, fsa = claimed()[0], benefit_claims()[0]
+        entries = tax_entries(year)
+        lines, skipped = [], []
+        for r in entries:
+            mark = r["mark"]
+            if not mark or mark["kind"] == "none":
+                continue
+            if mark["kind"] == "business" and r["id"] in work:
+                skipped.append(dict(r, why="It's on a work expense report, so your employer pays it back."))
+                continue
+            if mark["kind"] == "medical" and r["id"] in fsa:
+                skipped.append(dict(r, why="It's claimed from an FSA or HRA."))
+                continue
+            paid = -r["amount"]  # a refund comes in positive and lowers the total
+            lines.append(dict(r, kind=mark["kind"], type=mark["type"], share=mark["share"], paid=paid, extra=False,
+                              counts=tax_deductible(paid, mark["kind"], mark["type"], mark["share"])))
+        for x in sql("SELECT * FROM tax_extra WHERE year=? ORDER BY kind, created", (year,)):
+            lines.append(dict(id=x["id"], posted=None, memo=x["name"], merchant=x["name"], account_name="Entered by hand",
+                              kind=x["kind"], type=x["type"], share=100, paid=x["amount"], extra=True,
+                              counts=tax_deductible(x["amount"], x["kind"], x["type"], 100)))
+        totals = {kind: sum(line["counts"] for line in lines if line["kind"] == kind) for kind in TAX_EXTRA_KINDS}
+        groups = {}
+        for line in lines:
+            if line["kind"] == "business":
+                groups.setdefault(line["type"] or "Other", []).append(line)
+        business = [dict(type=t, lines=ls, total=sum(line["counts"] for line in ls))
+                    for t, ls in sorted(groups.items(), key=lambda kv: BUSINESS_TYPES.index(kv[0])
+                                        if kv[0] in BUSINESS_TYPES else 99)]
+        settings = tax_settings(year)
+        mileage = settings["miles"] * settings["mile_rate"] // 10
+        home_costs = totals["home"] + totals["property_tax"] + totals["mortgage_interest"]
+        office = home_office(settings["office_sqft"], settings["home_sqft"], settings["office_months"], home_costs)
+        candidates = {}
+        for r in entries:
+            if not r["mark"] and r["amount"] < 0 and r["category"] in TAX_GUESS:
+                c = candidates.setdefault(r["merchant"], dict(merchant=r["merchant"], category=r["category"],
+                                                              guess=TAX_GUESS[r["category"]], count=0, total=0))
+                c["count"] += 1
+                c["total"] -= r["amount"]
+        return dict(
+            entries=entries, lines=lines, skipped=skipped, totals=totals, business=business, settings=settings,
+            mileage=mileage, home_costs=home_costs, office=office,
+            business_total=totals["business"] + mileage + (office["amount"] if office else 0),
+            itemized=totals["mortgage_interest"] + totals["property_tax"] + totals["charity"] + totals["medical"],
+            candidates=sorted(candidates.values(), key=lambda c: -c["total"]))
+
+    def tax_fields(form):
+        """(kind, type, share) from a mark or rule form. kind '' means take the mark off."""
+        kind = form.get("kind", "")
+        if kind not in TAX_KINDS and kind not in ("", "none"):
+            raise ValueError("Choose what this counts as.")
+        type_ = form.get("type", "") if kind == "business" else ""
+        if kind == "business" and type_ not in BUSINESS_TYPES:
+            type_ = "Other"
+        share = 100
+        if kind == "business" and form.get("share", "").strip():
+            try:
+                share = int(form["share"].strip().rstrip("%"))
+            except ValueError:
+                raise ValueError("Enter the business share as a percent, like 50.") from None
+            if not 1 <= share <= 100:
+                raise ValueError("Enter the business share as a percent from 1 to 100.")
+        return kind, type_, share
+
+    def tax_redirect(fallback):
+        return redirect(safe_back(request.form.get("back")) or fallback)
+
+    @app.get("/taxes")
+    def taxes():
+        years = tax_years()
+        today = date.today()
+        default = today.year if today.month > 3 or len(years) == 1 else today.year - 1
+        year = request.args.get("year", default, type=int)
+        if year not in years:
+            year = default
+        summary = tax_summary(year)
+        query = " ".join((request.args.get("q") or "").split())[:80]
+        found = []
+        if query:
+            needle = query.casefold()
+            found = [r for r in summary["entries"] if r["amount"] < 0 and r["category"] != "Transfer"
+                     and (needle in r["memo"].casefold() or needle in r["merchant"].casefold())][-60:][::-1]
+        return show("taxes.html", year=year, years=years, query=query, found=found,
+                    rules=list(sql("SELECT * FROM tax_rule ORDER BY merchant")),
+                    kinds=TAX_KINDS, extra_kinds=TAX_EXTRA_KINDS, business_types=BUSINESS_TYPES, **summary)
+
+    @app.post("/taxes/mark")
+    def tax_mark():
+        form = request.form
+        try:
+            row = sql("SELECT id, memo, account FROM entry WHERE id=?", (form.get("entry", ""),)).fetchone() or abort(404)
+            kind, type_, share = tax_fields(form)
+            merchant = merchant_key(row["memo"]) or row["memo"]
+            now = datetime.now(timezone.utc).isoformat()
+            what = (TAX_KINDS.get(kind) or ("Not tax-related" if kind == "none" else "Not marked")) + \
+                (f" · {type_}" if type_ else "") + (f" · {share}%" if share != 100 else "")
+            if form.get("every"):
+                if kind:
+                    sql("""INSERT INTO tax_rule (merchant, kind, type, share, created) VALUES (?, ?, ?, ?, ?)
+                           ON CONFLICT (merchant) DO UPDATE SET kind=excluded.kind, type=excluded.type,
+                           share=excluded.share""", (merchant, kind, type_, share, now))
+                else:
+                    sql("DELETE FROM tax_rule WHERE merchant=?", (merchant,))
+                sql("DELETE FROM tax_mark WHERE entry=?", (row["id"],))
+                audit("Tax rule", f"Every {merchant[:60]} purchase · {what}")
+            elif kind:
+                sql("""INSERT INTO tax_mark (entry, kind, type, share, updated, updated_by) VALUES (?, ?, ?, ?, ?, ?)
+                       ON CONFLICT (entry) DO UPDATE SET kind=excluded.kind, type=excluded.type, share=excluded.share,
+                       updated=excluded.updated, updated_by=excluded.updated_by""",
+                    (row["id"], kind, type_, share, now, g.user["name"]))
+                audit("Tax mark", f"{row['memo'][:60]} · {what}", row["account"])
+            elif sql("DELETE FROM tax_mark WHERE entry=?", (row["id"],)).rowcount:
+                audit("Tax mark", f"{row['memo'][:60]} · {what}", row["account"])
+            db().commit()
+        except ValueError as exc:
+            db().rollback()
+            flash(str(exc), "error")
+        return tax_redirect(url_for("taxes"))
+
+    @app.post("/taxes/rule")
+    def tax_rule():
+        form = request.form
+        try:
+            merchant = label(form.get("merchant", ""), 200)
+            kind, type_, share = tax_fields(form)
+            if kind:
+                sql("""INSERT INTO tax_rule (merchant, kind, type, share, created) VALUES (?, ?, ?, ?, ?)
+                       ON CONFLICT (merchant) DO UPDATE SET kind=excluded.kind, type=excluded.type,
+                       share=excluded.share""", (merchant, kind, type_, share, datetime.now(timezone.utc).isoformat()))
+            else:
+                sql("DELETE FROM tax_rule WHERE merchant=?", (merchant,))
+            audit("Tax rule", f"Every {merchant[:60]} purchase · " +
+                  (TAX_KINDS.get(kind) or ("Not tax-related" if kind == "none" else "Removed")))
+            db().commit()
+        except ValueError as exc:
+            db().rollback()
+            flash(str(exc), "error")
+        return tax_redirect(url_for("taxes"))
+
+    @app.post("/taxes/<int:year>/settings")
+    def tax_year_settings(year):
+        tax_year_or_404(year)
+        form = request.form
+
+        def whole(name, low, high, message):
+            raw = form.get(name, "").strip().replace(",", "") or "0"
+            if not raw.isdigit() or not low <= int(raw) <= high:
+                raise ValueError(message)
+            return int(raw)
+
+        def save():
+            office = whole("office_sqft", 0, 10000, "Enter the office size in square feet, like 120.")
+            home = whole("home_sqft", 0, 100000, "Enter the home's size in square feet, like 1800.")
+            if office and home and office >= home:
+                raise ValueError("The office has to be smaller than the whole home.")
+            months = whole("office_months", 1, 12, "Enter how many months you used the office, from 1 to 12.")
+            miles = whole("miles", 0, 500000, "Enter business miles as a whole number, like 1200.")
+            rate = form.get("mile_rate", "").strip().rstrip("¢") or "0"
+            if not re.fullmatch(r"\d{1,3}(\.\d)?", rate):
+                raise ValueError("Enter the mileage rate in cents a mile, like 70 or 72.5.")
+            rate = int(Decimal(rate) * 10)
+            notes = " ".join((form.get("notes") or "").split())[:500]
+            sql("""INSERT INTO tax_year (year, office_sqft, home_sqft, office_months, miles, mile_rate, notes, updated)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (year) DO UPDATE SET office_sqft=excluded.office_sqft,
+                   home_sqft=excluded.home_sqft, office_months=excluded.office_months, miles=excluded.miles,
+                   mile_rate=excluded.mile_rate, notes=excluded.notes, updated=excluded.updated""",
+                (year, office, home, months, miles, rate, notes, datetime.now(timezone.utc).isoformat()))
+            audit("Tax year settings", f"{year} · office {office} of {home} sq ft · {miles} miles")
+
+        return mutation(save, "taxes", year=year, _anchor="office")
+
+    @app.post("/taxes/<int:year>/extra")
+    def tax_extra_add(year):
+        tax_year_or_404(year)
+        form = request.form
+
+        def save():
+            kind = form.get("kind", "")
+            if kind not in TAX_EXTRA_KINDS:
+                raise ValueError("Choose what this amount is.")
+            name = label(form.get("name", "") or TAX_EXTRA_KINDS[kind], 120)
+            try:
+                amount = cents(form.get("amount", ""))
+            except ValueError:
+                raise ValueError("Enter the amount, like 4,250.00.") from None
+            if amount <= 0:
+                raise ValueError("Enter the amount as a positive number.")
+            type_ = form.get("type", "") if kind == "business" else ""
+            if kind == "business" and type_ not in BUSINESS_TYPES:
+                type_ = "Other"
+            sql("INSERT INTO tax_extra (id, year, kind, type, name, amount, created) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (uuid4().hex, year, kind, type_, name, amount, datetime.now(timezone.utc).isoformat()))
+            audit("Tax amount added", f"{year} · {name} · {Decimal(amount) / 100:.2f}")
+
+        return mutation(save, "taxes", year=year, _anchor="extra")
+
+    @app.post("/taxes/<int:year>/extra/<extra_id>/remove")
+    def tax_extra_remove(year, extra_id):
+        row = sql("SELECT * FROM tax_extra WHERE id=? AND year=?", (extra_id, year)).fetchone() or abort(404)
+        sql("DELETE FROM tax_extra WHERE id=?", (extra_id,))
+        audit("Tax amount removed", f"{year} · {row['name']}")
+        db().commit()
+        return redirect(url_for("taxes", year=year, _anchor="extra"))
+
+    @app.get("/taxes/<int:year>/export")
+    def tax_export(year):
+        tax_year_or_404(year)
+        s = tax_summary(year)
+        out = io.StringIO()
+        writer = csv.writer(out)
+        writer.writerow(["Section", "Type", "Date", "Description", "Paid with", "Paid", "Business share", "Counts",
+                         "Bank description"])
+        money_text = lambda value: f"{Decimal(value) / 100:.2f}"
+        for line in sorted(s["lines"], key=lambda l: (list(TAX_EXTRA_KINDS).index(l["kind"]), l["type"], l["posted"] or "")):
+            writer.writerow([TAX_EXTRA_KINDS[line["kind"]], line["type"], line["posted"] or "", line["merchant"],
+                             line["account_name"], money_text(line["paid"]),
+                             f"{line['share']}%" if line["kind"] == "business" else "",
+                             money_text(line["counts"]), "" if line["extra"] else line["memo"]])
+        settings = s["settings"]
+        writer.writerow([])
+        writer.writerow(["Totals"])
+        for kind, title in TAX_EXTRA_KINDS.items():
+            if s["totals"][kind]:
+                writer.writerow([title, "", "", "", "", "", "", money_text(s["totals"][kind])])
+        if s["mileage"]:
+            writer.writerow(["Business mileage", f"{settings['miles']} miles at {settings['mile_rate'] / 10:g}¢",
+                             "", "", "", "", "", money_text(s["mileage"])])
+        if s["office"]:
+            o = s["office"]
+            writer.writerow(["Home office, simplified method",
+                             f"{min(settings['office_sqft'], 300)} sq ft × $5 × {settings['office_months']}/12",
+                             "", "", "", "", "", money_text(o["simplified"])])
+            if o["regular"] is not None:
+                writer.writerow(["Home office, regular method",
+                                 f"{o['share']:.1%} of {money_text(s['home_costs'])} × {settings['office_months']}/12",
+                                 "", "", "", "", "", money_text(o["regular"])])
+        response = app.response_class(out.getvalue(), mimetype="text/csv")
+        response.headers["Content-Disposition"] = f'attachment; filename="taxes-{year}.csv"'
+        return response
 
     # ------------------------------------------------------------------ expense reports
     WORK_HINTS = {"Travel", "Dining", "Gas & fuel", "Transport", "Auto & maintenance"}

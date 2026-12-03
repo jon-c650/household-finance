@@ -1,0 +1,150 @@
+{% extends "base.html" %}
+{% from "forms.html" import csrf %}
+{% from "icons.html" import icon %}
+{% from "tax_forms.html" import mark_form, rule_form with context %}
+{% block title %}Taxes {{ year }}{% endblock %}
+{% set here = url_for('taxes', year=year) %}
+{% macro lines_table(lines, business=False) %}
+<div class="table-scroll"><table class="tax-lines"><thead><tr><th>Date</th><th>What</th><th>Paid with</th><th class="end">Paid</th>{% if business %}<th class="end">Share</th>{% endif %}<th class="end">Counts</th></tr></thead>
+  <tbody>{% for l in lines %}<tr>
+    <td>{{ l.posted or '—' }}</td>
+    <td>{% if l.extra %}{{ l.merchant }}{% else %}<a href="{{ url_for('entry_page', account_id=l.account, entry_id=l.id, back=here) }}">{{ l.merchant }}</a>{% if l.by_rule %} <small class="muted">· every purchase</small>{% endif %}{% endif %}</td>
+    <td>{{ l.account_name }}</td>
+    <td class="end amount">{{ l.paid|money }}</td>
+    {% if business %}<td class="end">{{ l.share }}%{% if l.type == 'Meals' %} · half{% endif %}</td>{% endif %}
+    <td class="end amount">{{ l.counts|money }}</td></tr>{% endfor %}</tbody>
+</table></div>
+{% endmacro %}
+{% block content %}
+<div class="page-head">
+  <div><p class="eyebrow">Tax year {{ year }} · a list for whoever does your taxes</p><h1>Taxes</h1></div>
+  <div class="inline wrap">
+    {% if years|length > 1 %}<nav class="segmented" aria-label="Tax year">{% for y in years[:4] %}<a href="{{ url_for('taxes', year=y) }}" {% if y == year %}aria-current="true"{% endif %}>{{ y }}</a>{% endfor %}</nav>{% endif %}
+    <a class="button-link" href="{{ url_for('tax_export', year=year) }}">{{ icon('down') }} Download CSV</a>
+  </div>
+</div>
+<p class="muted lead-note">Mark the purchases that count and this page adds them up: business expenses, the home office, and personal deductions. It only gathers your numbers. What you can actually deduct is up to you and your tax preparer.</p>
+
+<div class="metrics four">
+  <section class="tile featured"><h2>Business expenses</h2><p class="figure">{{ business_total|money }}</p>
+    <small>{{ totals.business|money }} in purchases{% if office %} · {{ office.amount|money }} home office{% endif %}{% if mileage %} · {{ mileage|money }} mileage{% endif %}</small></section>
+  <section class="tile"><h2>Home office</h2><p class="figure">{% if office %}{{ office.amount|money }}{% else %}Not set up{% endif %}</p>
+    <small>{% if office %}{{ 'Regular' if office.better == 'regular' else 'Simplified' }} method comes out higher{% else %}<a href="#office">Enter the office size</a>{% endif %}</small></section>
+  <section class="tile"><h2>Personal deductions</h2><p class="figure">{{ itemized|money }}</p>
+    <small>Mortgage interest, property tax, charity and medical</small></section>
+  <section class="tile"><h2>Tax payments</h2><p class="figure">{{ totals.tax_paid|money }}</p>
+    <small>Estimated and other payments you marked</small></section>
+</div>
+
+<section class="panel" id="find">
+  <div class="section-head"><h2>{{ icon('search') }} Find business purchases</h2></div>
+  <p class="muted">Search {{ year }} by store or description, then mark what was for the business. Tick “every purchase” to mark that place automatically from now on.</p>
+  <form class="tax-search" method="get" action="{{ url_for('taxes') }}#find">
+    <input type="hidden" name="year" value="{{ year }}">
+    <label class="sr-only" for="tax-q">Search transactions</label>
+    <input id="tax-q" name="q" value="{{ query }}" maxlength="80" placeholder="Staples, Adobe, Verizon…">
+    <button class="primary">Search</button>{% if query %} <a href="{{ here }}#find">Clear</a>{% endif %}
+  </form>
+  {% if query %}
+  {% if found %}
+  <ul class="tax-found">{% for r in found %}<li>
+    <div class="tax-found-what"><a href="{{ url_for('entry_page', account_id=r.account, entry_id=r.id, back=here) }}"><strong>{{ r.merchant }}</strong></a>
+      <small class="muted">{{ r.posted }} · {{ r.account_name }}{% if r.by_rule %} · marked with every {{ r.merchant }} purchase{% endif %}</small></div>
+    <span class="amount">{{ r.amount|money }}</span>
+    {{ mark_form(r.id, r.mark, url_for('taxes', year=year, q=query) ~ '#find', kinds, business_types, 'Every ' ~ r.merchant ~ ' purchase') }}
+  </li>{% endfor %}</ul>
+  {% else %}<p class="muted empty">Nothing in {{ year }} matches “{{ query }}”.</p>{% endif %}
+  {% endif %}
+</section>
+
+<section class="panel" id="business">
+  <div class="section-head"><h2>{{ icon('briefcase') }} Business expenses</h2><small>{{ totals.business|money }} in purchases</small></div>
+  {% for group in business %}
+  <h3 class="tax-group">{{ group.type }} <span class="amount">{{ group.total|money }}</span></h3>
+  {{ lines_table(group.lines, True) }}
+  {% else %}
+  <p class="muted empty">Nothing marked yet. Search above, or open a transaction and use “For taxes”.</p>
+  {% endfor %}
+  {% if skipped %}
+  <p class="notice">{{ icon('alert') }}<span>{{ skipped|length }} marked purchase{{ 's' if skipped|length != 1 }} left out: {% for s in skipped[:3] %}{{ s.merchant }} ({{ s.why[:-1]|lower }}){{ ', ' if not loop.last }}{% endfor %}{% if skipped|length > 3 %} and more{% endif %}.</span></p>
+  {% endif %}
+</section>
+
+<section class="panel" id="office">
+  <div class="section-head"><h2>{{ icon('house') }} Home office and mileage</h2></div>
+  {% if office %}
+  <dl class="tax-methods">
+    <div class="{{ 'better' if office.better == 'simplified' }}"><dt>Simplified method</dt><dd class="amount">{{ office.simplified|money }}</dd>
+      <small>{{ [settings.office_sqft, 300]|min }} sq ft × $5{% if settings.office_months < 12 %} × {{ settings.office_months }}/12 months{% endif %}{% if settings.office_sqft > 300 %} (counts up to 300 sq ft){% endif %}</small></div>
+    <div class="{{ 'better' if office.better == 'regular' }}"><dt>Regular method</dt>
+      {% if office.regular is not none %}<dd class="amount">{{ office.regular|money }}</dd>
+      <small>{{ '%.1f'|format(office.share * 100) }}% of {{ home_costs|money }} in home costs{% if settings.office_months < 12 %} × {{ settings.office_months }}/12 months{% endif %}</small>
+      {% else %}<dd>—</dd><small>Enter the whole home's size too</small>{% endif %}</div>
+  </dl>
+  {% endif %}
+  <form class="form-grid compact tax-settings" method="post" action="{{ url_for('tax_year_settings', year=year) }}">{{ csrf() }}
+    <label>Office size (sq ft)<input name="office_sqft" inputmode="numeric" maxlength="6" value="{{ settings.office_sqft or '' }}" placeholder="120"></label>
+    <label>Whole home (sq ft)<input name="home_sqft" inputmode="numeric" maxlength="7" value="{{ settings.home_sqft or '' }}" placeholder="1800"></label>
+    <label>Months used in {{ year }}<input name="office_months" inputmode="numeric" maxlength="2" value="{{ settings.office_months }}"></label>
+    <label>Business miles<input name="miles" inputmode="numeric" maxlength="7" value="{{ settings.miles or '' }}" placeholder="0"></label>
+    <label>Cents a mile<input name="mile_rate" inputmode="decimal" maxlength="5" value="{{ '%g'|format(settings.mile_rate / 10) if settings.mile_rate else '' }}" placeholder="From the IRS for {{ year }}"></label>
+    <label class="wide">Notes<input name="notes" maxlength="500" value="{{ settings.notes }}" placeholder="Back bedroom, used only for the business"></label>
+    <div class="wide"><button class="primary">Save</button></div>
+  </form>
+  <p class="muted small-print">Home costs for the regular method are what you mark as Home cost, Property tax and Mortgage interest: rent or mortgage interest, insurance, utilities and repairs. The office counts for your own business only, not your W-2 job, and generally needs to be used regularly and only for work. The regular method also involves depreciation and a limit based on what the business earns; your preparer works those out.</p>
+  {% if totals.home %}<details><summary>Home costs marked ({{ totals.home|money }})</summary>{{ lines_table(lines|selectattr('kind', 'equalto', 'home')|list) }}</details>{% endif %}
+</section>
+
+<section class="panel" id="personal">
+  <div class="section-head"><h2>Personal deductions</h2><small>{{ itemized|money }}</small></div>
+  {% for kind in ['mortgage_interest', 'property_tax', 'charity', 'medical', 'tax_paid'] %}
+  {% set rows = lines|selectattr('kind', 'equalto', kind)|list %}
+  <details class="tax-kind" {% if not rows %}aria-disabled="true"{% endif %}>
+    <summary><span>{{ extra_kinds[kind] if kind == 'mortgage_interest' else kinds[kind] }}{% if kind == 'tax_paid' %} <small class="muted">(not a deduction, but your preparer needs it)</small>{% endif %}</span><span class="amount">{{ totals[kind]|money }}</span></summary>
+    {% if rows %}{{ lines_table(rows) }}{% else %}<p class="muted empty">{% if kind == 'mortgage_interest' %}Enter it from your lender's Form 1098 below.{% else %}None marked.{% endif %}</p>{% endif %}
+  </details>
+  {% endfor %}
+  <p class="muted small-print">These help only if they add up to more than the standard deduction, and medical costs count only above a share of your income. Your preparer compares the two.</p>
+</section>
+
+{% if candidates %}
+<section class="panel" id="review">
+  <div class="section-head"><h2>{{ icon('sparkle') }} Might count</h2><small>{{ candidates|length }} place{{ 's' if candidates|length != 1 }}</small></div>
+  <p class="muted">Purchases in categories that often matter at tax time. Choosing marks every purchase from that place, this year and later; “Not tax-related” hides it here. For a mortgage payment, choose “Not tax-related” and enter the interest from Form 1098 below instead, since the rest of the payment is principal.</p>
+  <ul class="tax-found">{% for c in candidates[:25] %}<li>
+    <div class="tax-found-what"><strong>{{ c.merchant }}</strong><small class="muted">{{ c.category }} · {{ c.count }} purchase{{ 's' if c.count != 1 }} in {{ year }}</small></div>
+    <span class="amount">{{ c.total|money }}</span>
+    {{ rule_form(c.merchant, c.guess, '', 100, here ~ '#review', kinds, business_types) }}
+  </li>{% endfor %}</ul>
+</section>
+{% endif %}
+
+<section class="panel" id="extra">
+  <div class="section-head"><h2>Amounts not in your bank accounts</h2></div>
+  <p class="muted">Mortgage interest from Form 1098, property tax paid at closing, a cash donation, or a business cost paid some other way.</p>
+  {% set extras = lines|selectattr('extra')|list %}
+  {% if extras %}
+  <ul class="tax-extras">{% for x in extras %}<li><span><strong>{{ x.merchant }}</strong> <small class="muted">{{ extra_kinds[x.kind] }}{% if x.type %} · {{ x.type }}{% endif %}</small></span>
+    <span class="amount">{{ x.paid|money }}</span>
+    <form class="inline" method="post" action="{{ url_for('tax_extra_remove', year=year, extra_id=x.id) }}" data-confirm="Remove {{ x.merchant }}?">{{ csrf() }}<button class="quiet">Remove</button></form></li>{% endfor %}</ul>
+  {% endif %}
+  <form class="form-grid compact tax-extra-form" method="post" action="{{ url_for('tax_extra_add', year=year) }}">{{ csrf() }}
+    <label>What it is<select name="kind">{% for k, t in extra_kinds.items() %}<option value="{{ k }}">{{ t }}</option>{% endfor %}</select></label>
+    <label class="for-business">Type<select name="type">{% for t in business_types %}<option>{{ t }}</option>{% endfor %}</select></label>
+    <label>Description<input name="name" maxlength="120" placeholder="Lender's 1098"></label>
+    <label>Amount<input name="amount" inputmode="decimal" maxlength="16" required placeholder="0.00"></label>
+    <div class="wide"><button class="primary">{{ icon('plus') }} Add amount</button></div>
+  </form>
+</section>
+
+{% if rules %}
+<details class="panel" id="rules">
+  <summary><strong>Places marked automatically</strong> <small class="muted">{{ rules|length }}</small></summary>
+  <ul class="tax-found">{% for r in rules %}<li>
+    <div class="tax-found-what"><strong>{{ r.merchant }}</strong><small class="muted">{{ kinds.get(r.kind, 'Not tax-related') }}{% if r.type %} · {{ r.type }}{% endif %}{% if r.kind == 'business' and r.share != 100 %} · {{ r.share }}%{% endif %}</small></div>
+    {{ rule_form(r.merchant, r.kind, r.type, r.share, here ~ '#rules', kinds, business_types, 'Save') }}
+    <form class="inline" method="post" action="{{ url_for('tax_rule') }}">{{ csrf() }}<input type="hidden" name="merchant" value="{{ r.merchant }}"><input type="hidden" name="kind" value=""><input type="hidden" name="back" value="{{ here }}#rules"><button class="quiet">Stop</button></form>
+  </li>{% endfor %}</ul>
+</details>
+{% endif %}
+{% endblock %}
