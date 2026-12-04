@@ -1925,6 +1925,43 @@ class FundTest(PlanningBase):
         self.assertIn("From Gift from Mom and Dad", report)
         self.assertRegex(self.get(self.alex, checking).data.decode(), r'<option[^>]*\bselected\b[^>]*>Gift\ received</option>')
 
+        # A check only says "Check #1725": give it a description. Importing the same file again still works.
+        link = re.search(r'href="(/accounts/[a-f0-9]+/entry/[a-f0-9]+)[^"]*"[^>]*>Check #1725', self.get(self.alex, checking).data.decode()).group(1)
+        self.post(self.alex, link + "/describe", memo="Down payment  for the house", **{"from": "entry"})
+        page = self.get(self.alex, link).data.decode()
+        self.assertIn("<h1>Down payment for the house</h1>", page)
+        self.assertIn("Bank: Check #1725 CHECK", page)
+        self.assertIn("Down payment for the house", self.get(self.alex, checking).data.decode())
+        load(checking, [(day, "eDeposit in Branch 1601 W PARMER LN AUSTIN TX", "25000.00"),
+                        (day, "Online Transfer to Rivera S WAY2SAVE SAVINGS", "-25000.00"),
+                        (day, "ONLINE TRANSFER FROM RIVERA S WAY2SAVE SAVINGS", "4500.00"),
+                        (day, "Check #1725 CHECK", "-4499.00")])
+        self.assertNotIn("different data", self.get(self.alex, checking).data.decode())
+        self.assertIn("Down payment for the house", self.get(self.alex, checking).data.decode())
+
+        # A new check for the inspector: describe it and pay it from the fund, right on its own page.
+        self.post(self.alex, checking + "/entry", posted=day, memo="Check #1042 CHECK", amount="-380.00", category="Housing")
+        link = re.search(r'href="(/accounts/[a-f0-9]+/entry/[a-f0-9]+)[^"]*"[^>]*>Check #1042', self.get(self.alex, checking).data.decode()).group(1)
+        page = self.get(self.alex, link).data.decode()
+        self.assertIn("Paid from a fund", page)
+        fund_id = fund.rsplit("/", 1)[1]
+        self.post(self.alex, link + "/describe", memo="Home inspection", **{"from": "entry"})
+        self.post(self.alex, link + "/fund", fund=fund_id, **{"from": "entry"})
+        page = self.get(self.alex, link).data.decode()
+        self.assertIn("From Gift from Mom and Dad", page)
+        self.assertIn("$20,121.00", self.get(self.alex, fund).data.decode())  # 20,501 - 380
+        self.assertIn("Home inspection", self.get(self.alex, fund).data.decode())
+        # Clearing the box puts the bank's description back; "regular spending" takes it out of the fund.
+        self.post(self.alex, link + "/describe", memo="", **{"from": "entry"})
+        self.post(self.alex, link + "/fund", fund="", **{"from": "entry"})
+        page = self.get(self.alex, link).data.decode()
+        self.assertNotIn("Bank: ", page)
+        self.assertNotIn("From Gift from Mom and Dad", page)
+        self.assertIn("$20,501.00", self.get(self.alex, fund).data.decode())
+        # The deposit a fund started with can't also be paid from it.
+        source = re.search(r'href="(/accounts/[a-f0-9]+/entry/[a-f0-9]+)[^"]*"[^>]*>eDeposit', self.get(self.alex, checking).data.decode()).group(1)
+        self.assertNotIn("Paid from a fund", self.get(self.alex, source).data.decode())
+
 
 class ForecastMathTest(unittest.TestCase):
     ITEMS = [dict(kind="stop", name="Rent", amount=200000, every="month", starts="2027-02", ends=None, final=80000),

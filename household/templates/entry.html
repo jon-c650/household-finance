@@ -9,7 +9,7 @@
   <div>
     <p class="period">{{ entry.posted }} · <a href="{{ url_for('account_page', account_id=account.id) }}">{{ account.name }}</a></p>
     <h1>{{ name }}</h1>
-    <p class="muted entry-memo">{{ entry.memo }}</p>
+    <p class="muted entry-memo">{% if original %}Bank: {{ original }}{% else %}{{ entry.memo }}{% endif %}</p>
     <p class="entry-tags"><span class="tag"><span class="swatch c{{ entry.category|cat }}" aria-hidden="true"></span>{{ entry.category }}</span>
       {% if entry.excluded %}<span class="tag warn">Excluded from totals</span>{% endif %}
       {% if fund %}<span class="tag ai">{{ icon('gift') }} {{ 'From ' if fund[1] == 'spend' else 'Into ' }}{{ fund[0] }}</span>{% endif %}
@@ -34,6 +34,12 @@
 <section class="panel">
   <h2>Change this transaction</h2>
   <div class="entry-edit">
+    <form method="post" action="{{ url_for('entry_describe', account_id=account.id, entry_id=entry.id) }}">{{ csrf() }}
+      <input type="hidden" name="from" value="entry"><input type="hidden" name="back" value="{{ back or '' }}">
+      <label>Description<input name="memo" maxlength="200" value="{{ entry.memo }}" placeholder="{{ original or entry.memo }}"></label>
+      <button class="quiet">Save</button>
+      <small class="muted">{% if original %}The bank called it “{{ original }}”. Clear the box and save to go back to that.{% else %}For example, who a check was written to and what it was for.{% endif %}</small>
+    </form>
     <form method="post" data-autosave action="{{ url_for('categorize', account_id=account.id, entry_id=entry.id) }}">{{ csrf() }}
       <input type="hidden" name="from" value="entry"><input type="hidden" name="back" value="{{ back or '' }}">
       <label>Category<span class="select-swatch"><span class="swatch c{{ entry.category|cat }}" aria-hidden="true"></span><select name="category">{% for category in categories %}<option data-slot="{{ category|cat }}" {% if category == entry.category %}selected{% endif %}>{{ category }}</option>{% endfor %}</select></span></label>
@@ -45,6 +51,14 @@
       <input type="hidden" name="from" value="entry"><input type="hidden" name="back" value="{{ back or '' }}">
       <label>Project<select name="project"><option value="">No project</option>{% for p in project_list %}<option value="{{ p.id }}" {% if p.id == tagged %}selected{% endif %}>{{ p.name }}{{ ' (done)' if p.status == 'done' }}</option>{% endfor %}</select></label>
       <button class="quiet autosave-button">Save</button>{% if tagged %} <a href="{{ url_for('project_page', project_id=tagged) }}">Open project</a>{% endif %}<span class="autosave-status" role="status"></span>
+    </form>
+    {% endif %}
+    {% if fund_list and (entry.amount < 0 or fund_id) and not (fund and fund[1] == 'source') %}
+    <form method="post" data-autosave action="{{ url_for('entry_fund', account_id=account.id, entry_id=entry.id) }}">{{ csrf() }}
+      <input type="hidden" name="from" value="entry"><input type="hidden" name="back" value="{{ back or '' }}">
+      <label>Paid from a fund<select name="fund"><option value="">No, regular spending</option>{% for f in fund_list %}<option value="{{ f.id }}" {% if f.id == fund_id %}selected{% endif %}>{{ f.name }}</option>{% endfor %}</select></label>
+      <button class="quiet autosave-button">Save</button>{% if fund_id %} <a href="{{ url_for('fund_page', fund_id=fund_id) }}">Open fund</a>{% endif %}<span class="autosave-status" role="status"></span>
+      <small class="muted">Money paid from a fund doesn't count in your regular spending and cash flow.</small>
     </form>
     {% endif %}
     <div class="entry-tax">

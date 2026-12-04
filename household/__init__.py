@@ -1386,6 +1386,11 @@ def create_app(config=None):
             monthly=-sum(r["amount"] for r in recent) // span, months=span,
             same_category=sum(1 for r in history if r["category"] == entry["category"]))
         others = [r for r in history if r["id"] != entry_id][:12]
+        original = sql("SELECT memo FROM entry_original WHERE entry=?", (entry_id,)).fetchone()
+        fund_id = sql("SELECT fund FROM fund_item WHERE entry=?", (entry_id,)).fetchone()
+        fund_list = [dict(r) for r in sql("SELECT id, name FROM fund ORDER BY created DESC")]
+        if original:  # a description someone typed beats the guessed merchant name
+            name = entry["memo"]
         own = sql("SELECT * FROM tax_mark WHERE entry=?", (entry_id,)).fetchone()
         rule = sql("SELECT * FROM tax_rule WHERE merchant=?", (key or entry["memo"],)).fetchone()
         tax = dict(own or (rule if entry["amount"] < 0 and entry["category"] != "Transfer" else None) or {},
@@ -1395,7 +1400,55 @@ def create_app(config=None):
             categories=CATEGORIES, fund=fund, work=work, fsa=fsa, tax=tax, tax_kinds=TAX_KINDS,
             business_types=BUSINESS_TYPES, merchant=key or entry["memo"],
             tagged=tagged["project"] if tagged else None, project_list=project_choices(),
+            original=original["memo"] if original else None, fund_list=fund_list,
+            fund_id=fund_id["fund"] if fund_id else None,
             back=safe_back(request.args.get("back")))
+
+    @app.post("/accounts/<account_id>/entry/<entry_id>/describe")
+    def entry_describe(account_id, entry_id):
+        def save():
+            row = sql("SELECT id, memo FROM entry WHERE account=? AND id=?", (account_id, entry_id)).fetchone()
+            if not row:
+                abort(404)
+            original = sql("SELECT memo FROM entry_original WHERE entry=?", (entry_id,)).fetchone()
+            text = " ".join(request.form.get("memo", "").split())[:200]
+            if not text or (original and text == original["memo"]):
+                if original:  # blank puts back what the bank said
+                    sql("UPDATE entry SET memo=? WHERE id=?", (original["memo"], entry_id))
+                    sql("DELETE FROM entry_original WHERE entry=?", (entry_id,))
+                    audit("Description changed", f"Back to the bank's: {original['memo'][:80]}", account_id)
+                return
+            if text == row["memo"]:
+                return
+            sql("""INSERT INTO entry_original VALUES (?, ?, ?, ?) ON CONFLICT (entry)
+                   DO UPDATE SET updated=excluded.updated, updated_by=excluded.updated_by""",
+                (entry_id, row["memo"], datetime.now(timezone.utc).isoformat(), g.user["username"]))
+            sql("UPDATE entry SET memo=? WHERE id=?", (text, entry_id))
+            audit("Description changed", f"{(original or row)['memo'][:60]} → {text[:80]}", account_id)
+
+        return entry_mutation(save, account_id, entry_id)
+
+    @app.post("/accounts/<account_id>/entry/<entry_id>/fund")
+    def entry_fund(account_id, entry_id):
+        def save():
+            row = sql("SELECT id, memo, amount FROM entry WHERE account=? AND id=?", (account_id, entry_id)).fetchone()
+            if not row:
+                abort(404)
+            current = sql("SELECT fund, role FROM fund_item WHERE entry=?", (entry_id,)).fetchone()
+            if current and current["role"] == "source":
+                raise ValueError("This deposit is the money a fund started with, so it can't also be paid from one.")
+            chosen = request.form.get("fund", "")
+            if chosen:
+                fund = get_fund(chosen)
+                if row["amount"] >= 0:
+                    raise ValueError("Only money going out can be paid from a fund.")
+                sql("""INSERT INTO fund_item VALUES (?, ?, 'spend') ON CONFLICT (entry)
+                       DO UPDATE SET fund=excluded.fund""", (entry_id, chosen))
+                audit("Fund updated", f"{fund['name']} · {row['memo'][:60]}", account_id)
+            elif current and sql("DELETE FROM fund_item WHERE entry=?", (entry_id,)).rowcount:
+                audit("Fund updated", f"Removed · {row['memo'][:60]}", account_id)
+
+        return entry_mutation(save, account_id, entry_id)
 
     @app.post("/accounts/<account_id>/entry/<entry_id>/category")
     def categorize(account_id, entry_id):
@@ -1547,6 +1600,7 @@ def create_app(config=None):
         removed = [e for e in (link["payment"] if link["added"] else None, link["interest"]) if e]
         for e in removed:
             sql("DELETE FROM excluded_entry WHERE entry=?", (e,))
+            sql("DELETE FROM entry_original WHERE entry=?", (e,))
             sql("DELETE FROM entry WHERE id=?", (e,))
         sql("DELETE FROM entry_link WHERE source=?", (link["source"],))
         audit("Payment unapplied", f"{len(removed)} loan entr{'y' if len(removed) == 1 else 'ies'} removed", link["account"])
@@ -1583,7 +1637,9 @@ def create_app(config=None):
             result = sql("INSERT INTO entry VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING",
                          (entry_id, account["id"], posted, memo, amount, category))
             if not result.rowcount and strict:
-                prior = sql("SELECT posted,memo,amount FROM entry WHERE id=?", (entry_id,)).fetchone()
+                prior = sql("""SELECT entry.posted, COALESCE(entry_original.memo, entry.memo) AS memo, entry.amount
+                               FROM entry LEFT JOIN entry_original ON entry_original.entry=entry.id
+                               WHERE entry.id=?""", (entry_id,)).fetchone()
                 if (prior["posted"], prior["memo"].casefold(), prior["amount"]) != (posted, memo.casefold(), amount):
                     raise ValueError("A transaction ID already exists with different data. Review the file.")
             inserted += result.rowcount

@@ -577,3 +577,9 @@ CREATE TABLE IF NOT EXISTS passkey_challenge (
     purpose TEXT NOT NULL,
     created BIGINT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS entry_original (
+    entry TEXT PRIMARY KEY REFERENCES entry(id),
+    memo TEXT NOT NULL,
+    updated TEXT NOT NULL,
+    updated_by TEXT NOT NULL
+);
