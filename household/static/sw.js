@@ -1,6 +1,6 @@
 // Minimal service worker: makes the site installable and shows a friendly page when
 // the phone is off the home network. Financial pages are never cached.
-const SHELL = "household-shell-v23";
+const SHELL = "household-shell-v24";
 const OFFLINE = "/static/offline.html";
 
 self.addEventListener("install", (event) => {

@@ -1,8 +1,20 @@
 {% extends "base.html" %}
 {% from "forms.html" import csrf %}
+{% from "icons.html" import icon %}
 {% block title %}Bank connections{% endblock %}
 {% block content %}
 <div class="page-head"><div><p class="period">Automatic, read-only</p><h1>Bank connections</h1></div></div>
+{% if stale or gaps %}
+<section class="panel">
+  <div class="section-head"><h2>{{ icon('alert') }} Bank data needs a look</h2>
+    <a class="button-link" href="{{ simplefin_site }}" target="_blank" rel="noopener">Open SimpleFIN</a></div>
+  <p class="muted small-note">SimpleFIN gets new data from each bank about once a day, and this app can't make it check sooner. If a bank stays behind, sign in to SimpleFIN and fix that connection.</p>
+  <ul class="plain-list">
+  {% for b in stale %}<li><span><strong>{{ b.org }}</strong> last got data {{ b.as_of.strftime('%b %-d, %H:%M') }} UTC, {{ b.hours }} hours ago</span></li>{% endfor %}
+  {% for g in gaps %}<li><span><strong>{{ g.name }}</strong> ({{ g.org }}): balance went from {{ g.first|money }} to {{ g.last|money }} on {{ g.changed }}, but no transactions came through</span></li>{% endfor %}
+  </ul>
+</section>
+{% endif %}
 {% for connection, links in connections %}
 <section class="panel">
   <div class="section-head"><div><h2>{{ connection.provider }} · {{ connection.label }}</h2>

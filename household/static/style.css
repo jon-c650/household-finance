@@ -982,3 +982,4 @@ a.plan-card:hover { border-color: var(--brand); }
 .passkey-list { list-style: none; margin: .5rem 0 0; padding: 0; }
 .passkey-list li { display: flex; justify-content: space-between; align-items: center; gap: 1rem; padding: .6rem 0; border-top: 1px solid var(--border); }
 .passkey-list li > span { display: grid; gap: .1rem; }
+.list-row .row-actions { display: flex; flex-wrap: wrap; gap: .5rem; }

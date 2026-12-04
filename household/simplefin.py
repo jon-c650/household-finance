@@ -102,6 +102,28 @@ def _iso(timestamp):
     return datetime.fromtimestamp(int(timestamp), tz=timezone.utc).astimezone().date().isoformat()
 
 
+ERROR_ADVICE = {
+    "con.auth": "the bank sign-in needs attention. Sign in to the SimpleFIN website and fix this connection",
+    "act.failed": "SimpleFIN couldn't get this account's data",
+    "act.missingdata": "SimpleFIN got only part of this account's data",
+    "gen.auth": "SimpleFIN access needs attention. Connect again with a new setup token",
+}
+
+
+def describe_error(error, banks=None, names=None):
+    """One readable line for a SimpleFIN version 2 error: which bank and account, and what to do.
+    ``banks`` maps conn_id to bank name, ``names`` maps account id to account name."""
+    code = str(error.get("code") or "")
+    message = " ".join(str(error.get("msg") or "").split())
+    where = [part for part in ((banks or {}).get(str(error.get("conn_id"))),
+                               (names or {}).get(str(error.get("account_id")))) if part]
+    advice = next((text for prefix, text in ERROR_ADVICE.items() if code.startswith(prefix)), "")
+    text = advice or message or code or "SimpleFIN reported a problem"
+    if advice and message and message.casefold() not in advice.casefold():
+        text += f" ({message})"
+    return (" · ".join(where) + ": " if where else "") + text[:300]
+
+
 def fetch(access_url, start, end=None):
     """Return (accounts, errors). ``start``/``end`` are dates. Each account is a dict with
     id, name, org, currency, balance (cents), available (cents or None), balance_date,
@@ -116,13 +138,20 @@ def fetch(access_url, start, end=None):
         params = {"start-date": int(time.mktime(window_start.timetuple())),
                   "end-date": int(time.mktime((window_end + timedelta(days=1)).timetuple()))}
         params["pending"] = 1
+        params["version"] = 2
         payload = _get(access_url, params)
-        errors.extend(str(e)[:300] for e in payload.get("errors", []) if e)
+        banks = {str(c.get("conn_id")): str(c.get("org_name") or c.get("name") or "")
+                 for c in payload.get("connections") or [] if c.get("conn_id")}
+        names = {str(a.get("id")): str(a.get("name") or "") for a in payload.get("accounts") or []}
+        errors.extend(str(e)[:300] for e in payload.get("errors") or [] if e)
+        errors.extend(describe_error(e, banks, names) for e in payload.get("errlist") or [] if isinstance(e, dict))
         for raw in payload.get("accounts", []):
+            org = raw.get("org") or {}
             account = accounts.setdefault(raw["id"], {
                 "id": raw["id"],
                 "name": str(raw.get("name") or "Account")[:120],
-                "org": str((raw.get("org") or {}).get("name") or (raw.get("org") or {}).get("domain") or "Bank")[:120],
+                "org": str(org.get("name") or org.get("domain") or banks.get(str(raw.get("conn_id")))
+                           or "Bank")[:120],
                 "currency": raw.get("currency", "USD"),
                 "transactions": {},
                 "pending": {},

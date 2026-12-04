@@ -2865,7 +2865,8 @@ def create_app(config=None):
                 # The same card can arrive through two institutions (e.g. Amazon and Synchrony).
                 link["twin"] = bool(link["account"]) and names.get(link["remote_name"], 0) > 1
         return show("connections.html", connections=rows, link_form=LINK_FORM,
-                    accounts=list(sql("SELECT id,name FROM account ORDER BY name")))
+                    accounts=list(sql("SELECT id,name FROM account ORDER BY name")),
+                    stale=stale_banks(), gaps=missing_transactions(), simplefin_site=simplefin_site())
 
     def guess_kind(link):
         words = f"{link['remote_name']} {link['remote_org']}".casefold()
@@ -2993,6 +2994,40 @@ def create_app(config=None):
             if when < bank["as_of"]:
                 bank["as_of"], bank["hours"] = when, hours
         return sorted(banks.values(), key=lambda b: b["as_of"])
+
+    GAP_KINDS = ("Checking", "Savings", "Credit card")
+    GAP_DAYS = 7  # banks can take a few days to post, so a shorter gap isn't a problem yet
+
+    def missing_transactions(today=None):
+        """Linked checking, savings and card accounts whose bank balance changed after their newest
+        transaction, with nothing to explain it, as dicts (account, name, org, since, first, last,
+        changed). An account nobody uses keeps the same balance, so it never shows up here.
+        Loans and investments change value without transactions, so they're skipped."""
+        today = today or date.today()
+        found = []
+        for row in sql(f"""SELECT account.id AS id, account.name AS name, bank_link.remote_org AS org,
+                                  (SELECT MAX(posted) FROM entry WHERE entry.account=account.id) AS newest
+                           FROM bank_link JOIN account ON account.id=bank_link.account
+                           WHERE account.kind IN ({",".join("?" * len(GAP_KINDS))}) ORDER BY account.name""",
+                       GAP_KINDS):
+            seen = [(r["ending"], r["observed"]) for r in sql(
+                "SELECT ending, observed FROM statement WHERE account=? AND ending>? AND ending<=? ORDER BY ending",
+                (row["id"], row["newest"] or "", today.isoformat()))]
+            if len({observed for _, observed in seen}) < 2:
+                continue
+            since = row["newest"] or seen[0][0]
+            changed = next(ending for ending, observed in seen if observed != seen[0][1])
+            if (today - date.fromisoformat(since)).days < GAP_DAYS:
+                continue
+            found.append(dict(account=row["id"], name=row["name"], org=row["org"], since=since,
+                              first=seen[0][1], last=seen[-1][1], changed=changed, has_any=bool(row["newest"])))
+        return found
+
+    def simplefin_site():
+        """The SimpleFIN website where connections are fixed, from the connection's host."""
+        row = sql("SELECT label FROM bank_connection WHERE provider='SimpleFIN' ORDER BY created LIMIT 1").fetchone()
+        host = (row["label"] if row else "") or "beta-bridge.simplefin.org"
+        return f"https://{host}/" if "." in host and "/" not in host else "https://beta-bridge.simplefin.org/"
 
     def forget_unlinked_pending():
         linked = "SELECT account FROM bank_link WHERE account IS NOT NULL"
@@ -3137,6 +3172,9 @@ def create_app(config=None):
                 for bank in stale_banks():
                     click.echo(f"  {bank['org']}: SimpleFIN data is {bank['hours']} hours old "
                                f"(last from the bank {bank['as_of']:%Y-%m-%d %H:%M} UTC). Refresh it on the SimpleFIN website.")
+                for gap in missing_transactions():
+                    click.echo(f"  {gap['name']} ({gap['org']}): balance changed since {gap['since']} "
+                               "but no transactions came through.")
             except (simplefin.SimpleFINError, ValueError) as exc:
                 db().rollback()
                 failures += 1
@@ -5300,8 +5338,11 @@ def create_app(config=None):
         items["connections"] = [
             row for row in sql("SELECT * FROM bank_connection")
             if (row["last_status"] and not row["last_status"][:1].isdigit() and not row["last_status"].startswith("No bank"))
+            or (row["last_status"] and "Bank messages:" in row["last_status"])
             or (row["last_sync"] and row["last_sync"][:10] < stale)]
         items["stale_banks"] = stale_banks()
+        items["gaps"] = missing_transactions(today)
+        items["simplefin_site"] = simplefin_site()
         items["transfers"] = [grp for grp in outside_groups(2) if not grp["decided"]] if full else []
         items["fsa"] = []
         for row in sql("""SELECT benefit_account.id, benefit_account.name, benefit_account.deadline,
@@ -5330,7 +5371,7 @@ def create_app(config=None):
     def attention_count(items):
         return (sum(1 for b in items.get("fsa", []) if b["urgent"])  # only nag near the claim deadline
                 + len(items["uncategorized"]) + len(items["review"]) + len(items["unmatched"]) + len(items["bills"])
-                + len(items["connections"]) + len(items.get("stale_banks", [])) + (1 if items.get("transfers") else 0)
+                + len(items["connections"]) + len(items.get("stale_banks", [])) + len(items.get("gaps", [])) + (1 if items.get("transfers") else 0)
                 + len(items["budgets"]) + len(items.get("increases", [])))
 
     @app.get("/inbox")
@@ -6174,7 +6215,9 @@ def create_app(config=None):
                     f"{money(bill['amount'])} {when} {nice(bill['due'])} · {bill['account_name']}",
                     f"{bill['name']}: {money(bill['amount'])} {when} {bill['due']} ({bill['account_name']})")
         for conn in items["connections"]:
-            problem = conn["last_status"] if not conn["last_status"][:1].isdigit() else "no sync for 3 days"
+            status = conn["last_status"] or ""
+            problem = (status if not status[:1].isdigit() else
+                       status.split("Bank messages: ", 1)[1] if "Bank messages: " in status else "no sync for 3 days")
             add(f"sync:{conn['id']}:{problem[:80]}", "sync", f"Bank sync problem ({conn['label']})", problem)
         for bank in items["stale_banks"]:
             last = bank["as_of"].astimezone().strftime("%a, %b %-d %-I:%M %p")
@@ -6182,6 +6225,11 @@ def create_app(config=None):
                 f"SimpleFIN last got data from {bank['org']} {last} ({bank['hours']} hours ago). "
                 "Refresh the connection on the SimpleFIN website",
                 f"{bank['org']}: SimpleFIN data is {bank['hours']} hours old; refresh it on the SimpleFIN website")
+        for gap in items.get("gaps", []):
+            add(f"gap:{gap['account']}:{gap['since']}", "stale", f"{gap['name']} is missing transactions",
+                f"The bank balance went from {money(gap['first'])} to {money(gap['last'])} after "
+                f"{nice(gap['since'])}, but no transactions came through from {gap['org']}. "
+                "Fix the connection on the SimpleFIN website, or import them from the bank")
         month = today.strftime("%Y-%m")
         for budget in items["budgets"]:
             if budget["status"] == "over":

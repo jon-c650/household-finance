@@ -145,6 +145,23 @@ class ParsingTest(unittest.TestCase):
             (account,), _ = simplefin.fetch("https://u:p@bridge.example/simplefin", TODAY - timedelta(days=5))
         self.assertIsNone(account["available"])
 
+    def test_simplefin_version_2_names_banks_and_errors(self):
+        stamp = int(time.mktime(TODAY.timetuple()))
+        payload = {"connections": [{"conn_id": "CON-1", "name": "Wells Fargo", "org_name": "Wells Fargo"}],
+                   "errlist": [{"code": "con.auth", "msg": "Login failed", "conn_id": "CON-1"},
+                               {"code": "act.missingdata", "msg": "", "conn_id": "CON-1", "account_id": "ACT-1"},
+                               {"code": "gen.api", "msg": "Something else broke"}],
+                   "accounts": [{"id": "ACT-1", "name": "Card", "conn_id": "CON-1", "currency": "USD",
+                                 "balance": "-20.00", "balance-date": stamp, "transactions": []}]}
+        with mock.patch.object(simplefin, "_get", return_value=payload) as get:
+            (account,), errors = simplefin.fetch("https://u:p@bridge.example/simplefin", TODAY - timedelta(days=5))
+        self.assertEqual(get.call_args[0][1]["version"], 2)
+        self.assertEqual(account["org"], "Wells Fargo")
+        self.assertIn("Wells Fargo: the bank sign-in needs attention. Sign in to the SimpleFIN website "
+                      "and fix this connection (Login failed)", errors)
+        self.assertIn("Wells Fargo · Card: SimpleFIN got only part of this account's data", errors)
+        self.assertIn("Something else broke", errors)
+
     def test_presets(self):
         start, end = preset_range("last-year", date(2026, 3, 5))
         self.assertEqual((start, end), ("2025-01-01", "2025-12-31"))
@@ -331,6 +348,39 @@ class FeatureTest(HouseholdCase):
         self.assertIn("Nothing older was available", page)
         self.assertIn("already go back to " + (TODAY - timedelta(days=60)).strftime("%b %-d, %Y"), page)
         self.assertEqual(simplefin.WINDOW_DAYS, 45)
+
+    def test_balance_change_without_transactions_is_flagged(self):
+        remote = {"id": "ACT-1", "name": "Rewards Card", "org": "Example Bank", "currency": "USD",
+                  "balance": -5000, "balance_date": D(12), "transactions": [("t1", D(20), "BOOKSTORE", -5000)]}
+        with mock.patch.object(simplefin, "claim", return_value="https://u:p@bridge.example/simplefin"), \
+                mock.patch.object(simplefin, "fetch", return_value=([remote], [])):
+            self.post(self.alex, "/connections", token="dG9rZW4=")
+            page = self.get(self.alex, "/connections").data
+            connection = re.search(rb'/connections/([a-f0-9]+)/link', page).group(1).decode()
+            self.post(self.alex, f"/connections/{connection}/link", form="links-3", **{
+                "account-ACT-1": "new", "kind-ACT-1": "Credit card", "owner-ACT-1": "0", "history": "90"})
+            remote.update(balance_date=D(5))
+            self.post(self.alex, f"/connections/{connection}/sync")
+        # An unused card: the same balance every day, so nothing to flag.
+        self.assertNotIn("Transactions may be missing", self.get(self.alex, "/inbox").data.decode())
+
+        # The balance moved with no transactions to explain it: flagged, with a link to SimpleFIN.
+        remote.update(balance=-12500, balance_date=D(1))
+        with mock.patch.object(simplefin, "fetch", return_value=([remote], [])):
+            output = self.runner.invoke(args=["sync"]).output
+        self.assertIn(f"Rewards Card (Example Bank): balance changed since {D(20)}", output)
+        inbox = self.get(self.alex, "/inbox").data.decode()
+        self.assertIn("Transactions may be missing", inbox)
+        self.assertIn(f"newest transaction {D(20)} · balance -$50.00 → -$125.00 since {D(1)}", inbox)
+        self.assertIn('href="https://bridge.example/"', inbox)
+        self.assertIn("but no transactions came through", self.get(self.alex, "/connections").data.decode())
+
+        # SimpleFIN reports a problem with the bank: it shows in the Inbox, not only on the connections page.
+        with mock.patch.object(simplefin, "fetch", return_value=([remote], ["Example Bank: the bank sign-in needs attention"])):
+            self.post(self.alex, f"/connections/{connection}/sync")
+        inbox = self.get(self.alex, "/inbox").data.decode()
+        self.assertIn("Bank sync needs attention", inbox)
+        self.assertIn("Example Bank: the bank sign-in needs attention", inbox)
 
     def test_simplefin_connect_link_and_sync(self):
         remote = {"id": "ACT-1", "name": "Everyday Checking", "org": "Wells Fargo", "currency": "USD",

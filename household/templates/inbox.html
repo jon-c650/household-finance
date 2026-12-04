@@ -29,10 +29,22 @@
 {% if items.stale_banks %}
 <section class="panel inbox-group critical">
   <div class="section-head"><h2>{{ icon('alert') }} Bank data is out of date</h2><span class="tag warn">{{ items.stale_banks|length }}</span></div>
-  <p class="muted small-note">SimpleFIN normally gets new data from each bank once a day, but it missed these. Syncing again won't help: sign in to the SimpleFIN website and refresh the connection, then sync.</p>
+  <p class="muted small-note">SimpleFIN normally gets new data from each bank once a day, but it missed these. This app can't make SimpleFIN check the bank sooner, so syncing again won't help. It usually catches up on its own. If it's still behind tomorrow, sign in to SimpleFIN and fix the connection.</p>
   {% for b in items.stale_banks %}
   <div class="list-row"><div><strong>{{ b.org }}</strong><small>Last got data {{ b.as_of.strftime('%b %-d, %H:%M') }} UTC · {{ b.hours }} hours ago · {{ b.accounts|join(', ') }}</small></div>
-    <a class="button-link" href="{{ url_for('connections') }}">Open</a></div>
+    <a class="button-link" href="{{ items.simplefin_site }}" target="_blank" rel="noopener">Open SimpleFIN</a></div>
+  {% endfor %}
+</section>
+{% endif %}
+
+{% if items.gaps %}
+<section class="panel inbox-group critical">
+  <div class="section-head"><h2>{{ icon('alert') }} Transactions may be missing</h2><span class="tag warn">{{ items.gaps|length }}</span></div>
+  <p class="muted small-note">The bank balance changed but no transactions came through to explain it. Fix the connection on the SimpleFIN website, or download the transactions from the bank and import them on the account page.</p>
+  {% for g in items.gaps %}
+  <div class="list-row"><div><strong>{{ g.name }}</strong><small>{{ g.org }} · {% if g.has_any %}newest transaction {{ g.since }}{% else %}no transactions yet{% endif %} · balance {{ g.first|money }} → {{ g.last|money }} since {{ g.changed }}</small></div>
+    <span class="row-actions"><a class="button-link" href="{{ url_for('account_page', account_id=g.account) }}">Account</a>
+    <a class="button-link" href="{{ items.simplefin_site }}" target="_blank" rel="noopener">Open SimpleFIN</a></span></div>
   {% endfor %}
 </section>
 {% endif %}
