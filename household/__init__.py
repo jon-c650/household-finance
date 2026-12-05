@@ -538,9 +538,86 @@ def create_app(config=None):
             flash(str(exc), "error")
         return redirect(url_for(endpoint, **values))
 
+    # Fixed words of encouragement for the overview, one a day. They never contain numbers:
+    # every figure on the page comes from the ledger.
+    AFFIRMATIONS = (
+        "Every dollar you keep is a dollar working for the two of you.",
+        "Small choices add up. You're building something together.",
+        "Progress, not perfection. Looking at your money is already a win.",
+        "You're in charge of where your money goes.",
+        "A little saved today is a lot of calm later.",
+        "Good habits are quiet. Keep going.",
+        "Checking in like this is what people who save do.",
+        "Your future selves will thank you for today.",
+        "One good week makes the next one easier.",
+        "Saving isn't about less. It's about room for what matters.",
+        "You don't have to do everything at once. Just the next thing.",
+        "Every payment and every dollar saved moves you forward.",
+    )
+
+    def debt_paid(owner, start, end):
+        """Payments made toward cards and loans between two dates: a step forward, counted as one."""
+        kinds = sorted(DEBTS)
+        query = f"""SELECT COALESCE(SUM(entry.amount),0) AS total FROM entry JOIN account ON entry.account=account.id
+                    LEFT JOIN excluded_entry ON entry.id=excluded_entry.entry
+                    WHERE excluded_entry.entry IS NULL AND account.kind IN ({','.join('?' * len(kinds))})
+                    AND entry.category='Transfer' AND entry.amount > 0 AND entry.posted BETWEEN ? AND ?"""
+        params = [*kinds, start, end]
+        if owner is not None:
+            query += " AND account.owner=?"
+            params.append(owner)
+        return int(sql(query, params).fetchone()["total"])
+
+    def month_cheer(owner, f, today):
+        """The good news for the top of the overview, all computed from the ledger."""
+        month_start = today.replace(day=1)
+        days_left = ((month_start + timedelta(days=32)).replace(day=1) - today).days - 1
+        less = f["prev_spent"] - f["spent"]
+        good, note = False, None
+        if f["prev_spent"] and less > 0 and (f["spent"] or f["income"]):
+            headline, good = f"You've spent {money(less)} less than the same days last month.", True
+        elif f["prev_spent"] and less < 0:
+            headline = None
+            note = (f"Spending is {money(-less)} above the same days last month, with {days_left} "
+                    f"day{'s' if days_left != 1 else ''} to go. Every day is a fresh start.")
+        elif f["prev_spent"] and f["spent"]:
+            headline = "You're right on last month's pace."
+        else:
+            headline = "A fresh month. Here's to a good one."
+        wins = []
+        kept = f["income"] - f["spent"]
+        if f["income"] and kept > 0:
+            wins.append(f"You've kept {money(kept)} of this month's income so far.")
+        for c, v, before in f.get("drops", [])[:2]:
+            wins.append(f"{c} is {money(before - v)} lower than the same days last month.")
+        saved = savings_added(savings_accounts(owner), month_start.isoformat(), today.isoformat())
+        if saved > 0:
+            wins.append(f"{money(saved)} added to savings this month.")
+        paid = debt_paid(owner, month_start.isoformat(), today.isoformat())
+        if paid > 0:
+            wins.append(f"{money(paid)} paid toward cards and loans this month.")
+        budgets, _, _ = budget_rows(month_start, (month_start + timedelta(days=32)).replace(day=1) - timedelta(days=1), owner=owner)
+        on_track = sum(1 for b in budgets if b["status"] not in ("over", "close"))
+        if budgets and on_track * 2 >= len(budgets):
+            wins.append(f"{on_track} of {len(budgets)} budgets on track." if on_track < len(budgets)
+                        else "Every budget is on track.")
+        goals = [g for g in goals_with_progress() if not g["done"]]
+        if goals:
+            goal = max(goals, key=lambda g: g["percent"])
+            if goal["percent"] > 0:
+                wins.append(f"{goal['name']} is {goal['percent']}% of the way there.")
+        if headline is None:  # spending is up: lead with the best thing that's going right
+            if wins:
+                headline, good = wins.pop(0), True
+            else:
+                headline, note = note, None
+        return dict(headline=headline, good=good, note=note, wins=wins[:5], saved=saved, paid=paid, kept=kept,
+                    days_left=days_left, affirmation=AFFIRMATIONS[today.toordinal() % len(AFFIRMATIONS)])
+
     @app.get("/")
     def dashboard():
         clause, params = scope_clause()
+        owner = params[0] if params else None
         accounts = attach_card_styles([dict(row) for row in sql("SELECT * FROM account" + clause + " ORDER BY name", params)])
         today = date.today().isoformat()
         month = today[:7] + "-01"
@@ -576,17 +653,18 @@ def create_app(config=None):
             flow_start = (flow_start - timedelta(days=1)).replace(day=1)
         flow_rows, flow_totals, _, _ = monthly_flow(flow_start.isoformat(), today, owner=params[0] if params else None)
         flow_chart = paired_columns([(r["short"], r["income"], r["spending"]) for r in flow_rows], height=180)
-        return show("dashboard.html", accounts=accounts, bills=bills, budgets=budget_list, month_start=month,
-                    ai_ready=text_service() is not None, summary=current_summary(params[0] if params else None),
+        facts = month_facts(owner)
+        savings = [a for a in accounts if a["kind"] in SAVINGS_KINDS]
+        return show("dashboard.html", accounts=[a for a in accounts if a["kind"] not in DEBTS],
+                    debts=[a for a in accounts if a["kind"] in DEBTS], bills=bills, budgets=budget_list, month_start=month,
+                    cheer=month_cheer(owner, facts[0], date.today()), facts=facts[0],
+                    savings_total=sum(a["balance"] for a in savings), savings_count=len(savings),
+                    ai_ready=text_service() is not None, summary=current_summary(owner, facts),
                     flow_rows=flow_rows, flow_totals=flow_totals, flow_chart=flow_chart, this_flow=flow_rows[-1],
                     recent=recent, spending=spending, spend_max=spend_max,
                     month_label=date.today().strftime("%B %Y"),
-                    net=sum(a["balance"] for a in accounts), income=income,
-                    spent=-sum(row["total"] for row in spending),
-                    chart=donut([(row["category"], -row["total"]) for row in spending]),
-                    assets=sum(max(0, a["balance"]) for a in accounts),
-                    debt=sum(max(0, -a["balance"]) for a in accounts if a["kind"] in DEBTS),
-                    cashflow=sum(r["total"] for r in monthly))
+                    income=income, spent=-sum(row["total"] for row in spending),
+                    chart=donut([(row["category"], -row["total"]) for row in spending]))
 
     @app.post("/accounts")
     def add_account():
@@ -5140,6 +5218,13 @@ def create_app(config=None):
         f["jumps"] = jumps[:2]
         for c, v, before in jumps[:2]:
             lines.append(f"{c} rose to {money(v)} from {money(before)} in {prev_period}")
+        # Categories that came down: the wins worth celebrating.
+        drops = [(c, by_cat.get(c, 0), before) for c, before in prev_cat.items()
+                 if before - by_cat.get(c, 0) >= 2500 and (before - by_cat.get(c, 0)) / before >= 0.2]
+        drops.sort(key=lambda d: -(d[2] - d[1]))
+        f["drops"] = drops[:3]
+        for c, v, before in drops[:3]:
+            lines.append(f"{c} fell to {money(v)} from {money(before)} in {prev_period}, {money(before - v)} less")
         biggest = sorted((r for r in now_rows if is_spending(r)), key=lambda r: r["amount"])[:2]
         names = merchant_names()
         f["biggest"] = [(names.get(r["memo"]) or merchant_key(r["memo"]), -r["amount"], r["work"]) for r in biggest]
@@ -5177,9 +5262,16 @@ def create_app(config=None):
         """The no-AI summary: plain sentences built straight from the facts."""
         if not f.get("spent") and not f.get("income"):
             return f"Nothing recorded yet for {f['period']}."
-        parts = [f"You've spent {money(f['spent'])} so far in {f['month']}"
-                 + (f", {abs(f['change'])}% {'more' if f['change'] > 0 else 'less'} than the same days last month."
-                    if f.get("change") else ".")]
+        change = f.get("change")
+        if change and change < 0:
+            parts = [f"Nice work: you've spent {money(f['spent'])} so far in {f['month']}, "
+                     f"{abs(change)}% less than the same days last month."]
+        else:
+            parts = [f"You've spent {money(f['spent'])} so far in {f['month']}"
+                     + (f", {change}% more than the same days last month." if change else ".")]
+        if f.get("drops"):
+            c, v, before = f["drops"][0]
+            parts.append(f"{c} is down to {money(v)} from {money(before)}.")
         if f.get("top"):
             c, v = f["top"][0]
             parts.append(f"{c} is the biggest category at {money(v)}.")
@@ -5187,7 +5279,7 @@ def create_app(config=None):
             c, v, before = f["jumps"][0]
             parts.append(f"{c} is up to {money(v)} from {money(before)}.")
         if f.get("over"):
-            parts.append("Over budget: " + ", ".join(b["category"] for b in f["over"]) + ".")
+            parts.append("Worth a look: " + ", ".join(b["category"] for b in f["over"]) + " went past budget.")
         if f.get("increases"):
             r = f["increases"][0]
             parts.append(f"{r['name']} went up from {money(r['increase'][0])} to {money(r['increase'][1])}.")
@@ -5222,8 +5314,8 @@ def create_app(config=None):
             (summary_key(owner), facts_digest(lines), text, service["name"], datetime.now().astimezone().isoformat()))
         return text, None
 
-    def current_summary(owner=None):
-        f, lines = month_facts(owner)
+    def current_summary(owner=None, facts=None):
+        f, lines = facts or month_facts(owner)
         cached = sql("SELECT * FROM summary_cache WHERE key=?", (summary_key(owner),)).fetchone()
         fresh = cached is not None and cached["digest"] == facts_digest(lines)
         return dict(text=cached["text"] if fresh else plain_summary(f), ai=fresh, source=cached["source"] if fresh else None,

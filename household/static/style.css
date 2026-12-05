@@ -278,6 +278,27 @@ td small { display: block; }
 .notice.warn { background: #fdf8ea; color: #4d3500; }
 .notice.warn .icon { color: var(--warning-ink); }
 .notice a { color: inherit; font-weight: 600; }
+.notice.calm { background: var(--brand-tint); color: #12365f; }
+.notice.calm .icon { color: var(--brand-ink); }
+
+/* ---------- Overview: encouragement first */
+.affirmation { margin: .35rem 0 0; color: var(--muted); font-size: 1rem; font-style: italic; }
+.cheer-card { margin: 0 0 1rem; padding: clamp(1rem, 2vw, 1.35rem); border: 1px solid #cfe0f5; border-radius: var(--radius); background: linear-gradient(135deg, #eef5fd, #f7fbff); }
+.cheer-card.good { border-color: #bfe3bf; background: linear-gradient(135deg, #e9f7e9, #f6fcf6); }
+.cheer-head { display: flex; align-items: center; gap: .65rem; }
+.cheer-head h2 { margin: 0; font-size: clamp(1.05rem, 2.2vw, 1.3rem); font-weight: 700; line-height: 1.3; }
+.cheer-icon { display: grid; place-items: center; flex: none; width: 2.2rem; height: 2.2rem; border-radius: 50%; background: var(--brand-tint); color: var(--brand-ink); }
+.cheer-card.good .cheer-icon { background: var(--good); color: #fff; }
+.wins { list-style: none; margin: .8rem 0 0; padding: 0; display: grid; gap: .4rem; }
+.wins li { display: flex; align-items: flex-start; gap: .45rem; }
+.wins .icon { flex: none; margin-top: .15rem; color: var(--good-ink); }
+.metrics + .summary-card { margin-top: 1.25rem; }
+.cheer-note { margin: .75rem 0 0; color: var(--muted); font-size: .92rem; }
+.cheer-foot { display: flex; gap: 1rem; margin: .8rem 0 0; font-size: .9rem; font-weight: 600; }
+.debt-fold { margin-top: .6rem; border-top: 1px solid var(--border); padding-top: .6rem; }
+.debt-fold > summary { cursor: pointer; font-weight: 600; color: var(--muted); }
+.debt-fold > summary small { display: inline; font-weight: 400; margin-left: .35rem; }
+.debt-fold .small-link { margin: .5rem 0 0; font-size: .9rem; }
 
 /* ---------- Auth */
 .auth { max-width: 440px; margin-inline: auto; }

@@ -239,11 +239,11 @@ class FeatureTest(HouseholdCase):
     def test_unreadable_receipt_needs_review(self):
         location = self.upload_receipt(dict(merchant=None, purchased=None, total=None, category="Uncategorized"),
                                        engine="Manual")
-        self.assertIn(b"1 item needs attention", self.get(self.alex, "/").data)
+        self.assertIn(b"1 quick thing to sort", self.get(self.alex, "/").data)
         self.assertIn(b"Receipts to check", self.get(self.alex, "/inbox").data)
         self.post(self.alex, location, merchant="Kwik Trip #881", purchased=D(2), total="30.00", tax="",
                   category="Gas & fuel", owner="1", notes="", remember="1")
-        self.assertNotIn(b"need attention", self.get(self.alex, "/").data)
+        self.assertNotIn(b"quick thing", self.get(self.alex, "/").data)
         self.assertIn(b"kwik trip", self.get(self.alex, "/rules").data)
         cash = self.account("Wallet", "Cash")
         self.post(self.alex, location + "/record", account=cash.split("/")[-1])
@@ -1095,7 +1095,7 @@ class UserAdminTest(AdminBase):
         self.post(jordan, "/account/settings", action="password", current=temp,
                   new="jordans-own-passphrase", confirm="jordans-own-passphrase")
         page = self.get(jordan, "/").data
-        self.assertIn(b"Hello, Jordan", page)
+        self.assertIn(b"Hi, Jordan", page)
         self.assertNotIn(b"My accounts", page)  # not a household member
         self.assertNotIn(b'href="/admin"', page)
         self.assertEqual(self.post(jordan, "/accounts", name="X", owner="0", kind="Cash", institution="Other",
@@ -1848,6 +1848,33 @@ class SummaryTest(AIBase):
         self.assertIn("Groceries is the biggest category at $150.00.", page)
         self.assertIn("81% of this month&#39;s income is left after spending.", page)
         self.assertIn("Plain summary from your numbers", page)
+
+    def test_overview_leads_with_good_news(self):
+        first = TODAY.replace(day=1)
+        prev = (first - timedelta(days=1)).replace(day=1)
+        with mock.patch.object(ai_helpers, "suggest_categories", return_value={}):
+            self.importing([(prev.isoformat(), "SAFEWAY 1", "-300.00"), (first.isoformat(), "SAFEWAY 2", "-100.00"),
+                            (first.isoformat(), "ACME PAYROLL", "1000.00"),
+                            (first.isoformat(), "ONLINE PAYMENT THANK YOU", "250.00")])
+        page = self.get(self.alex, "/").data.decode()
+        month = TODAY.strftime("%B")
+        self.assertIn("Hi, Alex", page)
+        self.assertIn("You&#39;ve spent $200.00 less than the same days last month.", page)
+        self.assertIn("You&#39;ve kept $900.00 of this month&#39;s income so far.", page)
+        self.assertIn("Groceries is $200.00 lower than the same days last month.", page)
+        self.assertIn("$250.00 paid toward cards and loans this month.", page)
+        self.assertIn(f"Nice work: you&#39;ve spent $100.00 so far in {month}, 67% less than the same days last month.", page)
+        # Debt is still there, but folded away rather than the first thing you see.
+        self.assertNotIn("Outstanding debt", page)
+        self.assertIn('<details class="debt-fold">', page)
+
+        # A month that's running higher leads with what's going right, and says the rest gently.
+        with mock.patch.object(ai_helpers, "suggest_categories", return_value={}):
+            self.importing([(first.isoformat(), "SAFEWAY 3", "-400.00")])
+        page = self.get(self.alex, "/").data.decode()
+        self.assertIn("<h2>You&#39;ve kept $500.00 of this month&#39;s income so far.</h2>", page)
+        self.assertIn("Spending is $200.00 above the same days last month", page)
+        self.assertIn("Every day is a fresh start.", page)
 
     def test_ai_summary_checked_cached_and_replaced_when_stale(self):
         self.load()

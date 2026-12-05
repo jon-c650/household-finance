@@ -281,8 +281,10 @@ def clean_question(raw, today, accounts):
 SUMMARY_SCHEMA = {"type": "object", "properties": {"summary": {"type": "string"}}, "required": ["summary"]}
 
 SUMMARY_PROMPT = """Write a short plain-English summary of a household's month for the top of their budget app.
-Use 2 to 4 sentences, friendly and matter-of-fact, no greeting, no headings, no bullet points.
-Lead with total spending and how it compares, then the most notable one or two points below.
+Use 2 to 4 sentences, warm and encouraging, no greeting, no headings, no bullet points.
+The app is meant to motivate the household to save, never to scold or shame them.
+Lead with what went well (spending less than last month, categories that fell, income left over),
+then total spending and how it compares. Mention anything to watch gently, as something worth a look.
 Copy every dollar amount and percentage exactly as written in the facts. Do not calculate, round,
 estimate or invent any number, and do not mention anything that isn't in the facts. No financial advice.
 

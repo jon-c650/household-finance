@@ -138,7 +138,7 @@ class HouseholdTest(HouseholdCase):
         self.add_account(self.alex, "AlexChecking", "1", "Checking", "250.00")
         sam_account = self.add_account(self.sam, "SamMortgage", "2", "Mortgage", "-100.00")
         self.add_account(self.sam, "JointAccount", "0", "Savings", "50.00")
-        self.assertIn(b"$200.00", self.get(self.alex, "/").data)
+        self.assertIn(b"$200.00", self.get(self.alex, "/accounts").data)  # net worth lives on Accounts
         self.post(self.sam, sam_account + "/entry", posted="2025-01-02", amount="20.00",
                   memo="Mortgage principal", category="Transfer")
         self.assertIn(b"Mortgage principal", self.get(self.alex, "/").data)
