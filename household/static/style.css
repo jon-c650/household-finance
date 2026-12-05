@@ -34,6 +34,10 @@
   --critical: #d03b3b;
   --critical-ink: #a32929;
   --critical-tint: #fdecec;
+  /* Money that needs a look (owed, over budget, short): calm amber, never alarm red. Red is for errors only. */
+  --heads-up: #c46a14;
+  --heads-up-ink: #8f4a0b;
+  --heads-up-tint: #fdf1e3;
   /* Categorical palette (fixed slot order) — see finance.CATEGORY_SLOTS */
   --c0: #a3adbb;
   --c1: #2a78d6;
@@ -157,7 +161,7 @@ summary { cursor: pointer; color: var(--brand); font-weight: 600; }
 .tile-icon { display: none !important; }
 .tile-icon-unused { grid-row: 1 / span 3; display: grid; place-items: center; width: 2.4rem; height: 2.4rem; border-radius: 11px; background: var(--brand-tint); color: var(--brand-ink); }
 .tile-icon.good { background: var(--good-tint); color: var(--good-ink); }
-.tile-icon.critical { background: var(--critical-tint); color: var(--critical-ink); }
+.tile-icon.critical { background: var(--heads-up-tint); color: var(--heads-up-ink); }
 .tile-icon.violet { background: #eeecfb; color: #4a3aa7; }
 .tile-icon.orange { background: #fdeee7; color: #b2461b; }
 .tile.featured .figure { color: var(--brand-ink); }
@@ -185,7 +189,7 @@ dt { color: var(--ink-2); }
 .account-row:last-child { border-bottom: 0; }
 .account-row a.strong { color: var(--ink); text-decoration: none; }
 .account-row a.strong:hover { color: var(--brand); }
-.negative { color: var(--critical-ink); }
+.negative { color: var(--heads-up-ink); }
 
 /* Category chips & dots */
 .cat { display: inline-flex; align-items: center; gap: .4rem; font-size: .82rem; color: var(--ink-2); white-space: nowrap; }
@@ -386,14 +390,14 @@ td a:hover { color: var(--brand); text-decoration: underline; }
 /* ---------- Inbox, budgets, recurring */
 .quiet-badge { background: #2c4a73; color: #dbe7f7; }
 .tag .icon { width: .85rem; height: .85rem; }
-.tag.bad { background: var(--critical-tint); color: var(--critical-ink); }
+.tag.bad { background: var(--heads-up-tint); color: var(--heads-up-ink); }
 .bar.s-ok > span { background: var(--brand); }
 .bar.s-close > span { background: var(--warning); }
-.bar.s-over > span { background: var(--critical); }
+.bar.s-over > span { background: var(--heads-up); }
 .inbox-group h2 { display: flex; align-items: center; gap: .5rem; }
 .inbox-group h2 .icon { color: var(--brand); }
-.inbox-group.critical { border-color: #f0b8b8; }
-.inbox-group.critical h2 .icon { color: var(--critical); }
+.inbox-group.critical { border-color: #f2cfa8; }
+.inbox-group.critical h2 .icon { color: var(--heads-up); }
 .inbox-group.suggestion { background: var(--surface-2); }
 .small-note { font-size: .86rem; margin: .1rem 0 .4rem; }
 .button-link { display: inline-flex; align-items: center; min-height: 36px; padding: .35rem .85rem; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--surface); color: var(--ink); font-weight: 640; text-decoration: none; box-shadow: var(--shadow-sm); white-space: nowrap; }
@@ -768,7 +772,7 @@ form[data-autosave] select { min-width: 10.5rem; }
 .each-card small { color: var(--ink-2); }
 .each-card .each-link { color: var(--brand-ink); font-weight: 600; margin-top: .3rem; }
 .plan-figure.small { font-size: 1.8rem; margin: .1rem 0; }
-.plan-figure.negative { color: var(--critical); }
+.plan-figure.negative { color: var(--heads-up-ink); }
 
 /* Reports: download, print or email */
 .report-head-tools { display: flex; flex-direction: column; align-items: flex-end; gap: .5rem; }
@@ -886,7 +890,7 @@ a.entry-link:hover { color: var(--brand-ink); text-decoration: underline; }
 .compare-table td, .compare-table th { vertical-align: top; }
 .compare-table tfoot th { border-top: 2px solid var(--border-strong); }
 .delta { font-weight: 680; white-space: nowrap; color: var(--muted); }
-.delta.up { color: var(--critical-ink); }
+.delta.up { color: var(--heads-up-ink); }
 .delta.down { color: var(--good-ink); }
 
 /* Backups */
@@ -942,7 +946,7 @@ a.plan-card:hover { border-color: var(--brand); }
 .ahead-chips { white-space: normal !important; }
 .chip { display: inline-block; margin: .1rem .25rem .1rem 0; padding: .1rem .5rem; border-radius: 999px; font-size: .78rem; font-weight: 600; background: var(--surface-3, #eef1f5); }
 .chip.up { background: var(--good-tint); color: var(--good-ink); }
-.chip.down { background: var(--critical-tint); color: var(--critical-ink); }
+.chip.down { background: var(--heads-up-tint); color: var(--heads-up-ink); }
 .ahead-figures dd, .ahead-item-line > .amount { white-space: nowrap; }
 .ahead-item-line > .amount small { margin-left: .15rem; }
 .ahead-figures dd small.delta-note, .ahead-item-line > .amount small { display: inline; }

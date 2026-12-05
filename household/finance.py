@@ -351,11 +351,11 @@ def preset_range(name, today=None):
 CATEGORY_SLOTS = {"Groceries": 1, "Dining": 2, "Gas & fuel": 3, "Shopping": 4,
                   "Entertainment": 5, "Utilities": 6, "Housing": 7, "Health": 8}
 ASSET_KINDS = ("Property", "Vehicle", "Other asset")  # valued by hand or from public estimates
-KIND_GROUPS = (("Cash & banking", ("Checking", "Cash", "PayPal")),
+KIND_GROUPS = (("Cash & banking", ("Checking", "Cash", "PayPal")),  # what you have first, what's owed last
                ("Savings & investments", SAVINGS_KINDS),
+               ("Property & other assets", ("Property", "Vehicle", "Other asset")),
                ("Credit cards", ("Credit card",)),
-               ("Loans & financing", ("Mortgage", "Auto loan", "Financing", "Other debt")),
-               ("Property & other assets", ("Property", "Vehicle", "Other asset")))
+               ("Loans & financing", ("Mortgage", "Auto loan", "Financing", "Other debt")))
 
 
 def category_slot(name):

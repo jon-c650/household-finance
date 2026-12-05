@@ -4,7 +4,7 @@
 {% from "charts.html" import catlink %}
 {% macro flow_tag(r) %}
   {% if r.status == 'none' %}<span class="tag">No income</span>
-  {% elif r.status == 'negative' %}<span class="tag bad">{{ icon('alert') }} Spent more than earned</span>
+  {% elif r.status == 'negative' %}<span class="tag bad">More out than in</span>
   {% elif r.status == 'tight' %}<span class="tag warn">Tight</span>
   {% elif r.status == 'healthy' %}<span class="tag ok">{{ icon('check') }} Healthy</span>
   {% else %}<span class="tag info">OK</span>{% endif %}

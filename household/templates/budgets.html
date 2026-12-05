@@ -29,7 +29,7 @@
     <div class="section-head">
       {{ catlink(b.category, month ~ "-01", None) }}
       <span class="budget-figures">
-        {% if b.status == 'over' %}<span class="tag bad">{{ icon('alert') }} Over by {{ (-b.left)|money }}</span>
+        {% if b.status == 'over' %}<span class="tag bad">{{ (-b.left)|money }} past budget</span>
         {% elif b.status == 'close' %}<span class="tag warn">{{ icon('alert') }} {{ b.left|money }} left</span>
         {% elif b.ahead %}<span class="tag warn">Ahead of pace</span>
         {% else %}<span class="tag ok">{{ icon('check') }} On track</span>{% endif %}

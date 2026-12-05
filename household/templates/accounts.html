@@ -12,13 +12,13 @@
 <div class="account-groups">
   {% for group in groups %}
   <section class="panel">
-    <div class="section-head"><h2>{{ group.title }}</h2><span class="group-total {{ 'negative' if group.total < 0 }}">{{ group.total|money }}</span></div>
+    <div class="section-head"><h2>{{ group.title }}</h2><span class="group-total {{ 'negative' if group.total < 0 and group.accounts[0].kind not in debt_kinds }}">{{ group.total|money }}</span></div>
     {% for account in group.accounts %}
     <div class="account-row">
       {{ account_mark(account) }}
       <div><a class="strong" href="{{ url_for('account_page', account_id=account.id) }}">{{ account.name }}</a>
         <small>{{ account.institution }} · {{ account.kind }} · {{ owners[account.owner] }} {% if account.synced %}<span class="tag info">{{ icon('sync') }} Synced</span>{% endif %}</small></div>
-      <div class="end"><strong class="amount {{ 'negative' if account.balance < 0 }}">{{ account.balance|money }}</strong>{{ bank_line(account) }}</div>
+      <div class="end"><strong class="amount {{ 'negative' if account.balance < 0 and account.kind not in debt_kinds }}">{{ account.balance|money }}</strong>{{ bank_line(account) }}</div>
     </div>
     {% endfor %}
   </section>

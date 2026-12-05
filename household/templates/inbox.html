@@ -76,11 +76,11 @@
 
 {% if items.budgets %}
 <section class="panel inbox-group">
-  <div class="section-head"><h2>{{ icon('chart') }} Budgets near the limit</h2><a href="{{ url_for('budgets') }}">All budgets →</a></div>
+  <div class="section-head"><h2>{{ icon('chart') }} Budgets to keep an eye on</h2><a href="{{ url_for('budgets') }}">All budgets →</a></div>
   {% for b in items.budgets %}
   <div class="spend-row">
     <div class="section-head">{{ catlink(b.category, month_start, today) }}
-      <span>{% if b.status == 'over' %}<span class="tag bad">{{ icon('alert') }} Over by {{ (-b.left)|money }}</span>{% else %}<span class="tag warn">{{ b.left|money }} left</span>{% endif %} <strong class="amount">{{ b.spent|money }}</strong> <small class="inline-small">of {{ b.amount|money }}</small></span></div>
+      <span>{% if b.status == 'over' %}<span class="tag bad">{{ (-b.left)|money }} past budget</span>{% else %}<span class="tag warn">{{ b.left|money }} left</span>{% endif %} <strong class="amount">{{ b.spent|money }}</strong> <small class="inline-small">of {{ b.amount|money }}</small></span></div>
     {{ bar(b.spent, b.amount, 's-' ~ b.status) }}
   </div>
   {% endfor %}

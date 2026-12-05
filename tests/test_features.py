@@ -798,11 +798,11 @@ class PlanningTest(PlanningBase):
         self.assertIn(b"$270.00", page)  # three-month average
         self.post(self.alex, "/budgets", category="Groceries", amount="100")
         page = self.get(self.alex, "/budgets").data
-        self.assertIn(b"Over by $20.00", page)
-        self.assertIn(b"Budgets near the limit", self.get(self.alex, "/inbox").data)
+        self.assertIn(b"$20.00 past budget", page)
+        self.assertIn(b"Budgets to keep an eye on", self.get(self.alex, "/inbox").data)
         self.assertIn(b"Over", self.get(self.alex, "/").data)
         self.post(self.alex, "/budgets/delete", category="Groceries")
-        self.assertNotIn(b"Over by", self.get(self.alex, "/budgets").data)
+        self.assertNotIn(b"past budget", self.get(self.alex, "/budgets").data)
 
     def test_recurring_tracked_as_bill(self):
         self.importing([(D(30 * n + 2), "SPOTIFY USA", "-11.99") for n in range(3, -1, -1)])
@@ -1214,7 +1214,7 @@ class EmailTest(AdminBase):
             self.assertEqual(self.cli_output("notify", "--no-weekly"), "alex@example.com: 1 reminder(s)")
             self.assertIn("Budget over: Groceries, $50.00 of $10.00", send.call_args[0][4])
             html = send.call_args.kwargs["html"]
-            self.assertIn("Over budget", html)
+            self.assertIn("Budget check-in", html)
             self.assertIn("$50.00 spent of a $10.00 budget, $40.00 over", html)
             self.assertIn("Open the Inbox", html)
             self.assertEqual(self.cli_output("notify", "--no-weekly"), "Nothing new to send.")
@@ -2636,9 +2636,11 @@ class DebtPageTest(AdminBase):
             self.assertIn("Promo ending", send.call_args.kwargs["html"])
             self.cli_output("notify", "--weekly")
             body, html = send.call_args[0][4], send.call_args.kwargs["html"]
-        self.assertIn("Debt plan (Avalanche): $3,000.00 owed", body)
+        self.assertIn("Debt plan (Avalanche): debt-free by", body)
+        self.assertIn("; $3,000.00 to go", body)
+        self.assertIn("A fresh month. Here's to a good one.", body)  # leads with encouragement, not net worth
         self.assertIn("This month: $140.00 to Store card", body)
-        self.assertIn("Paying off debt", html)
+        self.assertIn("Paying it down", html)
 
     def test_figures_from_statements_already_uploaded(self):
         store = self.ids["Store card"]

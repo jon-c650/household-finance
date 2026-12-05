@@ -699,7 +699,7 @@ def create_app(config=None):
             members = [a for a in rows if a["kind"] in kinds]
             if members:
                 groups.append(dict(title=title, accounts=members, total=sum(a["balance"] for a in members)))
-        return show("accounts.html", groups=groups, net=sum(a["balance"] for a in rows))
+        return show("accounts.html", groups=groups, net=sum(a["balance"] for a in rows), debt_kinds=DEBTS)
 
     @app.get("/credit-cards")
     def credit_cards():
@@ -1049,7 +1049,8 @@ def create_app(config=None):
         summary = dict(owed=sum(c["owed"] for c in cards), limit=total_limit,
                        available=sum(c["credit"] for c in known),
                        used_pct=round(sum(c["owed"] for c in known) * 100 / total_limit) if total_limit else None,
-                       charged=sum(c["charged"] for c in cards), unknown=[c for c in cards if not c["limit"]])
+                       charged=sum(c["charged"] for c in cards), paid=sum(c["paid"] for c in cards),
+                       unknown=[c for c in cards if not c["limit"]])
         return cards, summary, month
 
     # ------------------------------------------------------------------ assets
@@ -6453,18 +6454,25 @@ def create_app(config=None):
             owed=-sum(a["balance"] for a in accounts if a["balance"] < 0),
             groups=groups, cards=cards, card_summary=card_summary, income=income, spent=spent,
             kept=(income - spent) if income else None, budgets=budgets_now, bills=bills, debt=debt_status(),
+            cheer=month_cheer(None, month_facts(None)[0], today),
             inbox=attention_count(inbox_items(full=False)))
 
     def status_text(data=None):
         """The weekly status as plain text (the copy inside every status email)."""
         d = data or status_data()
-        out = [f"Household Finance status for {d['date_label']}", "", f"Net worth: {money(d['net_worth'])}", ""]
+        cheer = d["cheer"]
+        out = [f"Household Finance status for {d['date_label']}", "", cheer["affirmation"], "", cheer["headline"]]
+        out += [f"  + {w}" for w in cheer["wins"]]
+        if cheer["note"]:
+            out.append(cheer["note"])
+        out.append("")
         for group in d["groups"]:
             out.append(f"{group['title']}: {money(group['total'])}")
             for a in group["accounts"]:
                 extra = f" ({money(a['available'])} available at the bank)" if a["available"] is not None else ""
                 out.append(f"  {a['name']}: {money(a['balance'])}{extra}")
             out.append("")
+        out += [f"Net worth: {money(d['net_worth'])}", ""]
         summary = d["card_summary"]
         if d["cards"] and summary["limit"]:
             out += [f"Card credit: {money(summary['available'])} available of {money(summary['limit'])} in limits"
@@ -6482,8 +6490,9 @@ def create_app(config=None):
             out.append("")
         if d.get("debt"):
             debt = d["debt"]
-            out.append(f"Debt plan ({debt['name']}): {money(debt['owed'])} owed, debt-free by {debt['date'] or 'not in 50 years'}"
-                       f"; {money(debt['down'])} paid down since {debt['started']}")
+            progress = f"{money(debt['down'])} paid down since {debt['started']}, " if debt["down"] > 0 else ""
+            out.append(f"Debt plan ({debt['name']}): {progress}debt-free by {debt['date'] or 'not in 50 years'}; "
+                       f"{money(debt['owed'])} to go")
             out += [f"  This month: {money(p['amount'])} to {p['name']}" for p in debt["payments"]]
             out += [f"  Promo at risk: {money(p['left'])} of the {p['debt']} promo left when it ends {p['ends']}"
                     for p in debt["at_risk"]]
