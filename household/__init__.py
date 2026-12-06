@@ -2170,11 +2170,20 @@ def create_app(config=None):
                FROM project_item JOIN entry ON entry.id=project_item.entry JOIN account ON account.id=entry.account
                WHERE project_item.project=? ORDER BY entry.posted, entry.id""", (project_id,))]
 
+    def project_waiting(project_id):
+        """Receipts tagged with the project whose bank charge hasn't arrived yet. Reports count them until it does."""
+        return [dict(row) for row in sql(
+            """SELECT receipt.id, receipt.purchased, receipt.merchant, receipt.total, receipt.category
+               FROM receipt_project JOIN receipt ON receipt.id=receipt_project.receipt
+               WHERE receipt_project.project=? AND receipt.entry IS NULL AND receipt.total IS NOT NULL
+               ORDER BY receipt.purchased, receipt.id""", (project_id,))]
+
     def project_view(row):
         project = dict(row)
         lines = project_lines(project["id"])
         project["lines"] = lines
-        project["spent"] = -sum(l["amount"] for l in lines)
+        project["waiting"] = project_waiting(project["id"])
+        project["spent"] = -sum(l["amount"] for l in lines) + sum(r["total"] for r in project["waiting"])
         project["asset_row"] = sql("SELECT * FROM account WHERE id=?", (project["asset"],)).fetchone() if project["asset"] else None
         advice = sql("""SELECT * FROM project_advice WHERE project=? AND status IN ('review','accepted')
                         ORDER BY requested DESC LIMIT 1""", (project["id"],)).fetchone()
@@ -2219,7 +2228,8 @@ def create_app(config=None):
                                ASSET_KINDS))
         return show("projects.html", projects=rows, kinds=PROJECT_KINDS, statuses=PROJECT_STATUS, assets=assets_list,
                     open_budget=sum(p["budget"] or 0 for p in rows if p["status"] in ("planned", "active")),
-                    spent_year=sum(-l["amount"] for p in rows for l in p["lines"] if l["posted"][:4] == year),
+                    spent_year=sum(-l["amount"] for p in rows for l in p["lines"] if l["posted"][:4] == year)
+                    + sum(r["total"] for p in rows for r in p["waiting"] if (r["purchased"] or "")[:4] == year),
                     value_added=sum(p["value_added"] or 0 for p in rows if p["value_applied"]))
 
     @app.get("/projects/<project_id>")
@@ -2337,6 +2347,7 @@ def create_app(config=None):
             elif action == "delete":
                 sql("DELETE FROM project_item WHERE project=?", (project_id,))
                 sql("DELETE FROM project_advice WHERE project=?", (project_id,))
+                sql("DELETE FROM receipt_project WHERE project=?", (project_id,))
                 sql("DELETE FROM project WHERE id=?", (project_id,))
                 audit("Project deleted", project["name"])
                 flash("Project deleted. Its purchases stay in your accounts.", "success")
@@ -2490,8 +2501,38 @@ def create_app(config=None):
             linked += 1
         return linked
 
+    def carry_project(receipt_id, entry_id):
+        """A project chosen on the receipt moves to its bank transaction once they're linked."""
+        row = sql("SELECT project FROM receipt_project WHERE receipt=?", (receipt_id,)).fetchone()
+        if row:
+            if not sql("SELECT entry FROM project_item WHERE entry=?", (entry_id,)).fetchone():
+                sql("INSERT INTO project_item VALUES (?, ?)", (entry_id, row["project"]))
+            sql("DELETE FROM receipt_project WHERE receipt=?", (receipt_id,))
+
+    def receipt_project_id(receipt):
+        if receipt["entry"]:
+            row = sql("SELECT project FROM project_item WHERE entry=?", (receipt["entry"],)).fetchone()
+        else:
+            row = sql("SELECT project FROM receipt_project WHERE receipt=?", (receipt["id"],)).fetchone()
+        return row["project"] if row else None
+
+    def tag_receipt_project(receipt, project_id):
+        """Tag the receipt (or its transaction, once linked) with a project; an empty choice removes the tag."""
+        if receipt["entry"]:
+            if project_id:
+                sql("""INSERT INTO project_item VALUES (?, ?) ON CONFLICT (entry)
+                       DO UPDATE SET project=excluded.project""", (receipt["entry"], project_id))
+            else:
+                sql("DELETE FROM project_item WHERE entry=?", (receipt["entry"],))
+        elif project_id:
+            sql("""INSERT INTO receipt_project VALUES (?, ?) ON CONFLICT (receipt)
+                   DO UPDATE SET project=excluded.project""", (receipt["id"], project_id))
+        else:
+            sql("DELETE FROM receipt_project WHERE receipt=?", (receipt["id"],))
+
     def link_receipt(receipt, entry):
         sql("UPDATE receipt SET entry=? WHERE id=?", (entry["id"], receipt["id"]))
+        carry_project(receipt["id"], entry["id"])
         if receipt["category"] != "Uncategorized":
             sql("UPDATE entry SET category=? WHERE id=?", (receipt["category"], entry["id"]))
 
@@ -2557,6 +2598,12 @@ def create_app(config=None):
                         session["last_trip"] = trip
                     elif "report" in request.form:
                         session.pop("last_trip", None)
+                    chosen = request.form.get("project")
+                    if chosen and any(p["id"] == chosen and p["status"] != "done" for p in project_choices()):
+                        tag_receipt_project(dict(id=receipt_id, entry=None), chosen)
+                        session["last_project"] = chosen
+                    elif "project" in request.form:
+                        session.pop("last_project", None)
                     matched = match_receipts()
                     db().commit()
                     created.append(receipt_id)
@@ -2598,6 +2645,8 @@ def create_app(config=None):
     @app.get("/receipts/capture")
     def receipt_capture():
         return show("capture.html", engine=engine_name(), trips=open_trips(), benefits_open=open_benefits(),
+                    projects_open=[p for p in project_choices() if p["status"] != "done"],
+                    project_choice=request.args.get("project") or session.get("last_project"),
                     benefit_choice=request.args.get("benefit") or session.get("last_benefit"),
                     trip=request.args.get("report") or session.get("last_trip"))
 
@@ -2635,7 +2684,22 @@ def create_app(config=None):
                                        OR (benefit_item.kind='entry' AND benefit_item.ref=?)""",
                                     (receipt_id, receipt["entry"] or "")).fetchone(),
                     linked=linked, candidates=candidates, accounts=accounts,
+                    project_list=project_choices(), project_tag=receipt_project_id(receipt),
                     categories=[c for c in CATEGORIES if c != "Transfer"])
+
+    @app.post("/receipts/<receipt_id>/project")
+    def receipt_project(receipt_id):
+        receipt = get_receipt(receipt_id)
+
+        def save():
+            chosen = request.form.get("project", "")
+            project = get_project(chosen) if chosen else None
+            tag_receipt_project(receipt, chosen or None)
+            audit("Project updated", f"{project['name'] if project else 'Removed'} · receipt {receipt['merchant'][:60]}",
+                  None)
+            flash(f"Added to {project['name']}." if project else "Removed from the project.", "success")
+
+        return mutation(save, "receipt_page", receipt_id=receipt_id)
 
     @app.get("/receipts/<receipt_id>/file")
     def receipt_file(receipt_id):
@@ -2715,6 +2779,7 @@ def create_app(config=None):
                 (entry_id, account["id"], receipt["purchased"], receipt["merchant"] or "Receipt",
                  -receipt["total"], receipt["category"]))
             sql("UPDATE receipt SET entry=?, status='confirmed' WHERE id=?", (entry_id, receipt_id))
+            carry_project(receipt_id, entry_id)
             audit("Receipt recorded", receipt["merchant"], account["id"])
             flash(f"Recorded in {account['name']}.", "success")
 
@@ -2745,6 +2810,7 @@ def create_app(config=None):
     def delete_receipt(receipt_id):
         receipt = get_receipt(receipt_id)
         sql("DELETE FROM receipt_file WHERE receipt=?", (receipt_id,))
+        sql("DELETE FROM receipt_project WHERE receipt=?", (receipt_id,))
         sql("DELETE FROM receipt WHERE id=?", (receipt_id,))
         audit("Receipt deleted", receipt["merchant"] or receipt["filename"])
         db().commit()

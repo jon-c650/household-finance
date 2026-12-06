@@ -588,3 +588,9 @@ CREATE TABLE IF NOT EXISTS household_setting (
     name TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+-- A receipt tagged with a project before its bank charge arrives. When they match, the tag moves to the
+-- transaction (project_item) and this row goes away.
+CREATE TABLE IF NOT EXISTS receipt_project (
+    receipt TEXT PRIMARY KEY REFERENCES receipt(id) ON DELETE CASCADE,
+    project TEXT NOT NULL REFERENCES project(id) ON DELETE CASCADE
+);

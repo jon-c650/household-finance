@@ -9,7 +9,7 @@
   {% if project.notes %}<p class="muted">{{ project.notes }}</p>{% endif %}</div></div>
 <div class="metrics">
   <section class="tile"><span class="tile-icon violet">{{ icon('target') }}</span><h2>Budget</h2><p class="figure">{{ project.budget|money if project.budget else '—' }}</p><small>{% if project.budget %}{{ (project.budget - project.spent)|money }} left{% else %}Set one under Edit{% endif %}</small></section>
-  <section class="tile featured"><span class="tile-icon">{{ icon('up') }}</span><h2>Spent so far</h2><p class="figure">{{ project.spent|money }}</p><small>{{ project.lines|length }} transaction{{ 's' if project.lines|length != 1 }}{% if project.lines %} · {{ project.lines[0].posted }} to {{ project.lines[-1].posted }}{% endif %}</small></section>
+  <section class="tile featured"><span class="tile-icon">{{ icon('up') }}</span><h2>Spent so far</h2><p class="figure">{{ project.spent|money }}</p><small>{{ project.lines|length }} transaction{{ 's' if project.lines|length != 1 }}{% if project.waiting %} + {{ project.waiting|length }} receipt{{ 's' if project.waiting|length != 1 }}{% endif %}{% if project.lines %} · {{ project.lines[0].posted }} to {{ project.lines[-1].posted }}{% endif %}</small></section>
   <section class="tile"><span class="tile-icon good">{{ icon('house') }}</span><h2>{{ 'Value added' if project.value_applied else 'Expected value added' }}</h2><p class="figure">{{ project.value_added|money if project.value_added else '—' }}</p>
     <small>{% if project.value_added and project.spent %}{{ '%.0f'|format(project.value_added * 100 / project.spent) }}% of what it cost{% elif project.kind != 'improvement' %}Repairs mostly protect value{% else %}Check below{% endif %}</small></section>
 </div>
@@ -54,7 +54,15 @@
     <div class="inline"><strong class="amount">{{ l.amount|money }}</strong>
       <form method="post" action="{{ url_for('project_action', project_id=project.id, action='remove') }}">{{ csrf() }}<input type="hidden" name="entry" value="{{ l.id }}"><button class="quiet small-button" title="Remove from this project">Remove</button></form></div>
   </div>
-  {% else %}<p class="muted">No purchases linked yet. Tick them below.</p>{% endfor %}
+  {% else %}{% if not project.waiting %}<p class="muted">No purchases linked yet. Tick them below, or choose this project on a receipt.</p>{% endif %}{% endfor %}
+  {% for r in project.waiting %}
+  <div class="transaction-row">
+    <span class="flow-mark outflow">{{ icon('up') }}</span>
+    <div class="transaction-description"><a href="{{ url_for('receipt_page', receipt_id=r.id) }}">{{ (r.merchant or 'Receipt')|truncate(70, true, '…') }}</a>
+      <small>{{ catlink(r.category) }} · Receipt, waiting for the bank charge · {{ r.purchased }}</small></div>
+    <strong class="amount">{{ (-r.total)|money }}</strong>
+  </div>
+  {% endfor %}
 </section>
 <section class="panel" id="find">
   <div class="section-head"><h2>Which purchases were for this project?</h2><small>{% if search %}{{ found }} match{{ 'es' if found != 1 }}, all dates{% if found > 200 %} · showing the latest 200{% endif %}{% else %}Last 12 months · home improvement and shopping first{% endif %}</small></div>

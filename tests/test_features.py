@@ -269,6 +269,35 @@ class FeatureTest(HouseholdCase):
         self.assertEqual(self.app_rows("SELECT detail FROM audit WHERE action='Admin time zone'"), [{"detail": "Eastern"}])
         self.post(self.alex, "/admin/time-zone", zone="America/Los_Angeles")
 
+    def test_receipt_project_counts_now_and_moves_to_the_bank_charge(self):
+        self.post(self.alex, "/projects", name="Move", kind="other", status="active")
+        project = self.app_rows("SELECT id FROM project")[0]["id"]
+        self.assertIn(b"Move</option>", self.get(self.alex, "/receipts/capture").data)
+        location = self.upload_receipt(dict(merchant="Hardware Barn", purchased=D(1), total=4218, category="Home improvement"))
+        receipt = location.rsplit("/", 1)[1]
+        self.assertIn(b"No project</option>", self.get(self.alex, location).data)
+        self.assertEqual(self.post(self.alex, location + "/project", project=project).status_code, 302)
+        page = self.get(self.alex, location).data.decode()
+        self.assertIn(f'<option value="{project}" selected>Move', page)
+        self.assertIn("When the bank charge arrives", page)
+        page = self.get(self.alex, f"/projects/{project}").data.decode()
+        self.assertIn("$42.18", page)
+        self.assertIn("Receipt, waiting for the bank charge", page)
+        self.assertIn("0 transactions + 1 receipt", page)
+        account = self.account()
+        self.upload(self.alex, account + "/import", f"Date,Description,Amount\n{D(0)},HARDWARE BARN 12,-42.18\n".encode())
+        self.assertEqual(self.app_rows("SELECT project FROM receipt_project"), [])
+        tagged = self.app_rows("""SELECT project_item.project FROM project_item
+                                  JOIN receipt ON receipt.entry=project_item.entry WHERE receipt.id=?""", (receipt,))
+        self.assertEqual(tagged, [{"project": project}])
+        page = self.get(self.alex, f"/projects/{project}").data.decode()
+        self.assertIn("1 transaction ·", page)
+        self.assertNotIn("waiting for the bank charge", page)
+        self.assertEqual(page.count("$42.18"), 2)  # spent tile and the one line, not counted twice
+        self.assertIn(f'<option value="{project}" selected>Move', self.get(self.alex, location).data.decode())
+        self.post(self.alex, location + "/project", project="")
+        self.assertEqual(self.app_rows("SELECT * FROM project_item"), [])
+
     def test_receipt_counts_once_and_matches_import(self):
         location = self.upload_receipt(dict(merchant="Chevron", purchased=D(5), total=4810, category="Gas & fuel"))
         page = self.get(self.alex, location).data

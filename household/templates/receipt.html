@@ -69,6 +69,16 @@
     </section>
     {% endif %}
     <section class="panel">
+      <h2>Project</h2>
+      {% if project_list %}
+      <form class="inline wrap" method="post" action="{{ url_for('receipt_project', receipt_id=receipt.id) }}">{{ csrf() }}
+        <label class="sr-only" for="project">Project</label>
+        <select id="project" name="project"><option value="">No project</option>{% for p in project_list %}<option value="{{ p.id }}" {% if p.id == project_tag %}selected{% endif %}>{{ p.name }}{{ ' (done)' if p.status == 'done' }}</option>{% endfor %}</select>
+        <button>Save</button>{% if project_tag %} <a href="{{ url_for('project_page', project_id=project_tag) }}">Open project</a>{% endif %}</form>
+      {% if project_tag and not receipt.entry %}<p class="muted small-note">Counted in the project now. When the bank charge arrives and matches, the transaction is tagged too.</p>{% endif %}
+      {% else %}<p class="muted"><a href="{{ url_for('projects') }}">Start a project</a> to total what something cost, like a move or a remodel.</p>{% endif %}
+    </section>
+    <section class="panel">
       <h2>Work expense</h2>
       {% if trip %}<p>On the expense report <a href="{{ url_for('expense_report', report_id=trip.id) }}"><strong>{{ trip.name }}</strong></a>.</p>{% endif %}
       {% if trips %}

@@ -16,6 +16,7 @@
     <img class="preview" alt="" hidden>
     <label>Whose purchase?{{ owner(owners, g.user.slot) }}</label>
     {% if benefits_open %}<label>FSA / HRA<select name="benefit"><option value="">Not for FSA or HRA</option>{% for b in benefits_open %}<option value="{{ b.id }}" {% if b.id == benefit_choice %}selected{% endif %}>{{ b.name }}</option>{% endfor %}</select></label>{% endif %}
+    {% if projects_open %}<label>Project<select name="project"><option value="">No project</option>{% for p in projects_open %}<option value="{{ p.id }}" {% if p.id == project_choice %}selected{% endif %}>{{ p.name }}</option>{% endfor %}</select></label>{% endif %}
     {% if trips %}<label>Work trip<select name="report"><option value="">Not a work expense</option>{% for t in trips %}<option value="{{ t.id }}" {% if t.id == trip %}selected{% endif %}>{{ t.name }} ({{ t.starts }} to {{ t.ends }})</option>{% endfor %}</select></label>{% endif %}
     <button class="primary" type="submit">Upload and read</button>
     <p class="working muted" hidden role="status">Reading the receipt… this can take a few seconds.</p>
