@@ -240,6 +240,11 @@ def create_app(config=None):
                 # Nothing is saved. Usually the sign-in ran out while the page sat open (a phone app
                 # left on the receipt camera), so say that and come back here after signing in.
                 back = local_path(request.referrer)
+                app.logger.warning("Form check failed on %s: session token %s, form token %s, signed in %s, "
+                                   "%s bytes, fields %s, files %s, %s", request.path,
+                                   "present" if expected else "missing", "present" if candidate else "missing",
+                                   signed_in_now(), request.content_length, sorted(request.form.keys())[:10],
+                                   sorted(request.files.keys())[:5], request.user_agent.string[:120])
                 if request.endpoint not in auth_pages and not signed_in_now():
                     return signed_out()
                 flash("That page was out of date, so nothing was saved. Please try again.", "error")
