@@ -594,3 +594,9 @@ CREATE TABLE IF NOT EXISTS receipt_project (
     receipt TEXT PRIMARY KEY REFERENCES receipt(id) ON DELETE CASCADE,
     project TEXT NOT NULL REFERENCES project(id) ON DELETE CASCADE
 );
+-- The photo as taken, when the stored one (receipt_file) was cropped and cleaned up automatically.
+-- "Use the original photo" puts it back.
+CREATE TABLE IF NOT EXISTS receipt_original (
+    receipt TEXT PRIMARY KEY REFERENCES receipt(id) ON DELETE CASCADE,
+    content BYTEA NOT NULL
+);

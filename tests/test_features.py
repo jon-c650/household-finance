@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import pyotp
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from household import ai as ai_helpers
 from household import receipts as receipt_ocr
@@ -35,6 +35,20 @@ D = lambda days: (TODAY - timedelta(days=days)).isoformat()
 def jpeg():
     out = io.BytesIO()
     Image.new("RGB", (60, 90), "white").save(out, "JPEG")
+    return out.getvalue()
+
+
+def receipt_photo(angle=6, background=(60, 45, 35)):
+    """A phone-style photo: a tilted paper receipt on a dark table."""
+    paper = Image.new("RGB", (500, 1100), (246, 244, 238))
+    draw = ImageDraw.Draw(paper)
+    for i in range(30):
+        draw.text((30, 30 + i * 34), f"ITEM {i:02d} ............ {i * 1.37:6.2f}", fill=(25, 25, 25))
+    paper = paper.rotate(angle, expand=True, fillcolor=background)
+    photo = Image.new("RGB", (1000, 1500), background)
+    photo.paste(paper, ((1000 - paper.width) // 2, (1500 - paper.height) // 2))
+    out = io.BytesIO()
+    photo.save(out, "JPEG")
     return out.getvalue()
 
 
@@ -297,6 +311,30 @@ class FeatureTest(HouseholdCase):
         self.assertIn(f'<option value="{project}" selected>Move', self.get(self.alex, location).data.decode())
         self.post(self.alex, location + "/project", project="")
         self.assertEqual(self.app_rows("SELECT * FROM project_item"), [])
+
+    def test_receipt_photo_is_cropped_and_the_original_kept(self):
+        tidy = receipt_ocr.tidy(receipt_ocr.normalize(receipt_photo())[0])
+        width, height = Image.open(io.BytesIO(tidy)).size
+        self.assertTrue(480 < width < 600 and 1050 < height < 1200, (width, height))  # the paper, not the table
+        self.assertIsNone(receipt_ocr.tidy(jpeg()))  # nothing to find: kept as taken
+        result = dict(is_receipt=True, payment=None, items=[], text="", tax=None, merchant="Hardware", purchased=D(1),
+                      total=1000, category="Home improvement")
+        with mock.patch.object(receipt_ocr, "read_receipt", return_value=(result, "Claude", None)) as read:
+            response = self.alex.post("/receipts", base_url="https://localhost", data={
+                "csrf": self.csrf(), "owner": "1", "file": (io.BytesIO(receipt_photo()), "IMG_1.jpg")})
+        self.assertEqual(Image.open(io.BytesIO(read.call_args.args[0])).size, (width, height))  # OCR reads the clean one
+        location = response.location
+        page = self.get(self.alex, location).data
+        self.assertIn(b"Cropped and cleaned up automatically", page)
+        self.assertEqual(Image.open(io.BytesIO(self.get(self.alex, location + "/original").data)).size, (1000, 1500))
+        self.post(self.alex, location + "/photo", use="original")
+        self.assertEqual(Image.open(io.BytesIO(self.get(self.alex, location + "/file").data)).size, (1000, 1500))
+        self.assertEqual(self.get(self.alex, location + "/original").status_code, 404)
+        self.assertIn(b"Crop and clean up", self.get(self.alex, location).data)
+        self.post(self.alex, location + "/photo", use="tidy")
+        self.assertEqual(Image.open(io.BytesIO(self.get(self.alex, location + "/file").data)).size, (width, height))
+        self.post(self.alex, location + "/delete")
+        self.assertEqual(self.app_rows("SELECT receipt FROM receipt_original"), [])
 
     def test_receipt_counts_once_and_matches_import(self):
         location = self.upload_receipt(dict(merchant="Chevron", purchased=D(5), total=4810, category="Gas & fuel"))

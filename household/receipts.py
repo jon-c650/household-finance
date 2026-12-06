@@ -107,6 +107,97 @@ def normalize(payload):
         raise ValueError("That image could not be read. Try taking the photo again.") from exc
 
 
+def tidy(payload):
+    """Crop a receipt photo to the paper, straighten it and even out the lighting, like a scanner app.
+
+    Returns new JPEG bytes, or None when the paper can't be found confidently (the photo is then kept as
+    it is). Works on the normalized JPEG from normalize()."""
+    try:
+        import cv2
+        import numpy as np
+
+        image = cv2.imdecode(np.frombuffer(payload, np.uint8), cv2.IMREAD_COLOR)
+        if image is None:
+            return None
+        height, width = image.shape[:2]
+        scale = min(1.0, 900 / max(height, width))
+        small = cv2.resize(image, (round(width * scale), round(height * scale)), interpolation=cv2.INTER_AREA)
+        gray = cv2.GaussianBlur(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), (5, 5), 0)
+        frame = gray.shape[0] * gray.shape[1]
+        quad = paper_corners(gray, frame, cv2, np)
+        if quad is None:
+            return None
+        corners = order_corners(quad.reshape(4, 2).astype("float32") / scale, np)
+        top_left, top_right, bottom_right, bottom_left = corners
+        out_w = int(max(np.linalg.norm(top_right - top_left), np.linalg.norm(bottom_right - bottom_left)))
+        out_h = int(max(np.linalg.norm(bottom_left - top_left), np.linalg.norm(bottom_right - top_right)))
+        if out_w < 200 or out_h < 200:
+            return None
+        target = np.array([[0, 0], [out_w - 1, 0], [out_w - 1, out_h - 1], [0, out_h - 1]], dtype="float32")
+        flat = cv2.warpPerspective(image, cv2.getPerspectiveTransform(corners, target), (out_w, out_h))
+        trim_x, trim_y = max(2, out_w // 100), max(2, out_h // 100)  # drop the sliver of table at the edges
+        return clean_up(flat[trim_y:out_h - trim_y, trim_x:out_w - trim_x], cv2, np)
+    except Exception:  # never lose an upload over the tidy-up
+        return None
+
+
+def paper_corners(gray, frame, cv2, np):
+    """Four corners of the receipt in the small image, or None if it fills the frame or can't be found."""
+    edges = cv2.dilate(cv2.Canny(gray, 40, 140), np.ones((5, 5), np.uint8), iterations=2)
+    contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    for contour in sorted(contours, key=cv2.contourArea, reverse=True)[:5]:
+        approx = cv2.approxPolyDP(contour, 0.02 * cv2.arcLength(contour, True), True)
+        area = cv2.contourArea(approx)
+        if len(approx) == 4 and cv2.isContourConvex(approx) and 0.12 * frame < area < 0.92 * frame:
+            return approx
+    # No clean outline (a crumpled or curled receipt): take the largest patch of bright paper instead.
+    _, mask = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    # Opening first drops thin bright streaks (wood grain, glare) that would otherwise join the paper.
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((25, 25), np.uint8))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    # Every sizeable piece counts: a full-width barcode or fold can split one receipt into several.
+    pieces = [c for c in contours if cv2.contourArea(c) > 0.02 * frame]
+    if not pieces:
+        return None
+    box = cv2.boxPoints(cv2.minAreaRect(np.vstack(pieces)))
+    paper_area = sum(cv2.contourArea(c) for c in pieces)
+    if not 0.12 * frame < cv2.contourArea(box) < 0.92 * frame:
+        return None
+    # The box must be mostly paper, or the "paper" is really a bright background.
+    if paper_area < 0.7 * cv2.contourArea(box):
+        return None
+    # And the paper must stand out from what's around it, not just be the sunnier half of one sheet.
+    inside = np.zeros(gray.shape, np.uint8)
+    cv2.drawContours(inside, [box.astype("int32")], -1, 255, -1)
+    if cv2.mean(gray, mask=inside)[0] - cv2.mean(gray, mask=255 - inside)[0] < 60:
+        return None
+    return box.astype("int32")
+
+
+def order_corners(points, np):
+    """Top-left, top-right, bottom-right, bottom-left."""
+    total, diff = points.sum(axis=1), np.diff(points, axis=1).ravel()
+    return np.array([points[np.argmin(total)], points[np.argmin(diff)],
+                     points[np.argmax(total)], points[np.argmax(diff)]], dtype="float32")
+
+
+def clean_up(image, cv2, np):
+    """Grayscale with shadows flattened and the paper pushed to white; the text stays smooth for OCR."""
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    # The paper's lighting without the text: close over the dark strokes, then blur. Dividing by it
+    # flattens shadows and gradients.
+    stroke = max(15, (min(gray.shape) // 40) | 1)
+    background = cv2.morphologyEx(gray, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (stroke, stroke)))
+    background = cv2.GaussianBlur(background, (0, 0), stroke)
+    flat = cv2.divide(gray, np.maximum(background, 1), scale=255)
+    low = np.percentile(flat, 0.5)
+    if low < 200:  # stretch so the darkest ink is near black and the paper is white
+        flat = np.clip((flat.astype("float32") - low) * 255 / (250 - low), 0, 255).astype("uint8")
+    ok, encoded = cv2.imencode(".jpg", flat, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    return encoded.tobytes() if ok else None
+
+
 # --- Claude ----------------------------------------------------------------------
 RECEIPT_SCHEMA = {
     "type": "object",

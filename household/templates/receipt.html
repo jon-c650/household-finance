@@ -14,6 +14,11 @@
     <p><a href="{{ url_for('receipt_file', receipt_id=receipt.id) }}">Download the PDF receipt</a></p>
     {% else %}
     <a href="{{ url_for('receipt_file', receipt_id=receipt.id) }}"><img src="{{ url_for('receipt_file', receipt_id=receipt.id) }}" alt="Photo of the receipt from {{ receipt.merchant or 'unknown merchant' }}"></a>
+    <form class="photo-choice" method="post" action="{{ url_for('receipt_photo', receipt_id=receipt.id) }}">{{ csrf() }}
+      {% if has_original %}<small class="muted">Cropped and cleaned up automatically · <a href="{{ url_for('receipt_original_file', receipt_id=receipt.id) }}">See the original</a></small>
+      <button class="quiet small-button" name="use" value="original">Use the original photo</button>
+      {% elif receipt.mime == 'image/jpeg' %}<button class="quiet small-button" name="use" value="tidy">Crop and clean up</button>{% endif %}
+    </form>
     {% endif %}
   </section>
   <div class="stack">

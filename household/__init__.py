@@ -2548,6 +2548,11 @@ def create_app(config=None):
         if not payload:
             raise ValueError("Choose a receipt photo or PDF.")
         content, mime = receipt_ocr.normalize(payload)
+        original = None
+        if mime == "image/jpeg":  # crop to the paper and even out the light, like a scanner app
+            tidied = receipt_ocr.tidy(content)
+            if tidied:
+                original, content = content, tidied
         fields, engine, error = receipt_ocr.read_receipt(content, mime, household_rules(), engines=ai_engines())
         receipt_id = uuid4().hex
         confident = bool(fields.get("total") and fields.get("purchased") and fields.get("is_receipt", True))
@@ -2561,6 +2566,8 @@ def create_app(config=None):
              json.dumps(fields.get("items") or []), fields.get("text") or "", engine,
              "confirmed" if confident else "review"))
         sql("INSERT INTO receipt_file VALUES (?, ?)", (receipt_id, content))
+        if original:
+            sql("INSERT INTO receipt_original VALUES (?, ?)", (receipt_id, original))
         audit("Receipt uploaded", f"{engine} · {fields.get('merchant') or filename}")
         return receipt_id, fields, error, confident
 
@@ -2685,7 +2692,43 @@ def create_app(config=None):
                                     (receipt_id, receipt["entry"] or "")).fetchone(),
                     linked=linked, candidates=candidates, accounts=accounts,
                     project_list=project_choices(), project_tag=receipt_project_id(receipt),
+                    has_original=bool(sql("SELECT receipt FROM receipt_original WHERE receipt=?", (receipt_id,)).fetchone()),
                     categories=[c for c in CATEGORIES if c != "Transfer"])
+
+    @app.get("/receipts/<receipt_id>/original")
+    def receipt_original_file(receipt_id):
+        get_receipt(receipt_id)
+        row = sql("SELECT content FROM receipt_original WHERE receipt=?", (receipt_id,)).fetchone() or abort(404)
+        return send_file(io.BytesIO(bytes(row["content"])), mimetype="image/jpeg", download_name="original.jpg")
+
+    @app.post("/receipts/<receipt_id>/photo")
+    def receipt_photo(receipt_id):
+        """Switch between the cleaned-up photo and the one as taken."""
+        receipt = get_receipt(receipt_id)
+
+        def save():
+            current = sql("SELECT content FROM receipt_file WHERE receipt=?", (receipt_id,)).fetchone()
+            original = sql("SELECT content FROM receipt_original WHERE receipt=?", (receipt_id,)).fetchone()
+            if request.form.get("use") == "original":
+                if not original:
+                    raise ValueError("This receipt has only the photo as taken.")
+                sql("UPDATE receipt_file SET content=? WHERE receipt=?", (original["content"], receipt_id))
+                sql("DELETE FROM receipt_original WHERE receipt=?", (receipt_id,))
+                audit("Receipt photo", f"Original photo · {receipt['merchant'] or receipt['filename']}")
+                flash("Now showing the photo as you took it.", "success")
+                return
+            if original or not current or receipt["mime"] != "image/jpeg":
+                raise ValueError("This photo can't be cleaned up.")
+            tidied = receipt_ocr.tidy(bytes(current["content"]))
+            if not tidied:
+                raise ValueError("Couldn't find the edges of the receipt, so the photo was kept as it is. "
+                                 "A darker background behind the receipt helps.")
+            sql("INSERT INTO receipt_original VALUES (?, ?)", (receipt_id, current["content"]))
+            sql("UPDATE receipt_file SET content=? WHERE receipt=?", (tidied, receipt_id))
+            audit("Receipt photo", f"Cleaned up · {receipt['merchant'] or receipt['filename']}")
+            flash("Photo cropped and cleaned up. The original is kept.", "success")
+
+        return mutation(save, "receipt_page", receipt_id=receipt_id)
 
     @app.post("/receipts/<receipt_id>/project")
     def receipt_project(receipt_id):
@@ -2811,6 +2854,7 @@ def create_app(config=None):
         receipt = get_receipt(receipt_id)
         sql("DELETE FROM receipt_file WHERE receipt=?", (receipt_id,))
         sql("DELETE FROM receipt_project WHERE receipt=?", (receipt_id,))
+        sql("DELETE FROM receipt_original WHERE receipt=?", (receipt_id,))
         sql("DELETE FROM receipt WHERE id=?", (receipt_id,))
         audit("Receipt deleted", receipt["merchant"] or receipt["filename"])
         db().commit()
