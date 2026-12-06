@@ -213,6 +213,46 @@ class FeatureTest(HouseholdCase):
         with self.alex.session_transaction(base_url="https://localhost") as state:
             return state["csrf"]
 
+    def test_photo_after_sign_in_ran_out_goes_to_sign_in_and_back(self):
+        capture = "https://localhost/receipts/capture"
+        self.assertIn(b'name="session-ends"', self.get(self.alex, "/receipts/capture").data)
+        with self.alex.session_transaction(base_url="https://localhost") as state:
+            state["verified_at"] -= 9 * 3600  # the phone app sat on this page past the sign-in
+        response = self.alex.post("/receipts", base_url="https://localhost", headers={"Referer": capture}, data={
+            "csrf": self.csrf(), "owner": "1", "file": (io.BytesIO(jpeg()), "gas.jpg")})
+        self.assertEqual(response.location, "/login")
+        page = self.get(self.alex, "/login").data
+        self.assertIn(b"You were signed out, so that wasn&#39;t saved", page)
+        self.assertNotIn(b'name="session-ends"', page)
+        self.assertEqual(self.app_rows("SELECT id FROM receipt"), [])
+        response = self.post(self.alex, "/login", username="alex", password="long-test-passphrase")
+        self.assertEqual(response.location, "/mfa")
+        self.get(self.alex, "/mfa")
+        response = self.post(self.alex, "/mfa", code=pyotp.TOTP(self.seeds["alex"]).at(int(time.time()) + 30))
+        self.assertEqual(response.location, "/receipts/capture")
+
+    def test_cookie_gone_or_stale_page_is_not_a_bare_400(self):
+        fresh = self.app.test_client()
+        response = fresh.post("/receipts", base_url="https://localhost",
+                              headers={"Referer": "https://localhost/capture"}, data={"owner": "1"})
+        self.assertEqual(response.location, "/login")
+        response = self.alex.post("/budgets", base_url="https://localhost",
+                                  headers={"Referer": "https://localhost/budgets"}, data={"csrf": "old-token"})
+        self.assertEqual(response.location, "/budgets")
+        self.assertIn(b"That page was out of date", self.get(self.alex, "/budgets").data)
+        response = self.alex.post("/budgets", base_url="https://localhost",
+                                  headers={"Referer": "https://evil.example/x"}, data={"csrf": "old-token"})
+        self.assertEqual(response.location, "/")
+
+    def test_signed_out_page_returns_after_sign_in(self):
+        self.alex.post("/logout", base_url="https://localhost", data={"csrf": self.csrf()})
+        self.assertEqual(self.get(self.alex, "/budgets?view=1").location, "/login")
+        self.get(self.alex, "/login")
+        self.post(self.alex, "/login", username="alex", password="long-test-passphrase")
+        self.get(self.alex, "/mfa")
+        response = self.post(self.alex, "/mfa", code=pyotp.TOTP(self.seeds["alex"]).at(int(time.time()) + 30))
+        self.assertEqual(response.location, "/budgets?view=1")
+
     def test_receipt_counts_once_and_matches_import(self):
         location = self.upload_receipt(dict(merchant="Chevron", purchased=D(5), total=4810, category="Gas & fuel"))
         page = self.get(self.alex, location).data

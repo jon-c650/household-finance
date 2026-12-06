@@ -130,7 +130,7 @@ class HouseholdCase(unittest.TestCase):
 class HouseholdTest(HouseholdCase):
     def test_access_scope_and_revocation(self):
         self.assertEqual(self.get(self.alex, "/").location, "/login")
-        self.assertEqual(self.alex.post("/logout", base_url="https://localhost").status_code, 400)
+        self.assertEqual(self.alex.post("/logout", base_url="https://localhost").location, "/login")
         self.assertEqual(self.alex.get("/", base_url="https://invalid.example").status_code, 400)
         self.assertEqual(self.get(self.alex, "/health").status_code, 200)
         otp = self.enroll(self.alex, "alex")

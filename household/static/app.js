@@ -87,8 +87,22 @@
   });
 
   // Snap-receipt page: show a preview and upload as soon as a photo is taken.
+  // A page left open (the phone app keeps the last screen) can outlive the sign-in. Reload it when it
+  // comes back into view, so the sign-in page shows now instead of after a photo is taken and lost.
+  var sessionEnds = document.querySelector("meta[name=session-ends]");
+  function signedOut() {
+    return sessionEnds && Date.now() / 1000 > Number(sessionEnds.content) - 60;
+  }
+  function reloadIfSignedOut() {
+    if (signedOut()) { window.location.reload(); return true; }
+    return false;
+  }
+  document.addEventListener("visibilitychange", function () { if (!document.hidden) reloadIfSignedOut(); });
+  window.addEventListener("pageshow", reloadIfSignedOut);
+
   document.querySelectorAll("form[data-autosubmit]").forEach(function (form) {
     var input = form.querySelector("input[type=file]");
+    input.addEventListener("click", function (event) { if (reloadIfSignedOut()) event.preventDefault(); });
     var preview = form.querySelector(".preview");
     var working = form.querySelector(".working");
     input.addEventListener("change", function () {

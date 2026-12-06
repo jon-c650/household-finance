@@ -21,7 +21,7 @@ import pyotp
 import webauthn
 import qrcode
 from cryptography.fernet import Fernet
-from flask import (Flask, abort, flash, g, redirect, render_template, request,
+from flask import (Flask, abort, flash, g, has_request_context, redirect, render_template, request,
                    send_file, session, url_for)
 from psycopg.rows import dict_row
 from qrcode.image.svg import SvgPathImage
@@ -45,6 +45,9 @@ from .finance import (ASSET_KINDS, CATEGORIES, DEBTS, ESSENTIAL, INSTITUTIONS, K
                       home_office, tax_deductible)
 
 
+SESSION_SECONDS = 8 * 3600  # a sign-in lasts this long, then the passkey or code is asked for again
+
+
 def create_app(config=None):
     app = Flask(__name__)
     app.config.update(
@@ -57,7 +60,7 @@ def create_app(config=None):
         SESSION_COOKIE_SECURE=True,
         SESSION_COOKIE_HTTPONLY=True,
         SESSION_COOKIE_SAMESITE="Strict",
-        PERMANENT_SESSION_LIFETIME=timedelta(hours=8),
+        PERMANENT_SESSION_LIFETIME=timedelta(seconds=SESSION_SECONDS),
         SESSION_REFRESH_EACH_REQUEST=False,
         MAX_CONTENT_LENGTH=receipt_ocr.MAX_RECEIPT + 65536,
         # Werkzeug also applies this to its read buffer while a file streams in, so it must be well above
@@ -195,6 +198,25 @@ def create_app(config=None):
         same_site = urllib.parse.urlsplit(back).netloc == request.host
         return redirect(back if same_site else url_for("dashboard"))
 
+    def local_path(url):
+        """The path and query of a same-site URL, or None, so a redirect can never leave the site."""
+        parts = urllib.parse.urlsplit(url or "")
+        if parts.netloc != request.host or not parts.path.startswith("/") or parts.path.startswith("//"):
+            return None
+        return parts.path + ("?" + parts.query if parts.query else "")
+
+    def signed_in_now():
+        return bool(session.get("uid") and session.get("verified")
+                    and time.time() - session.get("verified_at", 0) <= SESSION_SECONDS)
+
+    def to_login(back=None, message=None):
+        session.clear()
+        if back and back.startswith("/") and not back.startswith("//"):
+            session["after_login"] = back[:500]
+        if message:
+            flash(message, "error")
+        return redirect(url_for("login"))
+
     @app.before_request
     def guard():
         if request.endpoint in {None, "static", "health", "manifest", "service_worker"}:
@@ -203,25 +225,39 @@ def create_app(config=None):
             request.max_content_length = statement_pdf.MAX_STATEMENT + 65536
         if request.endpoint == "admin_backup_restore" and session.get("admin_until", 0) > time.time():
             request.max_content_length = RESTORE_MAX  # only for an unlocked admin session
+        auth_pages = {"login", "mfa", "mfa_qr", "logout"}
+
+        def signed_out():
+            if request.method == "POST":  # say so, since what was sent (maybe a receipt photo) was not saved
+                return to_login(local_path(request.referrer), "You were signed out, so that wasn't saved. "
+                                "Sign in and try again.")
+            return to_login(request.full_path.rstrip("?") if request.endpoint not in auth_pages else None)
+
         if request.method == "POST":
             expected = session.get("csrf", "")
             candidate = request.form.get("csrf", "")
             if not expected or not candidate.isascii() or not hmac.compare_digest(expected, candidate):
-                abort(400, "The form expired. Reload and try again.")
+                # Nothing is saved. Usually the sign-in ran out while the page sat open (a phone app
+                # left on the receipt camera), so say that and come back here after signing in.
+                back = local_path(request.referrer)
+                if request.endpoint not in auth_pages and not signed_in_now():
+                    return signed_out()
+                flash("That page was out of date, so nothing was saved. Please try again.", "error")
+                return redirect(back or url_for("login" if request.endpoint in auth_pages else "dashboard"))
         session.setdefault("csrf", secrets.token_urlsafe(32))
         g.user = None
         if "uid" in session:
             g.user = sql("SELECT * FROM app_user WHERE id=?", (session["uid"],)).fetchone()
             if (not g.user or not g.user["active"] or g.user["version"] != session.get("version")
-                    or (session.get("verified") and time.time() - session.get("verified_at", 0) > 8 * 3600)):
-                session.clear()
-                return redirect(url_for("login"))
+                    or (session.get("verified") and time.time() - session.get("verified_at", 0) > SESSION_SECONDS)):
+                return signed_out()
         elif "slot" in session:  # a session from before user management: sign in again
-            session.clear()
-            return redirect(url_for("login"))
-        if request.endpoint not in {"login", "mfa", "mfa_qr", "logout"} and (
+            return signed_out()
+        if request.endpoint not in auth_pages and (
                 not g.user or not session.get("verified") or not g.user["secret"]):
-            return redirect(url_for("mfa" if g.user else "login"))
+            if g.user:
+                return redirect(url_for("mfa"))
+            return signed_out()
         if g.user and session.get("verified"):
             open_to_all = {"my_account", "logout", "mfa", "mfa_qr", "login"}
             if g.user["must_change"] and request.endpoint not in open_to_all:
@@ -273,8 +309,11 @@ def create_app(config=None):
             user = sql("SELECT * FROM app_user WHERE username=?", (username,)).fetchone()
             if (len(password) <= 256 and check_password_hash(user["password"] if user else dummy_hash, password)
                     and user and user["active"]):
+                after = session.get("after_login")
                 session.clear()
                 session.update(uid=user["id"], version=user["version"], started=int(time.time()))
+                if after:
+                    session["after_login"] = after
                 session.permanent = True
                 return redirect(url_for("mfa"))
             flash("Username or password did not match.", "error")
@@ -380,7 +419,7 @@ def create_app(config=None):
         session["verified"] = True
         session["verified_at"] = int(time.time())
         session["csrf"] = secrets.token_urlsafe(32)
-        return redirect(url_for("dashboard"))
+        return redirect(session.pop("after_login", None) or url_for("dashboard"))
 
     @app.route("/mfa", methods=["GET", "POST"])
     def mfa():
@@ -6752,6 +6791,9 @@ def create_app(config=None):
         if getattr(g, "user", None) and session.get("verified") and request.endpoint not in {"static", "receipt_file"}:
             review = sql("SELECT COUNT(*) AS n FROM receipt WHERE status='review'").fetchone()["n"]
             attention = attention_count(inbox_items(full=False))
-        return dict(kinds=KINDS, institutions=INSTITUTIONS, review_count=review, attention_count=attention)
+        signed_in = has_request_context() and session.get("verified")
+        ends = session.get("verified_at", 0) + SESSION_SECONDS if signed_in else None
+        return dict(kinds=KINDS, institutions=INSTITUTIONS, review_count=review, attention_count=attention,
+                    session_ends=ends)
 
     return app
