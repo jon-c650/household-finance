@@ -35,7 +35,7 @@
     <p class="muted">Sign in with Face ID, Touch ID or your device PIN instead of typing a six-digit code. Add one on each phone or computer you use; with iCloud Keychain or Google Password Manager, one passkey follows you to your other devices. Keep your authenticator app as the backup.</p>
     {% if passkeys %}
     <ul class="passkey-list">{% for k in passkeys %}<li>
-      <span><strong>{{ k.name }}</strong><small class="muted">Added {{ k.created[:10] }}{% if k.last_used %} · last used {{ k.last_used[:10] }}{% else %} · not used yet{% endif %}</small></span>
+      <span><strong>{{ k.name }}</strong><small class="muted">Added {{ k.created|day }}{% if k.last_used %} · last used {{ k.last_used|day }}{% else %} · not used yet{% endif %}</small></span>
       <form method="post" data-confirm="Remove the passkey “{{ k.name }}”? You can still sign in with your authenticator code.">{{ csrf() }}<input type="hidden" name="action" value="passkey-remove"><input type="hidden" name="passkey" value="{{ k.id }}"><button class="quiet">Remove</button></form>
     </li>{% endfor %}</ul>
     {% endif %}

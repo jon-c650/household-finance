@@ -193,7 +193,7 @@
 </section>
 <section class="panel">
   <h2>Account activity</h2>
-  {% for log in logs %}<div class="list-row"><div><strong>{{ log.action }}</strong><small>{{ log.detail }}</small></div><small>{{ log.happened[:10] }} · {{ log.actor }}</small></div>
+  {% for log in logs %}<div class="list-row"><div><strong>{{ log.action }}</strong><small>{{ log.detail }}</small></div><small>{{ log.happened|day }} · {{ log.actor }}</small></div>
   {% else %}<p class="muted">No activity yet.</p>{% endfor %}
 </section>
 {% endblock %}

@@ -18,7 +18,7 @@
 {% for connection, links in connections %}
 <section class="panel">
   <div class="section-head"><div><h2>{{ connection.provider }} · {{ connection.label }}</h2>
-    <small>{% if connection.last_sync %}Last synced {{ connection.last_sync[:16]|replace('T', ' ') }} UTC · {{ connection.last_status }}{% else %}Not synced yet{% endif %}</small></div>
+    <small>{% if connection.last_sync %}Last synced {{ connection.last_sync|when }} UTC · {{ connection.last_status }}{% else %}Not synced yet{% endif %}</small></div>
     <form method="post" action="{{ url_for('sync_now', connection_id=connection.id) }}">{{ csrf() }}<button class="primary" data-busy="Syncing…">Sync now</button></form>
   </div>
   <form class="backfill" method="post" action="{{ url_for('backfill_now', connection_id=connection.id) }}" data-confirm="Pull the oldest history your bank shares and move each account's start date back? Today's balances stay the same.">{{ csrf() }}

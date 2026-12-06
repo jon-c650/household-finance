@@ -583,3 +583,8 @@ CREATE TABLE IF NOT EXISTS entry_original (
     updated TEXT NOT NULL,
     updated_by TEXT NOT NULL
 );
+-- Household-wide settings, one row each. time_zone: the zone for "today" and every time shown.
+CREATE TABLE IF NOT EXISTS household_setting (
+    name TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);

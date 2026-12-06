@@ -21,7 +21,7 @@
     <span class="avatar user-avatar" aria-hidden="true">{{ u.name[:1] }}</span>
     <div class="who-what">
       <strong>{{ u.name }}{% if u.id == g.user.id %} <small class="inline-small">(you)</small>{% endif %}</strong>
-      <small><code>{{ u.username }}</code> · {% if u.slot %}Household member {{ u.slot }} · {% endif %}{% if u.last_login %}last signed in {{ u.last_login[:10] }}{% else %}never signed in{% endif %}</small>
+      <small><code>{{ u.username }}</code> · {% if u.slot %}Household member {{ u.slot }} · {% endif %}{% if u.last_login %}last signed in {{ u.last_login|day }}{% else %}never signed in{% endif %}</small>
       <small>
         <span class="tag {{ 'info' if u.role == 'admin' }}">{{ roles[u.role] }}</span>
         {% if not u.active %}<span class="tag bad">Deactivated</span>{% endif %}
@@ -59,9 +59,17 @@
     <div class="wide"><button class="primary">{{ icon('plus') }} Create user</button></div>
   </form>
 </section>
+<section class="panel" id="time-zone">
+  <div class="section-head"><h2>Time zone</h2><small>It's {{ now_local }}</small></div>
+  <p class="muted">Sets what counts as today and when a month starts, and every time shown in the app and the emails.</p>
+  <form method="post" action="{{ url_for('admin_time_zone') }}" class="inline wrap">{{ csrf() }}
+    <label>Household time zone<select name="zone">{% for key, label in zones.items() %}<option value="{{ key }}" {% if key == zone %}selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
+    <button>Save</button>
+  </form>
+</section>
 <section class="panel">
   <h2>Recent access changes</h2>
-  {% for l in log %}<div class="list-row"><div><strong>{{ l.action }}</strong><small>{{ l.detail }}</small></div><small>{{ l.happened[:16]|replace('T', ' ') }} · {{ l.actor }}</small></div>
+  {% for l in log %}<div class="list-row"><div><strong>{{ l.action }}</strong><small>{{ l.detail }}</small></div><small>{{ l.happened|when }} · {{ l.actor }}</small></div>
   {% else %}<p class="muted empty">No changes yet.</p>{% endfor %}
 </section>
 {% endblock %}

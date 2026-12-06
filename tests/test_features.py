@@ -253,6 +253,22 @@ class FeatureTest(HouseholdCase):
         response = self.post(self.alex, "/mfa", code=pyotp.TOTP(self.seeds["alex"]).at(int(time.time()) + 30))
         self.assertEqual(response.location, "/budgets?view=1")
 
+    def test_times_show_in_the_household_time_zone(self):
+        self.assertEqual(self.app.jinja_env.filters["day"]("2026-12-06T03:58:31+00:00"), "2026-12-05")
+        self.assertEqual(self.app.jinja_env.filters["when"]("2026-12-06T03:58:31+00:00"), "2026-12-05 7:58 PM")
+        self.assertEqual(self.app.jinja_env.filters["clock"]("2026-12-05T19:58:31-08:00"), "7:58 PM")
+        self.assertEqual(self.app.jinja_env.filters["day"]("2026-12-05"), "2026-12-05")  # plain dates stay as they are
+        self.post(self.alex, "/admin/verify", code=pyotp.TOTP(self.seeds["alex"]).at(int(time.time()) + 30))
+        self.assertIn(b'<option value="America/Los_Angeles" selected>Pacific', self.get(self.alex, "/admin").data)
+        self.assertEqual(self.post(self.alex, "/admin/time-zone", zone="America/New_York").status_code, 302)
+        self.assertEqual(self.post(self.alex, "/admin/time-zone", zone="Mars/Olympus").status_code, 400)
+        page = self.get(self.alex, "/admin").data
+        self.assertIn(b'<option value="America/New_York" selected>Eastern', page)
+        self.assertIn(b"Time zone set to Eastern", page)
+        self.assertEqual(self.app.jinja_env.filters["when"]("2026-12-06T03:58:31+00:00"), "2026-12-05 10:58 PM")
+        self.assertEqual(self.app_rows("SELECT detail FROM audit WHERE action='Admin time zone'"), [{"detail": "Eastern"}])
+        self.post(self.alex, "/admin/time-zone", zone="America/Los_Angeles")
+
     def test_receipt_counts_once_and_matches_import(self):
         location = self.upload_receipt(dict(merchant="Chevron", purchased=D(5), total=4810, category="Gas & fuel"))
         page = self.get(self.alex, location).data

@@ -8,7 +8,7 @@
 {% for p in plans %}
 <a class="panel plan-card" href="{{ url_for('forecast_page', forecast_id=p.id) }}">
   <div><strong>{{ p.name }}</strong>
-    <small class="muted">{{ p.count }} change{{ 's' if p.count != 1 }} · updated {{ p.updated[:10] }}{% if p.notes %} · {{ p.notes[:80] }}{% endif %}</small></div>
+    <small class="muted">{{ p.count }} change{{ 's' if p.count != 1 }} · updated {{ p.updated|day }}{% if p.notes %} · {{ p.notes[:80] }}{% endif %}</small></div>
   <div class="plan-card-figures">
     <span><small>Left each month now</small><strong class="amount {{ 'negative' if p.now < 0 }}">{{ p.now|money }}</strong></span>
     {% if p.settled %}<span aria-hidden="true" class="muted">→</span>

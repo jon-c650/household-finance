@@ -11,7 +11,7 @@
   <section class="panel">
     <div class="section-head"><h2>Mail server</h2>
       {% if config %}<small>{% if not config.enabled %}<span class="tag">Paused</span>{% endif %}
-        {% if config.last_status %}<span class="tag {{ 'ok' if config.last_status.startswith('✓') else 'bad' }}">{{ config.last_status }}</span>{% if config.last_checked %} <span class="muted">{{ config.last_checked[:16]|replace('T', ' ') }} UTC</span>{% endif %}{% endif %}</small>{% endif %}
+        {% if config.last_status %}<span class="tag {{ 'ok' if config.last_status.startswith('✓') else 'bad' }}">{{ config.last_status }}</span>{% if config.last_checked %} <span class="muted">{{ config.last_checked|when }} UTC</span>{% endif %}{% endif %}</small>{% endif %}
     </div>
     <p class="muted">Reminders and the weekly status are sent through your own email provider. For Gmail or iCloud, use an app password, not your normal password. The connection is always encrypted.</p>
     <form class="form-grid compact" method="post">{{ csrf() }}

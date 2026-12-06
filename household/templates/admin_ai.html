@@ -16,7 +16,7 @@
       <strong>{{ s.name }}</strong>
       <small>{{ kinds[s.kind] }} · <code>{{ s.model }}</code>{% if s.url %} · {{ s.url }}{% endif %}{% if s.key_hint %} · key {{ s.key_hint }}{% endif %}</small>
       <small>{% if not s.enabled %}<span class="tag">Paused</span>{% endif %}
-        {% if s.last_status %}<span class="tag {{ 'ok' if s.last_status.startswith('✓') else 'bad' }}">{{ s.last_status }}</span>{% if s.last_checked %} <span class="muted">checked {{ s.last_checked[:16]|replace('T', ' ') }}</span>{% endif %}{% endif %}</small>
+        {% if s.last_status %}<span class="tag {{ 'ok' if s.last_status.startswith('✓') else 'bad' }}">{{ s.last_status }}</span>{% if s.last_checked %} <span class="muted">checked {{ s.last_checked|when }}</span>{% endif %}{% endif %}</small>
     </div>
     <div class="inline wrap row-actions">
       <form method="post" action="{{ url_for('admin_ai_action', service_id=s.id, action='test') }}">{{ csrf() }}<button data-busy="Testing…">Test</button></form>

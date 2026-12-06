@@ -5,7 +5,7 @@
 {% block content %}
 <a class="back" href="{{ url_for('receipts') }}">← Receipts</a>
 <div class="page-head">
-  <div><p class="period">{{ receipt.engine }} · uploaded {{ receipt.uploaded[:10] }} by {{ receipt.actor }}</p><h1>{{ receipt.merchant or 'Receipt' }}</h1></div>
+  <div><p class="period">{{ receipt.engine }} · uploaded {{ receipt.uploaded|day }} by {{ receipt.actor }}</p><h1>{{ receipt.merchant or 'Receipt' }}</h1></div>
   <div class="balance"><strong>{{ receipt.total|money if receipt.total is not none else '—' }}</strong>{{ catlink(receipt.category) }}</div>
 </div>
 <div class="columns receipt-layout">

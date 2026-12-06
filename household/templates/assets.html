@@ -32,7 +32,7 @@
   {% if a.estimate %}
   <div class="statement-review">
     <h3>Estimate to check: {{ a.estimate.value|money }}</h3>
-    <p class="muted">Range {{ a.estimate.low|money }} – {{ a.estimate.high|money }} · looked up {{ a.estimate.requested[:10] }}. {{ a.estimate.summary }}</p>
+    <p class="muted">Range {{ a.estimate.low|money }} – {{ a.estimate.high|money }} · looked up {{ a.estimate.requested|day }}. {{ a.estimate.summary }}</p>
     <ul class="sources">{% for s in a.estimate.sources %}<li><a href="{{ s.url }}" rel="noopener noreferrer" target="_blank">{{ s.title or s.url }}</a>: {{ s.value|money }}</li>{% endfor %}</ul>
     <p class="muted small-note">Every figure above was found on the page it links to. Open them to check they're for this {{ 'home' if a.kind == 'Property' else 'vehicle' if a.kind == 'Vehicle' else 'item' }}.</p>
     <div class="inline wrap">

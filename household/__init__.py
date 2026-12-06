@@ -14,6 +14,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import click
 import psycopg
@@ -45,6 +46,12 @@ from .finance import (ASSET_KINDS, CATEGORIES, DEBTS, ESSENTIAL, INSTITUTIONS, K
                       home_office, tax_deductible)
 
 
+# The household's time zone sets "today", month boundaries and every time shown. Admin can change it.
+TIME_ZONES = {"America/Los_Angeles": "Pacific", "America/Denver": "Mountain",
+              "America/Phoenix": "Arizona (no daylight saving)", "America/Chicago": "Central",
+              "America/New_York": "Eastern", "America/Anchorage": "Alaska", "Pacific/Honolulu": "Hawaii",
+              "UTC": "UTC"}
+DEFAULT_ZONE = os.environ.get("TZ") if os.environ.get("TZ") in TIME_ZONES else "America/Los_Angeles"
 SESSION_SECONDS = 8 * 3600  # a sign-in lasts this long, then the passkey or code is asked for again
 
 
@@ -198,6 +205,47 @@ def create_app(config=None):
         same_site = urllib.parse.urlsplit(back).netloc == request.host
         return redirect(back if same_site else url_for("dashboard"))
 
+    def household_zone():
+        row = sql("SELECT value FROM household_setting WHERE name='time_zone'").fetchone()
+        return row["value"] if row and row["value"] in TIME_ZONES else DEFAULT_ZONE
+
+    def apply_zone():
+        """Run this process in the household's time zone, so date.today() and local times follow it."""
+        zone = household_zone()
+        if os.environ.get("TZ") != zone:
+            os.environ["TZ"] = zone
+            time.tzset()
+        return zone
+
+    def local_stamp(value):
+        """A stored timestamp (UTC or with an offset) in the household's zone; None for a plain date."""
+        if isinstance(value, datetime):
+            moment = value
+        else:
+            text = str(value or "").strip()
+            if len(text) <= 10:
+                return None
+            try:
+                moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            except ValueError:
+                return None
+        return moment.astimezone(ZoneInfo(os.environ.get("TZ") or DEFAULT_ZONE))
+
+    @app.template_filter("day")
+    def day_filter(value):
+        moment = local_stamp(value)
+        return moment.strftime("%Y-%m-%d") if moment else str(value or "")[:10]
+
+    @app.template_filter("clock")
+    def clock_filter(value):
+        moment = local_stamp(value)
+        return moment.strftime("%-I:%M %p") if moment else ""
+
+    @app.template_filter("when")
+    def when_filter(value):
+        moment = local_stamp(value)
+        return moment.strftime("%Y-%m-%d %-I:%M %p") if moment else str(value or "")[:16].replace("T", " ")
+
     def local_path(url):
         """The path and query of a same-site URL, or None, so a redirect can never leave the site."""
         parts = urllib.parse.urlsplit(url or "")
@@ -225,6 +273,7 @@ def create_app(config=None):
             request.max_content_length = statement_pdf.MAX_STATEMENT + 65536
         if request.endpoint == "admin_backup_restore" and session.get("admin_until", 0) > time.time():
             request.max_content_length = RESTORE_MAX  # only for an unlocked admin session
+        apply_zone()
         auth_pages = {"login", "mfa", "mfa_qr", "logout"}
 
         def signed_out():
@@ -3343,6 +3392,7 @@ def create_app(config=None):
     @app.cli.command("sync")
     def sync_cli():
         """Sync every bank connection (run from cron)."""
+        apply_zone()
         failures = 0
         for connection in list(sql("SELECT * FROM bank_connection")):
             try:
@@ -5380,6 +5430,7 @@ def create_app(config=None):
     @app.cli.command("summarize")
     def summarize_cli():
         """Write this month's AI summary for the combined household (run nightly from cron)."""
+        apply_zone()
         with app.test_request_context():
             g.user = None
             text, error = write_ai_summary(None)
@@ -5753,7 +5804,21 @@ def create_app(config=None):
         log = list(sql("""SELECT * FROM audit WHERE action LIKE ? OR action LIKE ?
                           ORDER BY happened DESC LIMIT 15""", ("User %", "Admin %")))
         return show("admin_users.html", users=users, roles=ROLES, free_slots=free_slots, log=log,
-                    unlocked_until=datetime.fromtimestamp(session.get("admin_until", 0)).strftime("%-I:%M %p"))
+                    unlocked_until=datetime.fromtimestamp(session.get("admin_until", 0)).strftime("%-I:%M %p"),
+                    zones=TIME_ZONES, zone=household_zone(), now_local=datetime.now().strftime("%a %b %-d, %-I:%M %p"))
+
+    @app.post("/admin/time-zone")
+    def admin_time_zone():
+        zone = request.form.get("zone", "")
+        if zone not in TIME_ZONES:
+            abort(400, "Choose a time zone from the list.")
+        sql("""INSERT INTO household_setting VALUES ('time_zone', ?)
+               ON CONFLICT (name) DO UPDATE SET value=excluded.value""", (zone,))
+        audit("Admin time zone", TIME_ZONES[zone])
+        db().commit()
+        apply_zone()
+        flash(f"Time zone set to {TIME_ZONES[zone]}. Dates and times now follow it.", "success")
+        return redirect(url_for("admin_users") + "#time-zone")
 
     def show_credential(user, password, created):
         return show("admin_credential.html", person=user, password=password, created=created)
@@ -6332,6 +6397,7 @@ def create_app(config=None):
     @click.option("--keep-days", type=int, default=None, help="Also remove automatic backups older than this.")
     def backup_cli(kind, keep_days):
         """Write an encrypted backup to BACKUP_DIR (exit 3 if no backup password is set)."""
+        apply_zone()
         if not backup_key():
             click.echo("No backup password is set yet. Set one in Admin → Backups.", err=True)
             raise SystemExit(3)
@@ -6601,6 +6667,7 @@ def create_app(config=None):
     @click.option("--weekly/--no-weekly", default=None, help="Send the weekly status (default: on Mondays).")
     def notify_cli(weekly):
         """Email reminders and, on Mondays, the weekly status (run daily from cron)."""
+        apply_zone()
         if not mail_config():
             click.echo("Email isn't set up; nothing sent.")
             return

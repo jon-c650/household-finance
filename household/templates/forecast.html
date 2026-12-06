@@ -57,7 +57,7 @@
       <div class="ahead-item-line">
         <span class="tag {{ 'ok' if i.kind == 'income' else 'warn' if i.kind == 'cost' else 'info' }}">{{ kinds[i.kind] }}</span>
         <div class="ahead-item-name"><strong>{{ i.name }}</strong>{% if i.estimate %} <span class="tag">Estimate</span>{% endif %}{% if i.bill %} <span class="tag ok">{{ icon('check') }} In Bills</span>{% endif %}
-          <small class="muted">{{ when(i) }}{% if i.note %} · {{ i.note }}{% endif %} · updated {{ i.updated[:10] }}</small></div>
+          <small class="muted">{{ when(i) }}{% if i.note %} · {{ i.note }}{% endif %} · updated {{ i.updated|day }}</small></div>
         <strong class="amount {{ 'inflow' if i.kind != 'cost' }}">{% if i.kind == 'cost' %}−{% else %}+{% endif %}{{ i.amount|money }}{% if i.kind == 'stop' or i.every == 'month' %}<small class="muted">/mo</small>{% elif i.every == 'year' %}<small class="muted">/yr</small>{% endif %}</strong>
       </div>
       <details class="ahead-edit">

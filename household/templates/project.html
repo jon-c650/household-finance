@@ -21,7 +21,7 @@
 {% endif %}
 
 <section class="panel">
-  <div class="section-head"><h2>Will it add value?</h2>{% if project.advice %}<small>Looked up {{ project.advice.requested[:10] }}</small>{% endif %}</div>
+  <div class="section-head"><h2>Will it add value?</h2>{% if project.advice %}<small>Looked up {{ project.advice.requested|day }}</small>{% endif %}</div>
   {% if project.advice %}
   <div class="statement-review">
     <dl class="asset-facts">

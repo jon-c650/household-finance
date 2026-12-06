@@ -20,7 +20,7 @@
 <section class="panel inbox-group critical">
   <div class="section-head"><h2>{{ icon('alert') }} Bank sync needs attention</h2><span class="tag bad">{{ items.connections|length }}</span></div>
   {% for c in items.connections %}
-  <div class="list-row"><div><strong>{{ c.provider }} · {{ c.label }}</strong><small>{{ c.last_status or 'Has not synced recently' }}{% if c.last_sync %} · last synced {{ c.last_sync[:10] }}{% endif %}</small></div>
+  <div class="list-row"><div><strong>{{ c.provider }} · {{ c.label }}</strong><small>{{ c.last_status or 'Has not synced recently' }}{% if c.last_sync %} · last synced {{ c.last_sync|day }}{% endif %}</small></div>
     <a class="button-link" href="{{ url_for('connections') }}">Open</a></div>
   {% endfor %}
 </section>
@@ -125,7 +125,7 @@
 <section class="panel inbox-group">
   <div class="section-head"><h2>{{ icon('receipt') }} Receipts to check</h2><span class="tag warn">{{ items.review|length }}</span></div>
   {% for r in items.review %}
-  <div class="list-row"><div><strong>{{ r.merchant or 'Receipt from ' ~ r.uploaded[:10] }}</strong><small>The total or date could not be read</small></div>
+  <div class="list-row"><div><strong>{{ r.merchant or 'Receipt from ' ~ r.uploaded|day }}</strong><small>The total or date could not be read</small></div>
     <a class="button-link" href="{{ url_for('receipt_page', receipt_id=r.id) }}">Review</a></div>
   {% endfor %}
 </section>

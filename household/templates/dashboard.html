@@ -37,7 +37,7 @@
   <div class="summary-head"><span class="summary-icon">{{ icon('sparkle') if summary.ai else icon('chart') }}</span><h2>{{ summary.month }} so far</h2></div>
   <p class="summary-text">{{ summary.text }}</p>
   <div class="summary-foot">
-    <small>{% if summary.ai %}Written by {{ summary.source }} from your numbers · {{ summary.created[11:16] }}{% elif summary.stale %}New transactions since the last write-up, so this is the plain version{% else %}Plain summary from your numbers{% endif %}</small>
+    <small>{% if summary.ai %}Written by {{ summary.source }} from your numbers · {{ summary.created|clock }}{% elif summary.stale %}New transactions since the last write-up, so this is the plain version{% else %}Plain summary from your numbers{% endif %}</small>
     <span class="inline wrap">
       <details class="summary-facts"><summary>The figures</summary><ul>{% for l in summary.lines %}<li>{{ l }}</li>{% endfor %}</ul></details>
       {% if summary.can_write %}<form method="post" action="{{ url_for('summary_refresh', view=scope if scope != 'all' else None) }}">{{ csrf() }}<button class="quiet small-button" data-busy="Writing…">{{ icon('sparkle') }} {{ 'Rewrite' if summary.ai else 'Write it up' }}</button></form>{% endif %}
@@ -85,7 +85,7 @@
       <div class="account-row">
         {{ account_mark(account) }}
         <div><a class="strong" href="{{ url_for('account_page', account_id=account.id) }}">{{ account.name }}</a>
-          <small>{{ account.kind }} · {{ (account.last_import.action|replace(' import', '')|replace('Bank sync', 'Synced') ~ ' ' ~ account.last_import.happened[:10]) if account.last_import else 'No imports yet' }}</small></div>
+          <small>{{ account.kind }} · {{ (account.last_import.action|replace(' import', '')|replace('Bank sync', 'Synced') ~ ' ' ~ account.last_import.happened|day) if account.last_import else 'No imports yet' }}</small></div>
         <div class="end"><strong class="amount {{ 'negative' if account.balance < 0 }}">{{ account.balance|money }}</strong>{{ bank_line(account) }}</div>
       </div>
       {% else %}{% if not debts %}<p class="muted empty">No accounts in this view yet. <a href="{{ url_for('accounts_index') }}#new-account">Add an account</a> or <a href="{{ url_for('connections') }}">connect a bank</a>.</p>{% endif %}{% endfor %}

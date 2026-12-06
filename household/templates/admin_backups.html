@@ -22,10 +22,10 @@
 </section>
 {% else %}
 <div class="metrics">
-  <section class="tile featured"><h2>Latest backup</h2><p class="figure">{% if latest %}{{ latest.created[:10] }}{% else %}None yet{% endif %}</p>
+  <section class="tile featured"><h2>Latest backup</h2><p class="figure">{% if latest %}{{ latest.created|day }}{% else %}None yet{% endif %}</p>
     <small>{% if latest %}{{ latest.label }} · {{ size(latest.size) }}{% else %}Make the first one below{% endif %}</small></section>
   <section class="tile"><h2>Nightly backups</h2><p class="figure">{{ files|selectattr('kind', 'equalto', 'nightly')|list|length }}</p><small>Kept for 30 days on the server</small></section>
-  <section class="tile"><h2>Backup password</h2><p class="figure">Set</p><small>{{ key.created[:10] }} by {{ key.created_by }} · key {{ key.fingerprint[:6] }}</small></section>
+  <section class="tile"><h2>Backup password</h2><p class="figure">Set</p><small>{{ key.created|day }} by {{ key.created_by }} · key {{ key.fingerprint[:6] }}</small></section>
 </div>
 
 <section class="panel">
@@ -39,7 +39,7 @@
   {% if files %}
   <div class="table-scroll"><table><thead><tr><th>Made</th><th>Type</th><th class="end">Size</th><th>Password</th><th></th></tr></thead>
     <tbody>{% for f in files %}<tr>
-      <td>{{ f.created[:16]|replace('T', ' ') }} UTC</td><td>{{ f.label }}</td><td class="end">{{ size(f.size) }}</td>
+      <td>{{ f.created|when }} UTC</td><td>{{ f.label }}</td><td class="end">{{ size(f.size) }}</td>
       <td>{% if f.fingerprint == key.fingerprint %}<span class="tag ok">Current</span>{% else %}<span class="tag warn">Older password</span>{% endif %}</td>
       <td class="end backup-actions"><a class="button-link" href="{{ url_for('admin_backup_download', name=f.name) }}">{{ icon('down') }} Download</a>
         {% if files|length > 1 %}<form class="inline" method="post" action="{{ url_for('admin_backup_delete', name=f.name) }}" data-confirm="Delete this backup from the server? Copies you downloaded aren't affected.">{{ csrf() }}<button class="quiet">Delete</button></form>{% endif %}</td>
@@ -56,7 +56,7 @@
   <p class="muted">Replaces <strong>all</strong> current data with a backup. The current data is backed up first, so a restore can be undone. You'll check what's in the backup and confirm before anything changes.</p>
   <form class="form-grid compact restore-form" method="post" action="{{ url_for('admin_backup_restore') }}" enctype="multipart/form-data">{{ csrf() }}
     <label>Backup file<input type="file" name="file" accept=".hfbackup"><small>Or pick one already on the server below.</small></label>
-    <label>On the server<select name="name"><option value="">—</option>{% for f in files %}<option value="{{ f.name }}">{{ f.created[:16]|replace('T', ' ') }} · {{ f.label }}</option>{% endfor %}</select></label>
+    <label>On the server<select name="name"><option value="">—</option>{% for f in files %}<option value="{{ f.name }}">{{ f.created|when }} · {{ f.label }}</option>{% endfor %}</select></label>
     <label>Backup password<input type="password" name="password" required maxlength="256" autocomplete="off"><small>The password that was set when the backup was made.</small></label>
     <div class="wide"><button class="primary" data-busy="Opening backup…">Open backup</button></div>
   </form>
