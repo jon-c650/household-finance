@@ -1,0 +1,91 @@
+{% extends "base.html" %}
+{% from "forms.html" import csrf %}
+{% from "icons.html" import icon %}
+{% from "charts.html" import bar, column_chart %}
+{% block title %}Retirement{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div><p class="eyebrow">Retirement accounts{{ ' and the investment accounts you count' if accounts|selectattr('kind', 'equalto', 'Investment')|list else '' }}</p><h1>Retirement</h1></div>
+</div>
+<div class="metrics four">
+  <section class="tile featured"><span class="tile-icon">{{ icon('bank') }}</span><h2>Saved for retirement</h2><p class="figure">{{ total|money }}</p>
+    <small>{% if total > year_ago and year_ago %}<span class="inflow-text">+{{ (total - year_ago)|money }}</span> over the past year{% else %}Across {{ (people|sum(attribute='accounts', start=[]))|length + joint|length }} account{{ 's' if (people|sum(attribute='accounts', start=[]))|length + joint|length != 1 }}{% endif %}</small></section>
+  <section class="tile"><span class="tile-icon good">{{ icon('down') }}</span><h2>Put in this year</h2><p class="figure">{{ added|money }}</p><small>Contributions and growth that posted in {{ year }}</small></section>
+  {% for p in people %}
+  <section class="tile"><span class="tile-icon violet">{{ icon('flag') }}</span><h2>{{ p.name }}{{ ' at ' ~ p.plan.retire_age if p.projected is defined }}</h2>
+    <p class="figure">{{ p.projected|money if p.projected is defined else p.balance|money }}</p>
+    <small>{% if p.projected is defined %}Projected in today's dollars, {{ p.retire_year }}{% else %}Saved so far · <a href="#plan-{{ p.slot }}">add your plan</a> to see a projection{% endif %}</small></section>
+  {% endfor %}
+</div>
+
+{% if projection %}
+<section class="panel">
+  <div class="section-head"><h2>Where it's headed</h2><small>{% if people|selectattr('path', 'defined')|list|length == 2 %}Both of you together{% else %}Together; savings without a plan yet stay at today's balance{% endif %}, in today's dollars</small></div>
+  {{ column_chart(projection, 'Projected retirement savings by year') }}
+  <p class="muted small-note">An estimate from the numbers you entered below: today's balances, what goes in each month and the yearly return you expect after inflation. Real returns go up and down; this shows a steady average. It isn't financial advice.</p>
+</section>
+{% endif %}
+
+<div class="retire-grid">
+  {% for p in people %}
+  <section class="panel" id="plan-{{ p.slot }}">
+    <div class="section-head"><h2>{{ p.name }}</h2><strong class="amount">{{ p.balance|money }}</strong></div>
+    {% for a in p.accounts %}<div class="list-row"><div><a class="strong" href="{{ url_for('account_page', account_id=a.id) }}">{{ a.name }}</a><small>{{ a.kind }}</small></div><strong class="amount">{{ a.balance|money }}</strong></div>
+    {% else %}<p class="muted">No retirement accounts in {{ p.name }}'s name yet. <a href="{{ url_for('accounts_index') }}#new-account">Add one</a> with the kind Retirement.</p>{% endfor %}
+
+    {% if p.projected is defined %}
+    <div class="cheer-card good retire-card">
+      <p>On this plan, {{ p.name }} could have about <strong>{{ p.projected|money }}</strong> at {{ p.plan.retire_age }}{% if p.years %}, {{ p.years }} year{{ 's' if p.years != 1 }} from now{% endif %}.</p>
+      {% if p.years %}<p class="muted">Every extra $100 a month adds about {{ p.per_hundred|money }} by then.</p>{% endif %}
+    </div>
+    {% endif %}
+
+    <h3>Contributions in {{ year }}</h3>
+    <div class="section-head"><span>{{ p.added|money }} put in{% if p.plan.yearly_limit %} of the {{ p.plan.yearly_limit|money }} limit{% endif %}</span>
+      {% if p.plan.yearly_limit %}<small>{% if p.added >= p.plan.yearly_limit %}<span class="tag ok">Limit reached</span>{% else %}{{ (p.plan.yearly_limit - p.added)|money }} of room left{% endif %}</small>{% endif %}</div>
+    {% if p.plan.yearly_limit %}{{ bar(p.added, p.plan.yearly_limit, 's-ok') }}{% endif %}
+    <p class="muted small-note">Money that landed in {{ p.name }}'s retirement accounts this year, minus withdrawals.{% if not p.plan.yearly_limit %} Set your yearly limit below to see the room left.{% endif %}</p>
+
+    <details class="plan-settings" {% if p.projected is not defined %}open{% endif %}>
+      <summary>{{ p.name }}'s plan</summary>
+      <form class="form-grid" method="post" action="{{ url_for('retirement_plan', slot=p.slot) }}">{{ csrf() }}
+        <label>Birth year<input name="birth_year" inputmode="numeric" maxlength="4" value="{{ p.plan.birth_year or '' }}" placeholder="1985"></label>
+        <label>Retire at age<input name="retire_age" inputmode="numeric" maxlength="2" value="{{ p.plan.retire_age or '' }}" placeholder="65"></label>
+        <label>You put in each month ($)<input name="monthly" inputmode="decimal" value="{{ '%.2f'|format(p.plan.monthly / 100) if p.plan.monthly else '' }}"></label>
+        <label>Employer adds each month ($)<input name="employer" inputmode="decimal" value="{{ '%.2f'|format(p.plan.employer / 100) if p.plan.employer else '' }}"></label>
+        <label>Expected yearly return after inflation (%)<input name="return_pct" inputmode="decimal" value="{{ '%g'|format(p.plan.return_bp / 100) if p.plan.return_bp is not none else '' }}" placeholder="e.g. 5"></label>
+        <label>Yearly contribution limit ($, optional)<input name="yearly_limit" inputmode="decimal" value="{{ '%.2f'|format(p.plan.yearly_limit / 100) if p.plan.yearly_limit else '' }}"></label>
+        <p class="wide muted small-note">Your own numbers. For the return, pick what you're comfortable assuming; a lower number gives a more cautious estimate. Your plan's limit is on your 401(k) or IRA provider's site.</p>
+        <div class="wide"><button class="primary">Save {{ p.name }}'s plan</button></div>
+      </form>
+    </details>
+  </section>
+  {% endfor %}
+</div>
+
+{% if joint %}
+<section class="panel">
+  <div class="section-head"><h2>Joint accounts</h2><strong class="amount">{{ joint|sum(attribute='balance')|money }}</strong></div>
+  {% for a in joint %}<div class="list-row"><div><a class="strong" href="{{ url_for('account_page', account_id=a.id) }}">{{ a.name }}</a><small>{{ a.kind }} · counted in the total and the projection as they are today</small></div><strong class="amount">{{ a.balance|money }}</strong></div>{% endfor %}
+</section>
+{% endif %}
+
+{% if history %}
+<section class="panel">
+  <div class="section-head"><h2>Balances over the past year</h2><small>Month-end totals</small></div>
+  {{ column_chart(history, 'Retirement savings at the end of each month') }}
+</section>
+{% endif %}
+
+{% set investments = accounts|selectattr('kind', 'equalto', 'Investment')|list %}
+<section class="panel">
+  <h2>Investment accounts</h2>
+  {% if investments %}
+  <p class="muted">Retirement accounts always count. Tick any investment account that's also for retirement.</p>
+  <form method="post" action="{{ url_for('retirement_counted') }}" class="stack">{{ csrf() }}
+    {% for a in investments %}<label class="check"><input type="checkbox" name="account" value="{{ a.id }}" {% if a.counted %}checked{% endif %}> {{ a.name }} <small class="muted">{{ a.balance|money }}</small></label>{% endfor %}
+    <div><button>Save</button></div>
+  </form>
+  {% else %}<p class="muted">Have a brokerage account that's for retirement? Add it with the kind Investment and you can count it here.</p>{% endif %}
+</section>
+{% endblock %}

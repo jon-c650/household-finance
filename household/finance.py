@@ -844,3 +844,15 @@ def home_office(office_sqft, home_sqft, months, home_costs):
     better = "regular" if regular is not None and regular > simplified else "simplified"
     return dict(simplified=simplified, regular=regular, share=share, better=better,
                 amount=max(simplified, regular or 0))
+
+
+def retirement_projection(balance, monthly, return_bp, years):
+    """Year-end balances for ``years`` years: today's balance growing at ``return_bp`` (basis points a
+    year, compounded monthly) with ``monthly`` cents added each month. Index 0 is today."""
+    rate = (1 + return_bp / 10000) ** (1 / 12) - 1
+    points, value = [int(balance)], float(balance)
+    for _ in range(max(0, years)):
+        for _ in range(12):
+            value = value * (1 + rate) + monthly
+        points.append(int(round(value)))
+    return points

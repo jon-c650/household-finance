@@ -21,7 +21,7 @@ from household import simplefin
 from household import mailer
 from household import websearch
 from household.statements import read_statement
-from household.finance import (merchant_key, add_months, goal_speedup, allocate, budget_status, detect_recurring, flow_ratio, goal_progress,
+from household.finance import (retirement_projection, merchant_key, add_months, goal_speedup, allocate, budget_status, detect_recurring, flow_ratio, goal_progress,
                                guess_category, parse_ofx, savings_plan,
                                parse_receipt_text, preset_range, forecast, forecast_settled, home_office,
                                tax_deductible)
@@ -208,8 +208,8 @@ class FeatureTest(HouseholdCase):
         super().setUp()
         self.enroll(self.alex, "alex")
 
-    def account(self, name="Visa", kind="Credit card"):
-        response = self.post(self.alex, "/accounts", name=name, owner="0", kind=kind,
+    def account(self, name="Visa", kind="Credit card", owner="0"):
+        response = self.post(self.alex, "/accounts", name=name, owner=owner, kind=kind,
                              institution="Citi", opened=D(60), opening="0")
         self.assertEqual(response.status_code, 302)
         page = self.get(self.alex, "/").data
@@ -335,6 +335,39 @@ class FeatureTest(HouseholdCase):
         self.assertEqual(Image.open(io.BytesIO(self.get(self.alex, location + "/file").data)).size, (width, height))
         self.post(self.alex, location + "/delete")
         self.assertEqual(self.app_rows("SELECT receipt FROM receipt_original"), [])
+
+    def test_retirement_projection_math(self):
+        self.assertEqual(retirement_projection(100000, 0, 0, 3), [100000, 100000, 100000, 100000])
+        self.assertEqual(retirement_projection(0, 10000, 0, 2), [0, 120000, 240000])
+        grown = retirement_projection(1000000, 0, 700, 10)
+        self.assertAlmostEqual(grown[-1], 1000000 * 1.07 ** 10, delta=5)  # 7% a year, compounded monthly
+
+    def test_retirement_page(self):
+        self.assertIn(b"Add one</a> with the kind Retirement", self.get(self.alex, "/retirement").data)
+        k401 = self.account("Work 401k", "Retirement", owner="1")
+        self.upload(self.alex, k401 + "/import", f"Date,Description,Amount\n{D(2)},PAYROLL CONTRIBUTION,500.00\n".encode())
+        brokerage = self.account("Brokerage", "Investment", owner="1")
+        self.upload(self.alex, brokerage + "/import", f"Date,Description,Amount\n{D(2)},DEPOSIT,1000.00\n".encode())
+        page = self.get(self.alex, "/retirement").data.decode()
+        self.assertIn("Work 401k", page)
+        self.assertIn("$500.00", page)
+        self.assertIn("Tick any investment account", page)
+        brokerage_id = brokerage.rsplit("/", 1)[1]
+        self.post(self.alex, "/retirement/accounts", account=brokerage_id)
+        self.assertIn("$1,500.00", self.get(self.alex, "/retirement").data.decode())
+        response = self.post(self.alex, "/retirement/plan/1", birth_year=str(date.today().year - 40), retire_age="65",
+                             monthly="500", employer="250", return_pct="5", yearly_limit="23,000")
+        self.assertEqual(response.status_code, 302)
+        page = self.get(self.alex, "/retirement").data.decode()
+        expected = retirement_projection(150000, 75000, 500, 25)[-1]
+        self.assertIn(self.app.jinja_env.filters["money"](expected), page)
+        self.assertIn("25 years from now", page)
+        self.assertIn("Where it's headed", page)
+        self.assertIn("of the $23,000.00 limit", page)
+        self.assertIn("isn't financial advice", page)
+        self.post(self.alex, "/retirement/plan/1", return_pct="40")
+        self.assertIn("between -5% and 15%", self.get(self.alex, "/retirement").data.decode())
+        self.assertIn(b"Retirement</a>", self.get(self.alex, "/savings").data)
 
     def test_receipt_counts_once_and_matches_import(self):
         location = self.upload_receipt(dict(merchant="Chevron", purchased=D(5), total=4810, category="Gas & fuel"))

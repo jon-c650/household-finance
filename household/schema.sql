@@ -600,3 +600,19 @@ CREATE TABLE IF NOT EXISTS receipt_original (
     receipt TEXT PRIMARY KEY REFERENCES receipt(id) ON DELETE CASCADE,
     content BYTEA NOT NULL
 );
+-- Retirement plan per household member (slot 1 or 2): the assumptions for the projection, all entered
+-- by the person. return_bp is the expected yearly return after inflation, in basis points.
+CREATE TABLE IF NOT EXISTS retirement_plan (
+    slot INTEGER PRIMARY KEY,
+    birth_year INTEGER,
+    retire_age INTEGER,
+    monthly BIGINT NOT NULL DEFAULT 0,
+    employer BIGINT NOT NULL DEFAULT 0,
+    return_bp INTEGER,
+    yearly_limit BIGINT,
+    updated TEXT NOT NULL
+);
+-- Investment accounts that count toward retirement. Retirement accounts always count.
+CREATE TABLE IF NOT EXISTS retirement_account (
+    account TEXT PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE
+);

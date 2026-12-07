@@ -37,7 +37,7 @@ from . import statements as statement_pdf
 from . import mailer
 from . import websearch
 from . import payoff
-from .finance import (ASSET_KINDS, CATEGORIES, DEBTS, ESSENTIAL, INSTITUTIONS, KIND_GROUPS, KINDS, MAX_FILE, MONTHS_PER,
+from .finance import (retirement_projection, columns as column_layout, ASSET_KINDS, CATEGORIES, DEBTS, ESSENTIAL, INSTITUTIONS, KIND_GROUPS, KINDS, MAX_FILE, MONTHS_PER,
                       NON_SPENDING, SAVINGS_KINDS, add_months, allocate, goal_progress, goal_speedup, months_between, savings_plan,
                       budget_status, category_slot, cents, columns, day, detect_recurring, donut, flow_ratio, guess_category,
                       merchant_aliases, merchant_key, paired_columns, rule_pattern, import_rows, keyed_rows, label, next_due, parse_ofx,
@@ -1486,6 +1486,7 @@ def create_app(config=None):
         sql("UPDATE asset_detail SET loan=NULL WHERE loan=?", (account_id,))
         sql("UPDATE project SET asset=NULL WHERE asset=?", (account_id,))
         sql("UPDATE audit SET account=NULL WHERE account=?", (account_id,))  # keep the history, drop the link
+        sql("DELETE FROM retirement_account WHERE account=?", (account_id,))
         sql("DELETE FROM account WHERE id=?", (account_id,))
         audit("Account deleted", f"{account['name']} ({account['kind']}, empty)")
         db().commit()
@@ -3753,6 +3754,134 @@ def create_app(config=None):
                        WHERE excluded_entry.entry IS NULL AND entry.account IN ({marks})
                        AND entry.posted BETWEEN ? AND ?""",
                    (*[a["id"] for a in accounts], start, end)).fetchone()["total"])
+
+    # ------------------------------------------------------------------ retirement
+    def retirement_accounts():
+        """Retirement accounts, plus investment accounts ticked to count toward retirement."""
+        ticked = {row["account"] for row in sql("SELECT account FROM retirement_account")}
+        today = date.today().isoformat()
+        rows = []
+        for account in sql("SELECT * FROM account WHERE kind IN ('Retirement', 'Investment') ORDER BY name"):
+            account = dict(account)
+            account["counted"] = account["kind"] == "Retirement" or account["id"] in ticked
+            account["balance"] = balance(account, today) if account["opened"] <= today else 0
+            rows.append(account)
+        return rows
+
+    def retirement_view():
+        today = date.today()
+        names = owner_labels()
+        accounts = retirement_accounts()
+        counted = [a for a in accounts if a["counted"]]
+        year_start = today.replace(month=1, day=1).isoformat()
+        plans = {row["slot"]: dict(row) for row in sql("SELECT * FROM retirement_plan")}
+        people = []
+        for slot in (1, 2):
+            mine = [a for a in counted if a["owner"] == slot]
+            plan = plans.get(slot) or dict(slot=slot, birth_year=None, retire_age=None, monthly=0, employer=0,
+                                           return_bp=None, yearly_limit=None)
+            person = dict(slot=slot, name=names[slot], accounts=mine, plan=plan,
+                          balance=sum(a["balance"] for a in mine),
+                          added=sum(max(0, savings_added([a], year_start, today.isoformat())) for a in mine)
+                          if mine else 0)
+            age = today.year - plan["birth_year"] if plan["birth_year"] else None
+            person["age"] = age
+            ready = age is not None and plan["retire_age"] and plan["return_bp"] is not None
+            if ready:
+                years = max(0, plan["retire_age"] - age)
+                monthly = (plan["monthly"] or 0) + (plan["employer"] or 0)
+                path = retirement_projection(person["balance"], monthly, plan["return_bp"], years)
+                extra = retirement_projection(0, 10000, plan["return_bp"], years)[-1]  # $100 more a month
+                person.update(years=years, path=path, projected=path[-1], per_hundred=extra,
+                              retire_year=today.year + years)
+            people.append(person)
+        joint = [a for a in counted if a["owner"] not in (1, 2)]
+        total = sum(a["balance"] for a in counted)
+        # Balances at each of the last 12 month ends, plus today.
+        history, end = [], today.replace(day=1) - timedelta(days=1)
+        for _ in range(12):
+            history.append((end.strftime("%b"), sum(balance(a, end.isoformat()) for a in counted if a["opened"] <= end.isoformat())))
+            end = end.replace(day=1) - timedelta(days=1)
+        history = list(reversed(history)) + [("Now", total)]
+        # Combined projection by year, as far as the later retirement.
+        ready = [p for p in people if p.get("path")]
+        projection = None
+        if ready:
+            span = max(p["years"] for p in ready)
+            # Joint accounts, and anyone without a plan yet, count at today's balance.
+            flat = sum(a["balance"] for a in joint) + sum(p["balance"] for p in people if not p.get("path"))
+            yearly = [sum(p["path"][min(i, p["years"])] for p in ready) + flat for i in range(span + 1)]
+            step = max(1, (span + 11) // 12)
+            points = [(str(today.year + i), yearly[i]) for i in range(0, span + 1, step)]
+            if points[-1][0] != str(today.year + span):
+                points.append((str(today.year + span), yearly[-1]))
+            projection = column_layout(points)
+        return dict(people=people, joint=joint, total=total, accounts=accounts,
+                    added=sum(p["added"] for p in people) + (sum(max(0, savings_added([a], year_start, today.isoformat()))
+                                                                for a in joint)),
+                    history=column_layout(history), projection=projection, year=today.year,
+                    year_ago=history[0][1] if history else 0)
+
+    @app.get("/retirement")
+    def retirement():
+        return show("retirement.html", **retirement_view())
+
+    @app.post("/retirement/plan/<int:slot>")
+    def retirement_plan(slot):
+        if slot not in (1, 2):
+            abort(404)
+
+        def save():
+            form = request.form
+            def whole(name, low, high, label_text):
+                raw = form.get(name, "").strip()
+                if not raw:
+                    return None
+                if not raw.isdigit() or not low <= int(raw) <= high:
+                    raise ValueError(f"Enter {label_text} between {low} and {high}.")
+                return int(raw)
+            def amount(name):
+                raw = form.get(name, "").strip()
+                value = cents(raw) if raw else 0
+                if value < 0:
+                    raise ValueError("Enter amounts as positive numbers.")
+                return value
+            this_year = date.today().year
+            birth = whole("birth_year", this_year - 100, this_year - 14, "a birth year")
+            retire = whole("retire_age", 40, 90, "a retirement age")
+            rate_raw = form.get("return_pct", "").strip().rstrip("%")
+            try:
+                rate = round(float(rate_raw) * 100) if rate_raw else None
+            except ValueError:
+                raise ValueError("Enter the expected yearly return as a percent, like 5.") from None
+            if rate is not None and not -500 <= rate <= 1500:
+                raise ValueError("Enter an expected yearly return between -5% and 15%.")
+            limit_raw = form.get("yearly_limit", "").strip()
+            limit = cents(limit_raw) if limit_raw else None
+            sql("""INSERT INTO retirement_plan VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (slot) DO UPDATE SET
+                   birth_year=excluded.birth_year, retire_age=excluded.retire_age, monthly=excluded.monthly,
+                   employer=excluded.employer, return_bp=excluded.return_bp, yearly_limit=excluded.yearly_limit,
+                   updated=excluded.updated""",
+                (slot, birth, retire, amount("monthly"), amount("employer"), rate,
+                 limit if limit and limit > 0 else None, datetime.now(timezone.utc).isoformat()))
+            audit("Retirement plan", f"{owner_labels()[slot]}'s assumptions updated")
+            flash("Saved. The projection uses these numbers.", "success")
+
+        return mutation(save, "retirement")
+
+    @app.post("/retirement/accounts")
+    def retirement_counted():
+        def save():
+            chosen = set(request.form.getlist("account"))
+            investments = [a for a in retirement_accounts() if a["kind"] == "Investment"]
+            sql("DELETE FROM retirement_account")
+            for account in investments:
+                if account["id"] in chosen:
+                    sql("INSERT INTO retirement_account VALUES (?)", (account["id"],))
+            audit("Retirement plan", f"{len(chosen & {a['id'] for a in investments})} investment account(s) counted")
+            flash("Saved which investment accounts count toward retirement.", "success")
+
+        return mutation(save, "retirement")
 
     def full_months(count):
         """The last ``count`` complete calendar months, as (start, end) ISO dates."""

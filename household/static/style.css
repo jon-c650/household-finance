@@ -1009,3 +1009,12 @@ a.plan-card:hover { border-color: var(--brand); }
 .passkey-list li > span { display: grid; gap: .1rem; }
 .list-row .row-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
 .photo-choice { display: flex; flex-wrap: wrap; gap: 0.5rem 1rem; align-items: center; justify-content: space-between; margin-top: 0.75rem; }
+.retire-grid { display: grid; gap: 1.1rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr)); align-items: start; margin-bottom: 1.1rem; }
+.retire-card { margin: 1rem 0; }
+.retire-card p { margin: 0; }
+.retire-card p + p { margin-top: 0.35rem; }
+.panel h3 { font-size: 1rem; margin: 1.1rem 0 0.4rem; }
+.plan-settings { margin-top: 1rem; border-top: 1px solid var(--border); padding-top: 0.75rem; }
+.plan-settings summary { cursor: pointer; font-weight: 600; }
+.plan-settings form { margin-top: 0.75rem; }
+.retire-grid { margin-top: 1.1rem; }
