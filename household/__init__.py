@@ -524,6 +524,8 @@ def create_app(config=None):
     @app.template_filter("short_money")
     def short_money(value):
         value = Decimal(value) / 100
+        if abs(value) >= 1_000_000:
+            return f"${value / 1_000_000:,.2f}".rstrip("0").rstrip(".") + "M"
         if abs(value) >= 1000:
             return f"${value / 1000:,.1f}k".replace(".0k", "k")
         return f"${value:,.0f}"

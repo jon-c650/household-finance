@@ -336,6 +336,11 @@ class FeatureTest(HouseholdCase):
         self.post(self.alex, location + "/delete")
         self.assertEqual(self.app_rows("SELECT receipt FROM receipt_original"), [])
 
+    def test_short_money_uses_millions(self):
+        short = self.app.jinja_env.filters["short_money"]
+        self.assertEqual([short(150000000), short(200000000), short(125000000), short(50000000), short(99900)],
+                         ["$1.5M", "$2M", "$1.25M", "$500k", "$999"])
+
     def test_retirement_projection_math(self):
         self.assertEqual(retirement_projection(100000, 0, 0, 3), [100000, 100000, 100000, 100000])
         self.assertEqual(retirement_projection(0, 10000, 0, 2), [0, 120000, 240000])
