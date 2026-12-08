@@ -210,9 +210,11 @@ def create_app(config=None):
         return row["value"] if row and row["value"] in TIME_ZONES else DEFAULT_ZONE
 
     def apply_zone():
-        """Run this process in the household's time zone, so date.today() and local times follow it."""
-        zone = household_zone()
-        if os.environ.get("TZ") != zone:
+        """Run this process in the household's chosen time zone, so date.today() and local times follow it.
+        With no choice saved, the server's own zone (TZ in compose.yaml) stays as it is."""
+        row = sql("SELECT value FROM household_setting WHERE name='time_zone'").fetchone()
+        zone = row["value"] if row and row["value"] in TIME_ZONES else None
+        if zone and os.environ.get("TZ") != zone:
             os.environ["TZ"] = zone
             time.tzset()
         return zone
@@ -229,7 +231,8 @@ def create_app(config=None):
                 moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
             except ValueError:
                 return None
-        return moment.astimezone(ZoneInfo(os.environ.get("TZ") or DEFAULT_ZONE))
+        zone = os.environ.get("TZ")
+        return moment.astimezone(ZoneInfo(zone)) if zone in TIME_ZONES else moment.astimezone()
 
     @app.template_filter("day")
     def day_filter(value):
