@@ -119,7 +119,7 @@ class PayPalTest(Base):
         args, kwargs = self.mail.call_args
         self.assertEqual(args[2], "pat@client.example")
         self.assertIn("https://www.paypal.com/invoice/p/#INV2-0001", args[4])
-        self.assertIn("Secure payment page by PayPal", kwargs["html"])
+        self.assertIn("secure page by PayPal", kwargs["html"])
         self.assertNotIn("Stripe", kwargs["html"])
         create = json.loads(next(c[3] for c in self.paypal.calls if c[2] == "create"))
         self.assertEqual(create["items"][0]["unit_amount"], usd("300.00"))
@@ -250,11 +250,21 @@ class PayPalTest(Base):
         page = self.sent()
         args, kwargs = self.mail.call_args
         for body in (args[4], kwargs["html"]):
-            self.assertIn("(555) 010-0199 (Gig One LLC)", body)
+            self.assertIn("(555) 010-0199 (Gig One LLC)", body.replace("&#39;", "'"))
             self.assertIn("https://venmo.com/gig-one?txn=pay", body)
         self.assertIn("amount=300.00&note=Invoice+G-2001", args[4])
+        self.assertIn("Dear Pat,", kwargs["html"])
+        self.assertIn(">Pay with Venmo</a>", kwargs["html"])
+        self.assertIn("Zelle to (555) 010-0199", kwargs["html"])
+        self.assertIn("$300.00", kwargs["html"])
+        self.assertEqual([a[0] for a in kwargs["attachments"]], ["Invoice-G-2001.pdf"])
         pdf = self.get(self.alex, page + "/pdf").data
-        self.assertIn("Pay with Zelle: (555) 010-0199", PdfReader(BytesIO(pdf)).pages[0].extract_text())
+        sheet = PdfReader(BytesIO(pdf)).pages[0]
+        for expected in ("Pay with Venmo", "Zelle to (555) 010-0199", "Venmo: @gig-one"):
+            self.assertIn(expected, sheet.extract_text())
+        links = [a.get_object()["/A"]["/URI"] for a in sheet["/Annots"]]
+        self.assertEqual(len(links), 1)
+        self.assertTrue(links[0].startswith("https://venmo.com/gig-one?"))
         self.post(self.alex, page + "/pay", amount="300", paid_on=D(0), method="Venmo", fee="5.80")
         self.assertEqual(self.rows("invoice_payment")[0]["fee"], 580)
         pdf = self.get(self.alex, page + "/pdf").data

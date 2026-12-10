@@ -183,13 +183,17 @@ def register(app, ctx):
         return dict(row) if row else dict(zelle="", zelle_name="", venmo="")
 
     def direct_ways(invoice, business_id):
-        """How to pay without the Pay button, as (name, where, link or None). Test invoices get no working link."""
+        """Ways to pay besides the Pay button, each drawn as a button with a line of explanation. Zelle has no link
+        to open (it lives in each bank's app), so its button says where to send. Test invoices get no working link."""
         to, owed, out = pay_to(business_id), max(0, invoice["total"] - invoice["paid"]), []
         if owed and to["zelle"]:
-            out.append(("Zelle", to["zelle"] + (f" ({to['zelle_name']})" if to["zelle_name"] else ""), None))
+            out.append(dict(name="Zelle", color="#6d1ed4", link=None, label=f"Zelle to {to['zelle']}",
+                            hint=f"Zelle: in your bank's app, send {usd(owed)} to {to['zelle']}"
+                                 + (f" ({to['zelle_name']})" if to["zelle_name"] else "")))
         if owed and to["venmo"]:
-            out.append(("Venmo", "@" + to["venmo"], None if invoice["test"] else f"https://venmo.com/{to['venmo']}?" + urlencode(
-                dict(txn="pay", amount=f"{owed / 100:.2f}", note=f"Invoice {invoice['number']}"))))
+            out.insert(0, dict(name="Venmo", color="#0074de", label="Pay with Venmo", hint=f"Venmo: @{to['venmo']}",
+                               link=None if invoice["test"] else f"https://venmo.com/{to['venmo']}?" + urlencode(
+                                   dict(txn="pay", amount=f"{owed / 100:.2f}", note=f"Invoice {invoice['number']}"))))
         return out
 
     def likely_deposits(invoice):
@@ -312,15 +316,16 @@ def register(app, ctx):
                        "sent payment, thank you, and please ignore this." if reminder else
                        f"Here is invoice {invoice['number']}, {when}. "
                        + (design["message"] or "Thank you for your business."))
+            dear = get_row("business_client", invoice["client"])["contact"] or invoice["client_name"]
             body = "\n\n".join(p for p in (
-                opening, "\n".join(f"{l['description']}{' - ' + l['detail'] if l['detail'] else ''}: {usd(l['amount'])}" for l in lines),
+                f"Dear {dear},", opening, "\n".join(f"{l['description']}{' - ' + l['detail'] if l['detail'] else ''}: {usd(l['amount'])}" for l in lines),
                 f"Amount due: {usd(invoice['balance'])}", f"Pay online: {link}" if link else "",
-                "\n".join(f"{name}: {where}{' ' + pay if pay else ''}" for name, where, pay in ways), invoice["note"], b["pay_note"],
+                "\n".join(w["hint"] + (f" {w['link']}" if w["link"] else "") for w in ways), invoice["note"], b["pay_note"],
                 "\n".join(p for p in (b["name"], b["phone"], b["email"]) if p)) if p) + "\n"
             refused = ctx.send_mail(", ".join(everyone), subject, body,
-                          html=render_template("email/invoice.html", b=b, invoice=invoice, lines=lines, link=link,
+                          html=render_template("email/invoice.html", b=b, invoice=invoice, link=link, dear=dear, reminder=reminder,
                                                ways=ways, service=service(b), opening=opening, title=subject, due=nice(invoice["due"]), design=design,
-                                               accent=invoicing.text_color(design), on_accent=invoicing.on_color(invoicing.text_color(design))),
+                                               tint=invoicing.tint(design), accent=invoicing.text_color(design), on_accent=invoicing.on_color(invoicing.text_color(design))),
                           attachments=[(re.sub(r"[^A-Za-z0-9._-]+", "-", f"Invoice-{invoice['number']}") + ".pdf",
                                         invoicing.pdf(b, invoice, lines, link, design, ways), "application/pdf")],
                           sender_name=b["name"], reply_to=b["email"], pictures=[("logo", design["logo"])] if design["logo"] else [])

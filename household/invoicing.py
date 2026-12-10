@@ -128,6 +128,11 @@ def text_color(design):
     return "#1c2430" if design["style"] == "simple" or _light(design["accent"]) > .3 else design["accent"]
 
 
+def tint(design):
+    """A pale wash of the accent, for shading behind dark text."""
+    return "#{:02x}{:02x}{:02x}".format(*(round(255 - (255 - c) * .1) for c in rgb(design["accent"])))
+
+
 def groups(lines):
     """Lines under Services and Products, as (heading, lines, subtotal). One untitled group when they're all one kind."""
     kinds = [k for k in KINDS if any(l["kind"] == k for l in lines)]
@@ -137,7 +142,7 @@ def groups(lines):
 
 
 def pdf(business, invoice, lines, pay_url=None, design=None, ways=()):
-    """``ways`` are other ways to pay, as (name, where, link or None)."""
+    """``ways`` are other ways to pay: dicts with a label, color, link (or None) and hint."""
     design = design or DESIGN
     doc = FPDF(format="Letter", unit="pt")
     doc.set_margins(54, 54, 54)
@@ -192,7 +197,7 @@ def pdf(business, invoice, lines, pay_url=None, design=None, ways=()):
             return max(left, doc.get_y()) + 16
         with doc.offset_rendering():  # measure first, because the shading has to go underneath
             end = inside()
-        doc.set_fill_color(*(round(255 - (255 - c) * .1) for c in rgb(design["accent"])))
+        doc.set_fill_color(*rgb(tint(design)))
         doc.rect(0, top, doc.w, end - top, style="F")
         doc.set_fill_color(255, 255, 255)
         inside()
@@ -268,15 +273,34 @@ def pdf(business, invoice, lines, pay_url=None, design=None, ways=()):
     if invoice["total"] and invoice["paid"] >= invoice["total"]:
         text("Paid in full", 13, "B", (30, 120, 50), align="R")
     doc.ln(14)
-    if pay_url:
-        doc.set_font("Helvetica", "BU", 11)
-        doc.set_text_color(*accent)
-        doc.cell(0, 16, "Pay this invoice online", link=pay_url, new_x="LMARGIN", new_y="NEXT")
-        doc.ln(6)
-    for name, where, link in ways:
-        doc.set_font("Helvetica", "U" if link else "", 10)
-        doc.set_text_color(*(accent if link else ink))
-        doc.cell(0, 15, _plain(f"Pay with {name}: {where}"), link=link or "", new_x="LMARGIN", new_y="NEXT")
+    buttons = [dict(label="Pay online", color=text_color(design), link=pay_url)] if pay_url else []
+    buttons += ways
+    if buttons and doc.will_page_break(40 + 15 * len(ways)):
+        doc.add_page()
+    x = doc.l_margin
+    for button in buttons:
+        size, label = 11, _plain(button["label"])
+        doc.set_font("Helvetica", "B", size)
+        while doc.get_string_width(label) + 36 > width and size > 5:  # a very long Zelle address
+            size -= .5
+            doc.set_font("Helvetica", "B", size)
+        wide = min(width, doc.get_string_width(label) + 36)
+        if x > doc.l_margin and x + wide > doc.l_margin + width:
+            x = doc.l_margin
+            doc.set_y(doc.get_y() + 36)
+        doc.set_fill_color(*rgb(button["color"]))
+        doc.rect(x, doc.get_y(), wide, 28, style="F", round_corners=True, corner_radius=13.9)  # fpdf squares off half the height or more
+        doc.set_text_color(*rgb(on_color(button["color"])))
+        top = doc.get_y()
+        doc.set_x(x)
+        doc.cell(wide, 28, label, align="C", link=button["link"] or "")
+        doc.set_y(top)
+        x += wide + 10
+    if buttons:
+        doc.set_fill_color(255, 255, 255)
+        doc.set_y(doc.get_y() + 38)
+    for way in ways:
+        text(way["hint"], 10, color=soft)
     if ways:
         doc.ln(6)
     for note in (invoice["note"], business["pay_note"]):
