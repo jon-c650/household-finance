@@ -55,6 +55,19 @@ def upcoming(start, anchor, cadence, today):
     return start
 
 
+def deposit_method(memo):
+    """How a client's money arrived, going by the bank's wording: 'Zelle', 'Venmo', 'Check' or None. Banks don't say who
+    wrote a check, so any deposit made by phone, at a branch or at a machine may be one."""
+    text = memo.casefold()
+    for name in ("Zelle", "Venmo"):
+        if name.casefold() in text:
+            return name
+    if re.search(r"direct dep|payroll|intuit|stripe|paypal|square|interest|transfer|cash dep|returned|reversal", text):
+        return None
+    return "Check" if re.search(r"\b(mobile|remote|online|atm|branch|counter|teller|check|e)[ -]*(check[ -]*)?deposit|"
+                                r"\bdeposit (made )?(in|at) (a )?(branch|atm)|^deposit\b", text) else None
+
+
 def status(invoice, today):
     """(key, label) for an invoice with total, paid and pay_state."""
     if invoice["status"] == "void":

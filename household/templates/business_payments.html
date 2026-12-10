@@ -11,7 +11,7 @@
 {{ test_note(b) }}
 <section class="panel" id="direct">
   <h2>Zelle and Venmo</h2>
-  <p class="muted">Shown on every invoice. The money goes straight to you, so the app can't see it arrive. When a Zelle or Venmo deposit for the same amount reaches a synced account, the invoice asks you to confirm it.</p>
+  <p class="muted">Shown on every invoice. The money goes straight to you, so the app can't see it arrive. When a Zelle, Venmo or check deposit for the same amount reaches a synced account, the invoice asks you to confirm it.</p>
   <form class="form-grid" method="post" action="{{ url_for('admin_business_payments') }}" autocomplete="off">{{ start() }}
     <label>Zelle email or mobile number<input name="zelle" maxlength="254" value="{{ to.zelle }}"></label>
     <label>Name clients see in Zelle (optional)<input name="zelle_name" maxlength="80" value="{{ to.zelle_name }}"></label>

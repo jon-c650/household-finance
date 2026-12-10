@@ -151,7 +151,7 @@ def register(app, ctx):
             elif i["state"] != "paid" and i["pay_state"] in ("failed", "returned"):
                 detail = f"The payment of {usd(i['balance'])} didn't go through. Send the invoice again for a new pay link"
             elif deposits:
-                detail = f"A {deposits[0]['method']} deposit of {usd(i['balance'])} on {nice(deposits[0]['posted'])} may have paid this. Open it to confirm"
+                detail = f"A {deposits[0]['method'].replace('Check', 'check')} deposit of {usd(i['balance'])} on {nice(deposits[0]['posted'])} may have paid this. Open it to confirm"
             elif i["state"] == "overdue":
                 detail = f"{usd(i['balance'])} was due {nice(i['due'])}"
             if detail:
@@ -198,18 +198,17 @@ def register(app, ctx):
         return out
 
     def likely_deposits(invoice):
-        """Zelle and Venmo deposits for exactly what an invoice is owed, not yet used for anything. The banks don't
-        say which invoice they're for, so a person confirms."""
+        """Zelle, Venmo and check deposits for exactly what an invoice is owed, not yet used for anything. The banks
+        don't say which invoice they're for, so a person confirms."""
         if invoice["status"] != "sent" or invoice["test"] or not invoice["balance"]:
             return []
         rows = sql("""SELECT entry.id, entry.posted, entry.memo, entry.amount, account.name AS account_name FROM entry
                       JOIN account ON account.id=entry.account LEFT JOIN excluded_entry ON excluded_entry.entry=entry.id
                       WHERE excluded_entry.entry IS NULL AND entry.amount=? AND entry.posted>=?
-                      AND (LOWER(entry.memo) LIKE ? OR LOWER(entry.memo) LIKE ?)
                       AND entry.id NOT IN (SELECT entry FROM invoice_payment WHERE entry IS NOT NULL)
                       AND entry.id NOT IN (SELECT entry FROM business_income) ORDER BY entry.posted""",
-                   (invoice["balance"], invoice["issued"], "%zelle%", "%venmo%"))
-        return [dict(r, method="Zelle" if "zelle" in r["memo"].casefold() else "Venmo") for r in rows]
+                   (invoice["balance"], invoice["issued"]))
+        return [dict(r, method=method) for r in rows if (method := invoicing.deposit_method(r["memo"]))]
 
     def new_invoice(b, client, issued, lines, created_by, note="", schedule=None, due=None, auto=0):
         """Insert a draft and return its id, or None if this schedule date already has one."""
@@ -417,7 +416,8 @@ def register(app, ctx):
                 continue
             entry = found[0]
             sql("UPDATE invoice_payment SET entry=? WHERE id=?", (entry["id"], p["id"]))
-            if entry["category"] == "Uncategorized":
+            if entry["category"] == "Uncategorized" or (
+                    entry["category"] == "Transfer" and p["method"] == "Check" and invoicing.deposit_method(entry["memo"]) == "Check"):
                 sql("UPDATE entry SET category='Income' WHERE id=?", (entry["id"],))
             audit("Invoice deposit matched", p["number"], entry["account"], actor=actor)
         db().commit()
@@ -1076,7 +1076,8 @@ def register(app, ctx):
                 sql("""INSERT INTO invoice_payment (id, invoice, paid_on, amount, fee, method, reference, entry, created)
                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""", (payment, invoice_id, paid_on, amount, fee, method, payment, deposit, stamp()))
                 if deposit:
-                    sql("UPDATE entry SET category='Income' WHERE id=? AND category='Uncategorized'", (deposit,))
+                    # Confirmed as the client's money, so it isn't a move between their own accounts.
+                    sql("UPDATE entry SET category='Income' WHERE id=? AND category IN ('Uncategorized', 'Transfer')", (deposit,))
                 sql("UPDATE invoice SET status='sent', auto=0, send_error='' WHERE id=?", (invoice_id,))
                 audit("Invoice payment recorded", f"{invoice['number']} · {usd(amount)} · {method}")
                 match_deposits()

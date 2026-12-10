@@ -6,7 +6,7 @@ from unittest import mock
 
 from pypdf import PdfReader
 
-from household import paypalpay
+from household import invoicing, paypalpay
 from test_business import D, TODAY, BusinessTest as Base
 
 CLIENT, SECRET = "A" * 40, "E" * 40
@@ -319,6 +319,34 @@ class PayPalTest(Base):
         self.sent()
         self.assertIn("@gig-one", self.mail.call_args.args[4])
         self.assertNotIn("venmo.com", self.mail.call_args.args[4] + self.mail.call_args.kwargs["html"])
+
+    def test_check_deposit_is_offered(self):
+        for memo, method in (("MOBILE DEPOSIT : REF NUMBER :123", "Check"), ("eDeposit in Branch 01/02/26", "Check"), ("ATM CHECK DEPOSIT", "Check"),
+                             ("DEPOSIT", "Check"), ("Zelle mobile deposit", "Zelle"), ("INTUIT 123 DEPOSIT", None), ("ACME DIRECT DEPOSIT", None),
+                             ("ONLINE TRANSFER FROM SAVINGS", None), ("Deposit interest", None), ("SAFEWAY", None)):
+            self.assertEqual(invoicing.deposit_method(memo), method, memo)
+        self.write("UPDATE business SET remind=1")
+        page = self.sent(issued=D(-40), due=D(-20))
+        self.write("UPDATE invoice_email SET sent=?", (D(-30),))
+        self.deposit("MOBILE DEPOSIT : REF NUMBER :1", "300.00")
+        self.write("UPDATE entry SET category='Transfer'")
+        self.mail.reset_mock()
+        self.run_daily()
+        self.mail.assert_not_called()  # no reminder while a check may have paid it
+        self.assertIn("A check deposit of $300.00", self.text("/inbox"))
+        self.assertIn('name="method" value="Check"', self.text(page))
+        self.post(self.alex, page + "/pay", deposit=self.rows("entry")[0]["id"], amount="300", paid_on=D(0), method="Check")
+        self.assertEqual(self.rows("invoice_payment")[0]["entry"], self.rows("entry")[0]["id"])
+        self.assertEqual(self.rows("entry")[0]["category"], "Income")
+
+    def test_check_recorded_by_hand_finds_its_deposit(self):
+        page = self.sent()
+        self.post(self.alex, page + "/pay", amount="300", paid_on=D(0), method="Check")
+        self.deposit("MOBILE DEPOSIT : REF NUMBER :1", "300.00")
+        self.write("UPDATE entry SET category='Transfer'")
+        self.run_daily()
+        self.assertEqual(self.rows("invoice_payment")[0]["entry"], self.rows("entry")[0]["id"])
+        self.assertEqual(self.rows("entry")[0]["category"], "Income")
 
     def test_zelle_deposit_is_offered_and_holds_reminders(self):
         self.direct(zelle="me@example.com")
