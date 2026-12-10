@@ -14,7 +14,7 @@
       <label>Due{% if not invoice %} (blank: {{ b.terms_days ~ ' days' if b.terms_days else 'on receipt' }}){% endif %}<input name="due" type="date" {% if invoice %}required{% endif %} value="{{ invoice.due if invoice else '' }}"></label>
     </div>
     <h2 class="biz-lines-title">Lines</h2>
-    <p class="muted small-note">Choose from your <a href="{{ url_for('business_items', b=b.id) }}">services and products</a> or type anything. Empty rows are ignored.</p>
+    <p class="muted small-note">{% if items %}Choose from your <a href="{{ url_for('business_items', b=b.id) }}">services and products</a> or type your own.{% else %}Type what you're billing for, or save your usual <a href="{{ url_for('business_items', b=b.id) }}">services and products</a> to choose from.{% endif %} Empty rows are ignored.</p>
     {{ line_editor(lines, blank, items) }}
     <label>Note to the client (optional)<textarea name="note" rows="2" maxlength="400">{{ invoice.note if invoice else '' }}</textarea></label>
     <p><button class="primary">{{ 'Save' if invoice else 'Save draft' }}</button></p>

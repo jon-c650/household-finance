@@ -26,8 +26,9 @@
   <label class="wide">Payment note on invoices (optional)<textarea name="pay_note" rows="2" maxlength="400" placeholder="Checks payable to…">{{ b.pay_note if b else '' }}</textarea></label>
   <label class="check wide"><input type="checkbox" name="remind" value="1" {% if b and b.remind %}checked{% endif %}> Email clients a friendly reminder when an invoice is 3 days late, then weekly, up to 3 times</label>
 {% endmacro %}
-{% macro line(l) %}<div class="biz-line" data-line><input type="hidden" name="extra" value="{{ l.extra or '' if l else '' }}">
-  <label class="biz-what"><span>Service or product</span><input name="description" maxlength="200" value="{{ l.description if l else '' }}"></label>
+{% macro line(l, items) %}<div class="biz-line" data-line><input type="hidden" name="extra" value="{{ l.extra or '' if l else '' }}">
+  <div class="biz-what">{% if items %}<label class="biz-choose"><span>Service or product</span><select data-pick-item><option value="">Choose from your list…</option>{% for kind, title in [('service', 'Services'), ('product', 'Products')] %}{% set members = items|selectattr('kind', 'equalto', kind)|list %}{% if members %}<optgroup label="{{ title }}">{% for i in members %}<option value="{{ i.id }}" data-kind="{{ i.kind }}" data-name="{{ i.name }}" data-unit="{{ i.unit }}" data-detail="{{ i.detail }}" data-price="{{ '%.2f'|format(i.price / 100) }}">{{ i.name }} · {{ i.price|money }}{% if i.unit %} / {{ i.unit }}{% endif %}</option>{% endfor %}</optgroup>{% endif %}{% endfor %}</select></label>{% endif %}
+    <label>{% if items %}<span class="biz-own">Name on the invoice</span>{% else %}<span>Service or product</span>{% endif %}<input name="description" maxlength="200" {% if items %}placeholder="Or type your own"{% endif %} value="{{ l.description if l else '' }}"></label></div>
   <label class="biz-detail"><span>Details (optional)</span><input name="detail" maxlength="300" value="{{ l.detail if l else '' }}"></label>
   <label><span>Type</span><select name="kind"><option value="service">Service</option><option value="product" {% if l and l.kind == 'product' %}selected{% endif %}>Product</option></select></label>
   <label><span>Quantity</span><input name="quantity" inputmode="decimal" maxlength="9" value="{{ l.quantity if l else '1' }}"></label>
@@ -37,10 +38,9 @@
 </div>{% endmacro %}
 {% macro line_editor(lines, blank, items) %}
     <div data-lines>
-      {% for n in range(lines|length + blank) %}{{ line(lines[n] if n < lines|length else None) }}{% endfor %}
-      <template>{{ line(None) }}</template>
+      {% for n in range(lines|length + blank) %}{{ line(lines[n] if n < lines|length else None, items) }}{% endfor %}
+      <template>{{ line(None, items) }}</template>
       <div class="inline wrap biz-line-tools">
-        {% if items %}<label><span class="sr-only">Add a saved service or product</span><select data-add-item><option value="">Add from your list…</option>{% for kind, title in [('service', 'Services'), ('product', 'Products')] %}{% set members = items|selectattr('kind', 'equalto', kind)|list %}{% if members %}<optgroup label="{{ title }}">{% for i in members %}<option value="{{ i.id }}" data-kind="{{ i.kind }}" data-name="{{ i.name }}" data-unit="{{ i.unit }}" data-detail="{{ i.detail }}" data-price="{{ '%.2f'|format(i.price / 100) }}">{{ i.name }} · {{ i.price|money }}{% if i.unit %} / {{ i.unit }}{% endif %}</option>{% endfor %}</optgroup>{% endif %}{% endfor %}</select></label>{% endif %}
         <button type="button" data-add-line>Add a line</button>
         <strong class="biz-total">Total <span class="amount" data-lines-total aria-live="polite"></span></strong>
       </div>

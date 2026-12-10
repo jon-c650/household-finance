@@ -226,7 +226,7 @@
 
   // Invoices: add and remove lines, fill one in from the saved services and products, and keep a running total.
   document.querySelectorAll("[data-lines]").forEach(function (box) {
-    var template = box.querySelector("template"), picker = box.querySelector("[data-add-item]");
+    var template = box.querySelector("template");
     var field = function (line, name) { return line.querySelector("[name=" + name + "]"); };
     var lines = function () { return Array.from(box.querySelectorAll("[data-line]")); };
     function total() {
@@ -241,24 +241,35 @@
       return lines().pop();
     }
     box.querySelector("[data-add-line]").addEventListener("click", function () { field(add(), "description").focus(); });
-    if (picker) picker.addEventListener("change", function () {
-      var item = picker.selectedOptions[0].dataset;
-      if (!picker.value) return;
-      var line = lines().find(function (l) { return !field(l, "description").value.trim() && !field(l, "rate").value.trim(); }) || add();
+    // Each line's menu shows the saved item with that name, or "Choose from your list" for anything typed in.
+    function sync(line) {
+      var picker = line.querySelector("[data-pick-item]");
+      if (!picker) return;
+      var name = field(line, "description").value.trim();
+      var match = name && Array.from(picker.options).find(function (o) { return o.dataset.name === name; });
+      picker.value = match ? match.value : "";
+    }
+    box.addEventListener("change", function (event) {
+      var picker = event.target.closest("[data-pick-item]");
+      if (!picker || !picker.value) return;
+      var item = picker.selectedOptions[0].dataset, line = picker.closest("[data-line]");
       field(line, "description").value = item.name;
       field(line, "kind").value = item.kind;
       field(line, "unit").value = item.unit;
       field(line, "detail").value = item.detail;
       field(line, "rate").value = item.price;
-      picker.value = "";
+      field(line, "extra").value = "";  // no longer the billable extra it was, which goes back to waiting
       total();
-      field(line, "quantity").select();
     });
     box.addEventListener("click", function (event) {
       var button = event.target.closest("[data-remove-line]");
       if (button) { button.closest("[data-line]").remove(); total(); }
     });
-    box.addEventListener("input", total);
+    box.addEventListener("input", function (event) {
+      if (event.target.name === "description") sync(event.target.closest("[data-line]"));
+      total();
+    });
+    lines().forEach(sync);
     total();
   });
 })();

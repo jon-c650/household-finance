@@ -1052,6 +1052,8 @@ input.biz-fee:not([type=hidden]):not([type=checkbox]):not([type=radio]) { width:
 .biz-pick small { display: block; }
 .biz-lines-title { margin-top: 1.4rem; }
 .biz-line { display: grid; grid-template-columns: minmax(0, 1fr) 7.5rem 5.5rem 6rem 7.5rem auto; gap: .6rem; align-items: end; margin-bottom: .7rem; }
+.biz-what { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); gap: .6rem; align-items: end; }
+html:not(.js) .biz-choose { display: none; }
 .biz-line .biz-detail { grid-column: 1 / -1; grid-row: 2; }
 .biz-line-detail { display: block; color: var(--muted); }
 .biz-contacts { border: 0; padding: 0; margin: 0; min-width: 0; }

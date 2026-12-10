@@ -352,6 +352,8 @@ class BusinessTest(HouseholdCase):
         self.post(self.alex, "/business/items", business=self.biz, name="Odd", kind="gift", price="5")
         self.assertEqual(len(self.rows("business_item")), 2)
         form = self.text("/business/invoices/new")
+        self.assertEqual(form.count("data-pick-item"), form.count("data-line>"))  # a menu on every row, and on added ones
+        self.assertGreater(form.count("data-pick-item"), 1)
         self.assertIn('data-price="90.00"', form)
         page = self.post(self.alex, "/business/invoices/new", business=self.biz, client=self.client_id, issued=D(0),
                          description=["Router", "Support", ""], kind=["product", "service", "service"], quantity=["1", "2.5", "1"],
