@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{% from "forms.html" import csrf %}
+{% from "business_parts.html" import head, test_note with context %}
+{% block title %}Online payments{% endblock %}
+{% block content %}
+<a class="back" href="{{ url_for('business_settings', b=b.id) }}">← Business settings</a>
+{{ head(b, businesses, 'admin_business_payments', 'Online payments') }}
+{{ test_note(b) }}
+<section class="panel">
+  <div class="section-head"><h2>Stripe</h2><span class="tag {{ 'ok' if b.stripe_mode == 'live' else 'warn' if b.stripe_mode else '' }}">{{ {'live': 'Connected', 'test': 'Test mode'}.get(b.stripe_mode, 'Not connected') }}</span></div>
+  <p class="muted">Each invoice gets a Pay button that opens Stripe's own page. Card and bank numbers never reach this app. Stripe takes its fee from each payment and deposits the rest in your bank.</p>
+  {% if b.stripe_status %}<p class="notice error"><span>{{ b.stripe_status }}</span></p>{% elif b.stripe_checked %}<p class="muted small-note">Last checked {{ b.stripe_checked|when }}.</p>{% endif %}
+  <form class="form-grid" method="post" action="{{ url_for('admin_business_payments') }}" autocomplete="off">{{ csrf() }}<input type="hidden" name="business" value="{{ b.id }}">
+    <label>Clients can pay by<select name="methods">{% for k, t in [('both', 'Bank transfer or card'), ('bank', 'Bank transfer only (lowest fee)'), ('card', 'Card only')] %}<option value="{{ k }}" {% if b.stripe_methods == k %}selected{% endif %}>{{ t }}</option>{% endfor %}</select></label>
+    <label>{{ 'Replace the key' if b.stripe_mode else 'Restricted key' }}<input name="key" type="password" maxlength="300" autocomplete="new-password" placeholder="{{ 'Leave blank to keep the current key' if b.stripe_mode else 'rk_test_… or rk_live_…' }}"></label>
+    <div class="wide"><button class="primary">Save</button></div></form>
+  {% if b.stripe_mode %}<form method="post" action="{{ url_for('admin_business_payments') }}" data-confirm="Disconnect Stripe from {{ b.name }}?">{{ csrf() }}<input type="hidden" name="business" value="{{ b.id }}"><button class="quiet" name="action" value="remove">Disconnect Stripe</button></form>{% endif %}
+</section>
+<section class="panel">
+  <h2>How to connect</h2>
+  <ol>
+    <li>Create an account at stripe.com and finish its business and bank details.</li>
+    <li>In Stripe, turn on ACH Direct Debit under payment methods if you want bank transfers.</li>
+    <li>Under Developers → API keys, create a <strong>restricted key</strong>. Give it <strong>Write</strong> for Products, Prices and Payment Links, and <strong>Read</strong> for Checkout Sessions, PaymentIntents, Charges and Balance transactions. Leave everything else at None.</li>
+    <li>Start with a <strong>test</strong> key, send yourself an invoice and pay it with one of Stripe's test cards. Then replace it with a live key.</li>
+  </ol>
+  <p class="muted">The key is stored encrypted and is never shown again.</p>
+</section>
+{% endblock %}

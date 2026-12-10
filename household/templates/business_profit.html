@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% from "forms.html" import csrf %}
+{% from "business_parts.html" import head, year_tabs with context %}
+{% block title %}Profit{% endblock %}
+{% macro signed(a) %}{{ '-' if a < 0 }}{{ a|abs|money }}{% endmacro %}
+{% macro hidden(what) %}{{ csrf() }}<input type="hidden" name="business" value="{{ b.id }}"><input type="hidden" name="year" value="{{ year }}"><input type="hidden" name="what" value="{{ what }}">{% endmacro %}
+{% block content %}
+{% call head(b, businesses, 'business_profit', 'Profit') %}{{ year_tabs(b, 'business_profit', years, year) }}<a class="button-link" href="{{ url_for('business_profit_pdf', b=b.id, year=year) }}" target="_blank" rel="noopener">PDF report</a>{% endcall %}
+<div class="metrics">
+  <section class="tile featured"><h2>Profit in {{ year }}</h2><p class="figure">{{ signed(profit) }}</p><small>Before income tax, mileage and home office</small></section>
+  <section class="tile"><h2>Income</h2><p class="figure">{{ income|money }}</p><small>Money received</small></section>
+  <section class="tile"><h2>Costs</h2><p class="figure">{{ signed(costs) }}</p><small>Business purchases and payment fees</small></section>
+</div>
+{% if loose %}<p class="notice"><span>{{ signed(loose) }} in business costs isn't assigned to a business yet. <a href="{{ url_for('business_home', b=b.id, year=year) }}#costs">Choose which business</a></span></p>{% endif %}
+<section class="panel">
+  <h2>By client</h2>
+  <div class="table-scroll"><table class="biz-tight"><thead><tr><th>Client</th><th class="end">Income</th><th class="end">Costs</th><th class="end">Profit</th><th class="end">Kept</th></tr></thead>
+    <tbody>{% for c in clients %}<tr><td>{{ c.name }}</td><td class="end amount">{{ c.income|money }}</td><td class="end amount">{{ signed(c.costs) }}</td><td class="end amount"><strong>{{ signed(c.profit) }}</strong></td><td class="end">{{ c.margin ~ '%' if c.margin is not none else '' }}</td></tr>
+    {% else %}<tr><td colspan="5" class="muted">Nothing in {{ year }} yet.</td></tr>{% endfor %}</tbody></table></div>
+  <p class="muted small-note">“Kept” is the share of income left after costs. Assign costs and deposits below to fill this in.</p>
+</section>
+<section class="panel">
+  <h2>By month</h2>
+  <div class="table-scroll"><table class="biz-tight"><thead><tr><th>Month</th><th class="end">Income</th><th class="end">Costs</th><th class="end">Profit</th></tr></thead>
+    <tbody>{% for m in months %}<tr><td>{{ m.name }}</td><td class="end amount">{{ m.income|money }}</td><td class="end amount">{{ signed(m.costs) }}</td><td class="end amount">{{ signed(m.income - m.costs) }}</td></tr>{% endfor %}
+    {% if undated %}<tr><td>Entered for the whole year</td><td></td><td class="end amount">{{ signed(undated) }}</td><td class="end amount">{{ signed(-undated) }}</td></tr>{% endif %}</tbody></table></div>
+</section>
+<section class="panel">
+  <div class="section-head"><h2>Costs by type</h2><a href="{{ url_for('taxes', year=year) }}#business">Change types on Taxes →</a></div>
+  {% for type, total in types %}<div class="list-row"><span>{{ type }}</span><strong class="amount">{{ signed(total) }}</strong></div>{% else %}<p class="muted empty">No costs yet. Mark purchases as Business on the Taxes page.</p>{% endfor %}
+</section>
+{% if all_clients and lines %}
+<section class="panel" id="costs">
+  <h2>Which client was it for?</h2>
+  <p class="muted">Tick costs, then the client. If you tick several clients, the cost is split evenly. Leave general costs unassigned.</p>
+  <form method="post" action="{{ url_for('assign_client') }}">{{ hidden('costs') }}
+    <div class="biz-scroll">{% for c in lines %}<label class="list-row biz-pick"><span class="check"><input type="checkbox" name="entry" value="{{ c.id }}"><span>{{ c.merchant }}<small>{{ c.posted or 'Whole year' }} · {{ c.client_names or 'No client' }}{% if c.rule and c.client_names %} (every purchase){% endif %}</small></span></span><strong class="amount">{{ signed(c.counts) }}</strong></label>{% endfor %}</div>
+    <div class="inline wrap biz-actions">{% for c in all_clients %}<label class="check"><input type="checkbox" name="client" value="{{ c.id }}"> {{ c.name }}</label>{% endfor %}</div>
+    <label class="check"><input type="checkbox" name="every" value="1"> Every purchase from the same places, including future ones</label>
+    <p><button class="primary">Assign</button> <small class="muted">With no client ticked, this clears the assignment.</small></p>
+  </form>
+</section>
+{% endif %}
+{% if all_clients and deposits %}
+<section class="panel" id="income">
+  <h2>Deposits without an invoice</h2>
+  <form method="post" action="{{ url_for('assign_client') }}">{{ hidden('income') }}
+    <div class="biz-scroll">{% for d in deposits %}<label class="list-row biz-pick"><span class="check"><input type="checkbox" name="entry" value="{{ d.entry }}"><span>{{ d.memo }}<small>{{ d.day }} · {{ d.client_name or 'No client' }}</small></span></span><strong class="amount">{{ d.amount|money }}</strong></label>{% endfor %}</div>
+    <div class="inline wrap biz-actions"><label>From<select name="client"><option value="">No client</option>{% for c in all_clients %}<option value="{{ c.id }}">{{ c.name }}</option>{% endfor %}</select></label><button class="primary">Assign</button></div>
+  </form>
+</section>
+{% endif %}
+{% endblock %}

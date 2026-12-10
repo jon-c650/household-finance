@@ -75,7 +75,7 @@
         </form>
         <div class="inline wrap ahead-edit-more">
           {% if i.kind == 'cost' and i.every != 'once' and not i.bill %}
-          <form class="inline wrap" method="post" action="{{ url_for('forecast_item_action', forecast_id=plan.id, item_id=i.id, action='bill') }}">{{ csrf() }}
+          <form class="inline wrap form-line" method="post" action="{{ url_for('forecast_item_action', forecast_id=plan.id, item_id=i.id, action='bill') }}">{{ csrf() }}
             <label>Paid from<select name="account">{% for a in accounts %}<option value="{{ a.id }}">{{ a.name }}</option>{% endfor %}</select></label>
             <label>Due day<input name="day" inputmode="numeric" value="1" size="3" maxlength="2"></label>
             <button class="quiet">Add to Bills</button>

@@ -26,7 +26,7 @@
     <p class="eyebrow">{{ 'You' if not who else people[who] }} can comfortably save</p>
     <p class="plan-figure {{ 'negative' if plan.available < 0 }}">{{ plan.safe|money }}<span> a month</span></p>
     {% if plan.available < 0 %}<p class="negative">{{ icon('alert') }} Planned spending is {{ (-plan.available)|money }} a month more than income. Lower everyday spending or fixed costs to start saving.</p>
-    {% else %}<p class="muted">That's {{ '%.0f'|format(plan.rate * 100) }}% of income, about {{ (plan.safe * 12)|money }} a year{% if plan.cut %}, including {{ plan.cut|money }} a month from trimming everyday spending{% endif %}{% if plan.category_cut %}, with {{ plan.category_cut|money }} a month from cutting back on {{ plan.cut_names|join(', ') }}{% endif %}.</p>{% endif %}
+    {% else %}<p class="muted">{% if plan.rate is not none %}That's {{ '%.0f'|format(plan.rate * 100) }}% of income, about{% else %}About{% endif %} {{ (plan.safe * 12)|money }} a year{% if plan.cut %}, including {{ plan.cut|money }} a month from trimming everyday spending{% endif %}{% if plan.category_cut %}, with {{ plan.category_cut|money }} a month from cutting back on {{ plan.cut_names|join(', ') }}{% endif %}.</p>{% endif %}
   </div>
   <div class="plan-compare">
     <div><small>Actually added to savings</small><strong class="amount {{ 'negative' if actual < 0 }}">{{ actual|money }}<span class="muted"> /mo</span></strong></div>
@@ -71,6 +71,9 @@
 {% if ways %}
 <section class="panel" id="ways">
   <div class="section-head"><h2>Ways to save</h2><small>{{ 'Your' if not who else people[who] ~ "'s" }} spending outside the essentials, a month on average</small></div>
+  {% if trim_count %}
+  <div class="trim-summary">{{ icon('sparkle') }}<span>{% if trim_kept %}Your cut-backs have kept about <strong>{{ trim_kept|money }}</strong> so far compared with how you spent before. Nice work.{% else %}You're tracking {{ trim_count }} cut-back{{ 's' if trim_count != 1 }}. Each one below shows how it's going since you chose it.{% endif %}</span></div>
+  {% endif %}
   <p class="muted small-note">Pick a cut and apply it to see it in the plan above. Choices are saved{% if people %}{% if who %} for {{ people[who] }}{% else %}: here they apply to both of you, and each person's own page can set their own{% endif %}{% endif %}. Housing, groceries, utilities, insurance, health and other essentials aren't listed.</p>
   <form method="post" action="{{ url_for('save_plan_trims') }}">{{ csrf() }}
   {% if who %}<input type="hidden" name="who" value="{{ who }}">{% endif %}
@@ -90,6 +93,27 @@
       </div>
       <label class="way-pick"><span class="sr-only">Cut back on {{ w.category }}</span>
         <select name="trim">{% if w.cut is none %}<option value="{{ w.category }}:keep" selected>Each set their own</option>{% endif %}<option value="{{ w.category }}:0" {% if w.cut == 0 %}selected{% endif %}>No change</option>{% for pct, saved in w.options %}<option value="{{ w.category }}:{{ pct }}" {% if w.cut == pct %}selected{% endif %}>{{ {25: 'Cut a quarter', 50: 'Cut in half', 100: 'Stop'}[pct] }}</option>{% endfor %}</select></label>
+      {% if w.progress %}{% set p = w.progress %}
+      <div class="way-progress">
+        <div class="section-head">
+          <span>{% if p.status == 'met' %}<span class="tag ok">{{ icon('check') }} On track</span>
+          {% elif p.status == 'partway' %}<span class="tag info">{{ icon('up') }} Partway there</span>
+          {% elif p.status == 'early' %}<span class="tag">Just started</span>
+          {% else %}<span class="tag">Not there yet</span>{% endif %}
+          <small class="muted">since {{ p.started }}</small></span>
+          {% if p.status != 'early' and p.kept > 0 %}<strong class="amount inflow-text">{{ p.kept|money }} kept</strong>{% endif %}
+        </div>
+        {% if p.status != 'early' %}{{ bar(p.percent, 100, 's-ok' if p.status == 'met' else 's-close') }}{% endif %}
+        <small>
+          {% if p.status == 'early' %}{{ p.spent|money }} on {{ w.category|lower }} in the first {{ p.days }} day{{ 's' if p.days != 1 }}. Give it a week to see how it's going.
+          {% elif p.status == 'met' %}{{ p.spent|money }} on {{ w.category|lower }} in {{ p.days }} days, where your old pace would have been about {{ p.before|money }}.{% if p.stop %} You've stopped it completely.{% else %} You're at or under your goal of {{ p.goal|money }}.{% endif %}
+          {% elif p.status == 'partway' %}{{ p.spent|money }} on {{ w.category|lower }} in {{ p.days }} days, about {{ p.kept|money }} less than your old pace of {{ p.before|money }}. That's {{ p.percent }}% of the way to your goal of {{ p.goal|money }}.
+          {% else %}{{ p.spent|money }} on {{ w.category|lower }} in {{ p.days }} days, {{ 'a bit above' if p.spent > p.before * 1.1 else 'close to' }} your old pace of about {{ p.before|money }}. The goal for this stretch is {{ p.goal|money }}, and every bit you trim counts.{% endif %}
+        </small>
+        {% if p.month and p.stop %}<small class="muted">{{ month_name }} so far: {{ p.month_spent|money }}</small>
+        {% elif p.month %}<small class="muted">{{ month_name }} so far: {{ p.month_spent|money }} of {{ p.month_goal|money }}{% if p.month_left >= 0 %} · {{ p.month_left|money }} left{% else %} · {{ (-p.month_left)|money }} past the goal{% endif %}</small>{% endif %}
+      </div>
+      {% endif %}
     </div>
   {% endfor %}
   </div>

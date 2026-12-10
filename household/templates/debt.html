@@ -62,8 +62,9 @@
   <section class="tile"><span class="tile-icon violet">{{ icon('target') }}</span><h2>Paid down</h2>{% if progress %}<p class="figure">{{ progress.down|money }}</p>{{ bar(progress.pct, 100, 's-ok') }}<small>{{ progress.pct }}% since {{ progress.started }}</small>{% else %}<p class="figure">—</p><small>Save a plan to start tracking</small>{% endif %}</section>
 </div>
 
-<section class="panel">
+<section class="panel" id="compare">
   <div class="section-head"><h2>Compare plans</h2><small class="muted">{{ plan.budget|money }} a month: {{ (plan.budget - settings.extra)|money }} in minimums plus {{ settings.extra|money }} extra</small></div>
+  <p class="muted">{% if view.same %}With these debts and amounts, all three plans pay the same.{% elif view.apart %}Until {{ view.apart }} every plan pays the same amounts{% if not settings.extra %}, because there's nothing extra beyond the minimums yet{% endif %}. After that, each one sends the freed-up money to a different debt.{% else %}The plans send your extra money to different debts, starting this month.{% endif %}{% if not settings.extra %} <a href="#plan">Add an extra amount each month</a> to see a bigger difference sooner.{% endif %}</p>
   <div class="plan-options">
     {% for key, info in strategies.items() %}{% set r = view.results[key] %}
     <article class="plan-option {{ 'chosen' if key == view.chosen }}">
@@ -72,9 +73,11 @@
       <dl class="card-facts">
         <div><dt>Debt-free</dt><dd>{{ r.date or 'Not at this amount' }}{% if r.months %} <small>{{ r.months }} months</small>{% endif %}</dd></div>
         <div><dt>Interest</dt><dd>{{ r.interest|money if r.finished else '—' }}</dd></div>
-        <div><dt>Paid off first</dt><dd>{{ r.first or '—' }}</dd></div>
       </dl>
+      <p class="plan-order-title">Paid off in this order</p>
+      <ol class="plan-order">{% for o in r.order %}<li><span>{{ o.name }}</span> <small class="muted">{{ o.date or 'not at this amount' }}</small></li>{% endfor %}</ol>
       {% for p in r.promos if p.left %}<p class="promo-warning">{{ icon('alert') }} Leaves {{ p.left|money }} of the {{ p.debt }} promo unpaid when it ends {{ p.ends }}{% if p.deferred %}. With deferred interest, the card then charges interest back to the purchase date{% endif %}.</p>{% endfor %}
+      {% if key != view.chosen %}<form method="post" action="{{ url_for('debt_plan_choose') }}">{{ csrf() }}<input type="hidden" name="strategy" value="{{ key }}"><button>Use {{ info[0] }}</button></form>{% endif %}
     </article>
     {% endfor %}
   </div>
@@ -108,6 +111,7 @@
 
 <section class="panel" id="plan">
   <h2>Your plan</h2>
+  <p class="muted">You're using {{ strategies[settings.strategy][0] }}. {% if plan %}Switch under <a href="#compare">Compare plans</a>. {% endif %}Change the amount or the debts here, then save to see every plan worked out again.</p>
   <form class="form-grid" method="post" action="{{ url_for('debt_plan_save') }}">{{ csrf() }}
     <label>Extra each month, on top of minimums ($)<input name="extra" inputmode="decimal" value="{{ '%.2f'|format(settings.extra / 100) }}"></label>
     <div class="wide muted small-note">
@@ -115,14 +119,12 @@
       {% if spare.spare > 0 %}That leaves about {{ spare.spare|money }} a month. Half of it, {{ spare.suggestion|money }}, is a comfortable starting point.{% else %}There wasn't money left over on average, so any extra would need to come from spending less.{% endif %}
       {% else %}Once a few months of income and spending are in, a starting point for the extra payment appears here.{% endif %}
     </div>
-    <fieldset class="wide plan-choice"><legend>Plan</legend>
-      {% for key, info in strategies.items() %}<label class="check plan-radio"><input type="radio" name="strategy" value="{{ key }}" {% if key == settings.strategy %}checked{% endif %}><span><strong>{{ info[0] }}</strong> <span class="muted">{{ info[1] }}</span></span></label>{% endfor %}
-    </fieldset>
+    <input type="hidden" name="strategy" value="{{ settings.strategy }}">
     <fieldset class="wide plan-choice"><legend>Debts in the plan</legend>
       {% for d in owing %}<label class="check"><input type="checkbox" name="include_{{ d.id }}" value="1" {% if d.included %}checked{% endif %}> {{ d.name }} <span class="muted">{{ d.owed|money }}{% if d.kind in long_loans %} · {{ d.kind }}, usually paid on schedule{% endif %}</span></label>{% endfor %}
     </fieldset>
     {% if settings.started %}<label class="check wide"><input type="checkbox" name="restart" value="1"> Start tracking progress again from today's balances</label>{% endif %}
-    <div class="wide"><button class="primary">Save plan</button></div>
+    <div class="wide"><button class="primary">Save and recalculate</button></div>
   </form>
 </section>
 

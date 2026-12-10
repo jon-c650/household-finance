@@ -90,7 +90,7 @@ class HouseholdCase(unittest.TestCase):
     def get(self, client, path):
         return client.get(path, base_url="https://localhost")
 
-    def post(self, client, path, **fields):
+    def post(self, client, path, /, **fields):
         with client.session_transaction(base_url="https://localhost") as state:
             fields["csrf"] = state["csrf"]
         return client.post(path, base_url="https://localhost", data=fields)

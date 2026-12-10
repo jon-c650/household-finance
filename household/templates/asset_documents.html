@@ -1,0 +1,70 @@
+{% extends "base.html" %}
+{% from "forms.html" import csrf %}
+{% from "icons.html" import icon %}
+{% block title %}Documents · {{ account.name }}{% endblock %}
+{% macro shown(field, value) %}{{ value|money if field in money_fields else value ~ '%' if field == 'rate' else value }}{% endmacro %}
+{% macro fact(field, type='text', hint='') %}
+{% set f = facts[field] %}
+<label>{{ names[field] }}{{ ' ($)' if field in money_fields else ' (%)' if field == 'rate' }}<input name="{{ field }}" {% if type == 'date' %}type="date"{% elif field in money_fields or field == 'rate' %}inputmode="decimal"{% else %}maxlength="80"{% endif %} value="{{ '%.2f'|format(f.value / 100) if f.value and field in money_fields else f.value or '' }}">
+  {% if f.differs %}<small class="negative">{{ f.source }} says {{ shown(field, f.differs) }}</small>{% elif f.source %}<small>From {{ f.source }}</small>{% elif hint %}<small>{{ hint }}</small>{% endif %}</label>
+{% endmacro %}
+{% block content %}
+{% set waiting = purchase and purchase.status == 'waiting' %}
+{% set later = facts.closing.value and facts.closing.value > today %}
+<div class="page-head">
+  <div><p class="eyebrow"><a href="{{ url_for('assets', _anchor='asset-' ~ account.id) }}">← Home &amp; assets</a></p><h1>{{ account.name }}: documents</h1></div>
+</div>
+<section class="panel" id="upload">
+  <h2>Add documents</h2>
+  <form class="form-grid" method="post" enctype="multipart/form-data" action="{{ url_for('asset_documents_upload', account_id=account.id) }}">{{ csrf() }}
+    <label>PDFs or photos<input type="file" name="files" multiple required accept="application/pdf,image/*"><small>Up to {{ max_files }} files, {{ max_mb }} MB together</small></label>
+    <label>What is it?<select name="kind"><option value="">Work it out from the document</option>{% for k, name in kinds.items() %}<option value="{{ k }}">{{ name }}</option>{% endfor %}</select></label>
+    <div><button class="primary" data-busy="Saving and reading… (up to 2 minutes)">{{ icon('upload') }} Save documents</button></div>
+  </form>
+  <p class="muted small-note">{% if account.kind == 'Property' %}Appraisals and mortgage papers (Closing Disclosure, Loan Estimate or note) are read on this server for their figures. {% endif %}Everyone who can sign in to this app can open these documents.</p>
+</section>
+
+{% if account.kind == 'Property' %}
+<section class="panel" id="figures">
+  <div class="section-head"><h2>Value and mortgage</h2>{% if purchase and not waiting %}<span class="tag info">{{ icon('check') }} Recorded</span>{% elif waiting %}<span class="tag">Not recorded yet</span>{% endif %}</div>
+  <p class="muted">{% if later %}Closing is {{ facts.closing.value }}. Save the figures now, then record them here once you've closed.{% else %}Check each figure against your papers. Nothing counts until you press Record.{% endif %}</p>
+  <form class="form-grid" method="post" action="{{ url_for('asset_purchase', account_id=account.id) }}">{{ csrf() }}
+    {{ fact('value') }}{{ fact('valued', 'date') }}{{ fact('price') }}{{ fact('closing', 'date') }}
+    {{ fact('loan_amount', hint="If you closed more than " ~ recent ~ " days ago, enter what you owe today") }}{{ fact('lender') }}{{ fact('rate', hint='The interest rate, not the APR') }}{{ fact('payment', hint='Each month, without taxes and insurance') }}{{ fact('first_payment', 'date') }}
+    {% set linked = detail.loan if detail else None %}
+    <label>Mortgage account<select name="loan">{% if not linked %}<option value="new">Add it when recorded</option>{% endif %}{% for l in loans %}<option value="{{ l.id }}" {% if l.id == linked %}selected{% endif %}>{{ l.name }}</option>{% endfor %}</select><small>{% if linked %}Its balance isn't changed here, only its rate and payment{% else %}Already have one in the app? Choose it{% endif %}</small></label>
+    {% if not linked %}<label>Name for the mortgage<input name="loan_name" maxlength="120" value="Mortgage"></label>{% endif %}
+    {% if worth and (not purchase or waiting) %}<label class="check wide"><input type="checkbox" name="leave_out" value="1" {% if not facts.closing.value or later %}checked{% endif %}> If closing is still ahead, leave the home out of net worth until then (it counts as {{ worth|money }} now)</label>{% endif %}
+    <div class="wide inline wrap">
+      <button name="action" value="save" {% if later %}class="primary"{% endif %}>Save for later</button>
+      {% if not later %}<button name="action" value="record" class="primary">{{ 'Update' if purchase and not waiting else 'Record' }} value and mortgage</button>{% endif %}
+    </div>
+  </form>
+</section>
+{% endif %}
+
+<section class="panel" id="documents">
+  <h2>Saved documents</h2>
+  {% for d in documents %}
+  <div class="list-row"><div><a class="strong" href="{{ url_for('asset_document_file', document_id=d.id) }}" target="_blank" rel="noopener">{{ d.title }}</a><small>{{ d.kind_name }} · added {{ d.uploaded|day }} · {{ '%.1f MB'|format(d.size / 1000000) if d.size >= 100000 else '%d KB'|format((d.size / 1000)|round(0, 'ceil')) }}{% if d.found %} · {{ d.found|length }} figure{{ 's' if d.found|length != 1 }} read{% endif %}</small></div>
+    <a class="button-link" href="{{ url_for('asset_document_file', document_id=d.id, download=1) }}">Download</a></div>
+  <details><summary>Rename, read again or delete</summary>
+    <form class="form-grid compact" method="post" action="{{ url_for('asset_document_action', document_id=d.id, action='update') }}">{{ csrf() }}
+      <label>Name<input name="title" maxlength="120" required value="{{ d.title }}"></label>
+      <label>Kind<select name="kind">{% for k, name in kinds.items() %}<option value="{{ k }}" {% if k == d.kind %}selected{% endif %}>{{ name }}</option>{% endfor %}</select></label>
+      <div><button>Save</button></div>
+    </form>
+    <div class="inline wrap">
+      {% if d.kind in readable and account.kind == 'Property' %}
+      <form method="post" action="{{ url_for('asset_document_action', document_id=d.id, action='read') }}">{{ csrf() }}<button data-busy="Reading…">Read it again</button></form>
+      {% if ai_name %}<form method="post" action="{{ url_for('asset_document_action', document_id=d.id, action='read') }}">{{ csrf() }}<input type="hidden" name="ai" value="1"><button data-busy="Reading… (up to 3 minutes)">{{ icon('sparkle') }} Read with {{ ai_name }}</button></form>{% endif %}
+      {% endif %}
+      <form method="post" action="{{ url_for('asset_document_action', document_id=d.id, action='delete') }}" data-confirm="Delete {{ d.title }}? This can't be undone.">{{ csrf() }}<button class="quiet">Delete</button></form>
+    </div>
+    {% if d.kind in readable and ai_name and account.kind == 'Property' %}<p class="muted small-note">Reading with {{ ai_name }} sends short passages around the figures {{ 'to Anthropic over the internet' if ai_cloud else 'to that AI server' }}, with Social Security and other long numbers hidden. Names and addresses may be included.</p>{% endif %}
+  </details>
+  {% else %}
+  <p class="muted">Nothing saved yet. Good ones to keep: {{ 'the appraisal, Closing Disclosure, note, deed, title policy, inspection and homeowners insurance' if account.kind == 'Property' else 'the title, purchase papers, insurance and warranty' }}.</p>
+  {% endfor %}
+</section>
+{% endblock %}

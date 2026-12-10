@@ -14,7 +14,7 @@
     <span class="avatar-mark {{ 'k-asset' if s.kind == 'ollama' else 'k-card' }}" aria-hidden="true">{{ loop.index }}</span>
     <div class="who-what">
       <strong>{{ s.name }}</strong>
-      <small>{{ kinds[s.kind] }} · <code>{{ s.model }}</code>{% if s.url %} · {{ s.url }}{% endif %}{% if s.key_hint %} · key {{ s.key_hint }}{% endif %}</small>
+      <small>{{ kinds[s.kind] }} · <code>{{ s.model }}</code>{% if s.url %} · {{ s.url }}{% endif %}{% if s.context %} · context {{ '{:,}'.format(s.context) }}{% endif %}{% if s.key_hint %} · key {{ s.key_hint }}{% endif %}</small>
       <small>{% if not s.enabled %}<span class="tag">Paused</span>{% endif %}
         {% if s.last_status %}<span class="tag {{ 'ok' if s.last_status.startswith('✓') else 'bad' }}">{{ s.last_status }}</span>{% if s.last_checked %} <span class="muted">checked {{ s.last_checked|when }}</span>{% endif %}{% endif %}</small>
     </div>
@@ -27,7 +27,12 @@
       <form class="form-grid compact" method="post" action="{{ url_for('admin_ai_action', service_id=s.id, action='edit') }}">{{ csrf() }}
         <label>Name<input name="name" maxlength="60" value="{{ s.name }}" required></label>
         {% if s.kind == 'ollama' %}<label>Server address<input name="url" value="{{ s.url }}" required></label>{% endif %}
-        <label>Model<input name="model" value="{{ s.model }}" required></label>
+        <label>Model<input name="model" value="{{ s.model }}" required spellcheck="false" autocomplete="off"></label>
+        {% if s.kind == 'ollama' %}<div class="wide model-picker" data-model-picker data-endpoint="{{ url_for('admin_ai_models') }}" data-service="{{ s.id }}">
+          <button type="button" class="quiet" data-load-models>{{ icon('sync') }} Load models from the server</button>
+          <select hidden data-model-list aria-label="Models on the server"></select>
+          <small class="muted" data-model-status role="status"></small></div>
+        <label>Context window (tokens)<input name="context" inputmode="numeric" list="context-sizes" value="{{ s.context or '' }}" placeholder="Ollama's default" spellcheck="false" autocomplete="off"><small>Match your Ollama server and other apps, such as 8192 or 32k, so the model stays loaded.</small></label>{% endif %}
         <label>{{ 'API key' if s.kind == 'claude' else 'Access token (optional)' }}<input name="key" type="password" autocomplete="off" placeholder="{{ 'Leave blank to keep the current one' if s.key_hint else '' }}"></label>
         <div><button class="primary">Save and test</button></div>
       </form>
@@ -55,6 +60,11 @@
       <label>Name<input name="name" maxlength="60" value="Home AI server" required></label>
       <label>Server address<input name="url" placeholder="http://192.168.1.50:11434" required></label>
       <label>Model<input name="model" placeholder="A model name from ollama list" required spellcheck="false" autocomplete="off"></label>
+      <div class="wide model-picker" data-model-picker data-endpoint="{{ url_for('admin_ai_models') }}">
+        <button type="button" class="quiet" data-load-models>{{ icon('sync') }} Load models from the server</button>
+        <select hidden data-model-list aria-label="Models on the server"></select>
+        <small class="muted" data-model-status role="status"></small></div>
+      <label>Context window<input name="context" inputmode="numeric" list="context-sizes" placeholder="Ollama's default" spellcheck="false" autocomplete="off"><small>Optional, in tokens, such as 8192 or 32k.</small></label>
       <label>Access token (optional)<input name="key" type="password" autocomplete="off" placeholder="Only if behind a proxy"></label>
       <div class="wide"><button class="primary" data-busy="Connecting…">{{ icon('plus') }} Add and test</button></div>
     </form>
@@ -64,6 +74,7 @@
         <li>Download a vision model, for example: <code>ollama pull {{ defaults.ollama }}</code></li>
         <li>Let other machines reach it: set <code>OLLAMA_HOST=0.0.0.0</code> for the Ollama service and restart it.</li>
         <li>Allow port 11434 from this server only, then add its address above.</li>
+        <li>If other apps use the same model, give it the same context window here. Ollama reloads a model whenever a request asks for a different size.</li>
       </ol>
     </details>
   </section>
@@ -91,4 +102,5 @@
   </form>
   {% if search %}<form method="post" action="{{ url_for('admin_search') }}" class="form-top" data-confirm="Remove web search?">{{ csrf() }}<input type="hidden" name="action" value="remove"><button class="quiet">Remove</button></form>{% endif %}
 </section>
+<datalist id="context-sizes">{% for n in [8192, 16384, 24576, 32768, 65536, 131072] %}<option value="{{ n }}">{% endfor %}</datalist>
 {% endblock %}

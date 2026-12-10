@@ -24,19 +24,29 @@ def valid_address(value):
     return value if len(value) <= 254 and ADDRESS.fullmatch(value) else None
 
 
-def send(settings, password, to, subject, body, html=None, attachments=()):
+def send(settings, password, to, subject, body, html=None, attachments=(), sender_name=None, reply_to=None,
+         pictures=()):
     """Send one message. ``settings`` has host, port, security, username and sender. ``body`` is the
     plain-text version; ``html``, when given, is the designed version mail apps show by default.
-    ``attachments`` lists (filename, bytes, mimetype)."""
+    ``attachments`` lists (filename, bytes, mimetype). ``sender_name`` and ``reply_to`` are for mail
+    written on behalf of a business, such as an invoice. ``pictures`` lists (cid, bytes) PNGs the html shows
+    with <img src="cid:...">, so nothing loads from the internet. ``to`` can be several addresses joined by commas.
+    Returns the addresses the server refused while accepting others."""
     message = EmailMessage()
-    message["From"] = formataddr(("Household Finance", settings["sender"]))
+    message["From"] = formataddr((sender_name or "Household Finance", settings["sender"]))
     message["To"] = to
     message["Subject"] = subject
     message["Message-ID"] = make_msgid(domain=settings["sender"].rsplit("@", 1)[-1])
-    message["Auto-Submitted"] = "auto-generated"  # tells mail servers not to send vacation replies
+    if reply_to:
+        message["Reply-To"] = reply_to
+    else:
+        message["Auto-Submitted"] = "auto-generated"  # tells mail servers not to send vacation replies
     message.set_content(body)
     if html:
         message.add_alternative(html, subtype="html")
+        for cid, picture in pictures:
+            message.get_payload()[1].add_related(picture, maintype="image", subtype="png", cid=f"<{cid}>",
+                                                 disposition="inline", filename="logo.png")
     for filename, payload, mimetype in attachments:
         maintype, subtype = mimetype.split("/", 1)
         message.add_attachment(payload, maintype=maintype, subtype=subtype, filename=filename)
@@ -51,7 +61,7 @@ def send(settings, password, to, subject, body, html=None, attachments=()):
                 server.starttls(context=context)
             if settings["username"]:
                 server.login(settings["username"], password or "")
-            server.send_message(message)
+            return list(server.send_message(message) or ())
     except smtplib.SMTPAuthenticationError as exc:
         raise MailError("The mail server rejected the username or password.") from exc
     except smtplib.SMTPNotSupportedError as exc:

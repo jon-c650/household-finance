@@ -16,7 +16,7 @@ stays the same when a debt is paid off, so its minimum rolls on to the next one.
 from datetime import date
 
 STRATEGIES = {
-    "avalanche": ("Avalanche", "Highest interest rate first. Pays the least interest overall."),
+    "avalanche": ("Avalanche", "Highest interest rate first. Usually pays the least interest."),
     "snowball": ("Snowball", "Smallest balance first. Clears whole debts soonest, for quick wins."),
     "promo": ("Promo-first", "Clears each 0% promo before it ends, then highest interest rate first."),
 }
@@ -44,6 +44,27 @@ def estimated_minimum(debt, interest):
     """What most card issuers ask for when the statement's minimum isn't known: 1% of the balance
     plus the month's interest, at least $25."""
     return max(MIN_FLOOR, debt["balance"] // 100 + interest)
+
+
+def distinct_promos(promos, owed):
+    """Promos that don't overlap. One that covers everything on the card (``whole``) already includes the
+    others, so the same balance isn't counted twice. A promo inside it is kept apart only when it matters:
+    it has deferred interest, or it ends later."""
+    cover = max((p for p in promos if p.get("whole")), key=lambda p: p["ends"], default=None)
+    if not cover:
+        return promos
+    kept = [p for p in promos if not p.get("whole") and (p["deferred"] or p["ends"] > cover["ends"])]
+    return kept + [dict(cover, balance=max(0, owed - sum(p["balance"] for p in kept)))]
+
+
+def first_difference(results):
+    """The first month (0 is this month) when the plans pay different amounts, or None if they never do."""
+    plans = [results[key]["schedule"] for key in STRATEGIES]
+    for month in range(max(map(len, plans))):
+        paid = [{i: a for i, a in (plan[month] if month < len(plan) else {}).items() if a} for plan in plans]
+        if any(p != paid[0] for p in paid):
+            return month
+    return None
 
 
 def simulate(debts, extra, strategy, start=None, schedule_months=12):
@@ -166,7 +187,7 @@ def simulate(debts, extra, strategy, start=None, schedule_months=12):
 
 def compare(debts, extra, start=None):
     """Every plan plus paying only the minimums, for comparison. Returns {key: result}."""
-    results = {key: simulate(debts, extra, key, start) for key in STRATEGIES}
+    results = {key: simulate(debts, extra, key, start, MAX_MONTHS) for key in STRATEGIES}
     results["minimum"] = simulate(debts, 0, "avalanche", start)
     return results
 

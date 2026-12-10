@@ -14,7 +14,8 @@ log = logging.getLogger(__name__)
 
 
 def call_json(service, prompt, schema, timeout=90, max_tokens=1024):
-    """Ask one AI service for JSON matching ``schema``. ``service`` has kind, url, model, secret.
+    """Ask one AI service for JSON matching ``schema``. ``service`` has kind, url, model, secret
+    and optionally context (Ollama's num_ctx).
 
     ``max_tokens`` caps how long the answer may be. Every expected answer fits well inside it;
     a model that starts looping is cut off in seconds instead of running the GPU for minutes."""
@@ -23,7 +24,7 @@ def call_json(service, prompt, schema, timeout=90, max_tokens=1024):
             "model": service["model"],
             "stream": False,
             "format": schema,
-            "options": {"temperature": 0, "num_predict": max_tokens},
+            "options": receipts.ollama_options(service.get("context"), temperature=0, num_predict=max_tokens),
             "messages": [{"role": "user", "content": prompt}],
         }, token=service.get("secret"), timeout=timeout)
         try:

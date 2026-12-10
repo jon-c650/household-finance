@@ -550,6 +550,48 @@ def detect_recurring(entries, today=None):
     return found
 
 
+# --- Subscriptions --------------------------------------------------------------------
+SUB_CADENCES = {"Weekly": 52.18, "Every 2 weeks": 26.09, "Monthly": 12, "Quarterly": 4, "Yearly": 1}
+SUB_DAYS = {"Weekly": 7, "Every 2 weeks": 14, "Monthly": 30.44, "Quarterly": 91.3, "Yearly": 365.25}
+
+
+def sub_step(day_value, cadence, anchor_day=None):
+    """The next charge date one period after ``day_value``."""
+    if cadence in ("Monthly", "Quarterly", "Yearly"):
+        return date.fromisoformat(next_due(day_value.isoformat(), anchor_day or day_value.day, cadence))
+    return day_value + timedelta(days=round(SUB_DAYS[cadence]))
+
+
+def sub_upcoming(start, cadence, today):
+    """``start`` rolled forward by whole periods until it is today or later."""
+    day_value, anchor = date.fromisoformat(start), date.fromisoformat(start).day
+    for _ in range(600):
+        if day_value >= today:
+            break
+        day_value = sub_step(day_value, cadence, anchor)
+    return day_value
+
+
+def cancel_check(cancelled_on, cadence, charges, today):
+    """Did a cancelled subscription stop charging? ``charges`` are (posted, amount) pairs for its merchant.
+
+    Returns ``state``: "charged" (a charge came after the cancel date), "confirmed" (the next charge
+    was due and never came), "watching" (not due yet; ``date`` is when it will be confirmed) or
+    "unknown" (no charge history to compare with)."""
+    charges = sorted(charges)
+    after = [c for c in charges if c[0] > cancelled_on]
+    if after:
+        return dict(state="charged", date=after[-1][0], amount=after[-1][1], count=len(after))
+    before = [c for c in charges if c[0] <= cancelled_on]
+    if not before:
+        return dict(state="unknown", date=None)
+    expected = sub_step(date.fromisoformat(before[-1][0]), cadence)
+    settle = expected + timedelta(days=max(5, round(SUB_DAYS[cadence] * 0.2)))
+    if today > settle:
+        return dict(state="confirmed", date=expected.isoformat())
+    return dict(state="watching", date=settle.isoformat())
+
+
 # --- Budgets --------------------------------------------------------------------------
 def budget_status(spent, amount, today, month_start, month_end):
     """Progress, pace and a status for one category budget in one month."""
@@ -569,6 +611,29 @@ def budget_status(spent, amount, today, month_start, month_end):
     return dict(spent=spent, amount=amount, left=amount - spent, share=share, status=status,
                 percent=min(100, round(share * 100)), ahead=spent > expected * 1.1 and spent > 0,
                 expected=int(expected))
+
+
+def trim_progress(spent, before, goal, month_spent, month_goal, days):
+    """How a savings-planner cut-back is going.
+
+    ``spent`` is what went to the category since the cut-back started, ``before`` what the old pace
+    would have spent in that time and ``goal`` what the cut-back aims for; ``month_*`` are the same
+    for the current month so far. Status: "early" (under a week), "met" (at or under the goal),
+    "partway" (less than before, not yet at the goal) or "not_yet"."""
+    kept = before - spent
+    if days < 7:
+        status = "early"
+    elif spent <= goal:
+        status = "met"
+    elif spent < before:
+        status = "partway"
+    else:
+        status = "not_yet"
+    aimed = before - goal
+    share = max(0, min(1, kept / aimed)) if aimed > 0 else (1 if spent <= goal else 0)
+    return dict(spent=spent, before=before, goal=goal, kept=kept, aimed=aimed, status=status, days=days,
+                percent=round(share * 100), month_spent=month_spent, month_goal=month_goal,
+                month_left=month_goal - month_spent)
 
 
 # --- Cash flow -------------------------------------------------------------------------

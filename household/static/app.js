@@ -123,14 +123,21 @@
     form.querySelectorAll("button").forEach(function (b) { b.disabled = true; });
   }
 
+  // A button that opens its result in a new tab leaves this page as it is, so its buttons have to keep working.
+  function opensNewTab(event) {
+    return !!event.submitter && (event.submitter.getAttribute("formtarget") || event.target.target) === "_blank";
+  }
+
   // Buttons that trigger slow server work show progress and can't be double-submitted.
   document.querySelectorAll("button[data-busy]").forEach(function (button) {
-    button.form && button.form.addEventListener("submit", function () {
+    button.form && button.form.addEventListener("submit", function (event) {
+      if (opensNewTab(event)) return;
       setTimeout(function () { button.disabled = true; button.textContent = button.dataset.busy; }, 0);
     });
   });
   document.querySelectorAll("form[enctype='multipart/form-data']:not([data-autosubmit])").forEach(function (form) {
-    form.addEventListener("submit", function () {
+    form.addEventListener("submit", function (event) {
+      if (opensNewTab(event)) return;
       setTimeout(function () { form.querySelectorAll("button").forEach(function (b) { b.disabled = true; }); }, 0);
     });
   });
@@ -157,4 +164,101 @@
   if ("serviceWorker" in navigator && window.isSecureContext) {
     navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(function () {});
   }
+  // AI services: load the models installed on an Ollama server into a menu, and show how large a
+  // context window the chosen one supports. The model box still accepts any name typed in.
+  document.querySelectorAll("[data-model-picker]").forEach(function (picker) {
+    var form = picker.closest("form");
+    var input = form.querySelector("input[name=model]");
+    var list = picker.querySelector("[data-model-list]");
+    var status = picker.querySelector("[data-model-status]");
+    var button = picker.querySelector("[data-load-models]");
+    function ask(model) {
+      var data = new FormData();
+      data.append("csrf", form.querySelector("input[name=csrf]").value);
+      data.append("url", (form.querySelector("input[name=url]") || {}).value || "");
+      data.append("key", (form.querySelector("input[name=key]") || {}).value || "");
+      data.append("service", picker.getAttribute("data-service") || "");
+      if (model) data.append("model", model);
+      return fetch(picker.getAttribute("data-endpoint"), { method: "POST", body: data, credentials: "same-origin" })
+        .then(function (response) {
+          return response.json().catch(function () { throw new Error("The server's answer couldn't be read."); })
+            .then(function (body) { if (!response.ok) throw new Error(body.error || "Couldn't load the models."); return body; });
+        });
+    }
+    function showLimit(model) {
+      if (!model) return;
+      status.textContent = "Checking " + model + "…";
+      ask(model).then(function (body) {
+        status.textContent = body.limit ? model + " supports up to " + body.limit.toLocaleString() + " tokens of context."
+                                        : model + " doesn't report its largest context window.";
+      }).catch(function (error) { status.textContent = error.message; });
+    }
+    button.addEventListener("click", function () {
+      button.disabled = true;
+      status.textContent = "Asking the server…";
+      ask("").then(function (body) {
+        list.replaceChildren();
+        var first = document.createElement("option");
+        first.value = ""; first.textContent = body.models.length ? "Choose a model…" : "No models installed";
+        list.append(first);
+        body.models.forEach(function (m) {
+          var option = document.createElement("option");
+          option.value = m.name; option.textContent = m.name + (m.size ? " (" + m.size + ")" : "");
+          if (m.name === input.value) option.selected = true;
+          list.append(option);
+        });
+        list.hidden = false;
+        status.textContent = body.models.length + " model" + (body.models.length === 1 ? "" : "s") + " on the server.";
+        if (list.value) showLimit(list.value);
+      }).catch(function (error) { status.textContent = error.message; })
+        .finally(function () { button.disabled = false; });
+    });
+    list.addEventListener("change", function () {
+      if (!list.value) return;
+      input.value = list.value;
+      showLimit(list.value);
+    });
+  });
+  // On a narrow screen the current tab can be off to the side: bring it into view.
+  document.querySelectorAll(".section-tabs [aria-current]").forEach(function (tab) {
+    tab.parentNode.scrollLeft = tab.offsetLeft - (tab.parentNode.clientWidth - tab.offsetWidth) / 2;
+  });
+
+  // Invoices: add and remove lines, fill one in from the saved services and products, and keep a running total.
+  document.querySelectorAll("[data-lines]").forEach(function (box) {
+    var template = box.querySelector("template"), picker = box.querySelector("[data-add-item]");
+    var field = function (line, name) { return line.querySelector("[name=" + name + "]"); };
+    var lines = function () { return Array.from(box.querySelectorAll("[data-line]")); };
+    function total() {
+      var cents = lines().reduce(function (sum, line) {
+        var amount = Number(field(line, "quantity").value || 1) * Number(field(line, "rate").value.replace(/[$,]/g, ""));
+        return sum + (isFinite(amount) ? Math.round(amount * 100 + 1e-6) : 0);
+      }, 0);
+      box.querySelector("[data-lines-total]").textContent = (cents / 100).toLocaleString("en-US", { style: "currency", currency: "USD" });
+    }
+    function add() {
+      template.before(template.content.cloneNode(true));
+      return lines().pop();
+    }
+    box.querySelector("[data-add-line]").addEventListener("click", function () { field(add(), "description").focus(); });
+    if (picker) picker.addEventListener("change", function () {
+      var item = picker.selectedOptions[0].dataset;
+      if (!picker.value) return;
+      var line = lines().find(function (l) { return !field(l, "description").value.trim() && !field(l, "rate").value.trim(); }) || add();
+      field(line, "description").value = item.name;
+      field(line, "kind").value = item.kind;
+      field(line, "unit").value = item.unit;
+      field(line, "detail").value = item.detail;
+      field(line, "rate").value = item.price;
+      picker.value = "";
+      total();
+      field(line, "quantity").select();
+    });
+    box.addEventListener("click", function (event) {
+      var button = event.target.closest("[data-remove-line]");
+      if (button) { button.closest("[data-line]").remove(); total(); }
+    });
+    box.addEventListener("input", total);
+    total();
+  });
 })();

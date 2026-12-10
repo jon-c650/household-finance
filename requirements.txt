@@ -11,3 +11,4 @@ pillow-heif==1.1.1
 opencv-python-headless==4.12.0.88
 pytesseract==0.3.13
 pypdf==7.2.0
+fpdf2==2.9.0

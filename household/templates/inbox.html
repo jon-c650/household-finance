@@ -8,7 +8,7 @@
 <div class="page-head">
   <div><p class="eyebrow">{{ 'Nothing needs you right now' if not total else total ~ (' items need' if total != 1 else ' item needs') ~ ' attention' }}</p><h1>Inbox</h1></div>
 </div>
-{% if not total and not items.suggestions %}
+{% if not total and not items.suggestions and not items.stale_subscriptions %}
 <section class="panel empty-state">
   <span class="big-check">{{ icon('check') }}</span>
   <h2>All caught up</h2>
@@ -152,6 +152,39 @@
     <div class="inline"><span class="amount"><s class="muted">{{ r.increase[0]|money }}</s> → <strong>{{ r.increase[1]|money }}</strong></span>
       <form method="post" action="{{ url_for('inbox_dismiss') }}">{{ csrf() }}<input type="hidden" name="kind" value="increase"><input type="hidden" name="key" value="{{ r.key }}:{{ r.last_date }}"><button class="quiet">Got it</button></form></div></div>
   {% endfor %}
+</section>
+{% endif %}
+
+{% if items.closings %}
+<section class="panel inbox-group">
+  <div class="section-head"><h2>{{ icon('house') }} Your home</h2></div>
+  {% for c in items.closings %}
+  <div class="list-row"><div><strong>{{ c.name }}: record the closing</strong><small>Closing was set for {{ c.closing }}. Check the final figures, or change the date if it moved</small></div><a class="button-link" href="{{ c.url }}">Open</a></div>
+  {% endfor %}
+</section>
+{% endif %}
+
+{% if items.business %}
+<section class="panel inbox-group">
+  <div class="section-head"><h2>{{ icon('briefcase') }} Business</h2><a href="{{ url_for('business_home') }}">See all →</a></div>
+  {% for b in items.business %}
+  <div class="list-row"><div><strong>{{ b.title }}</strong><small>{{ b.detail }}</small></div><a class="button-link" href="{{ b.url }}">Open</a></div>
+  {% endfor %}
+</section>
+{% endif %}
+
+{% if items.subscriptions %}
+<section class="panel inbox-group">
+  <div class="section-head"><h2>{{ icon('calendar') }} Subscriptions coming up</h2><a href="{{ url_for('subscriptions') }}">See all →</a></div>
+  {% for r in items.subscriptions %}{% include "subscription_reminder.html" %}{% endfor %}
+</section>
+{% endif %}
+
+{% if items.stale_subscriptions %}
+<section class="panel inbox-group suggestion">
+  <div class="list-row"><div><strong>{{ icon('sync') }} Time for a quick look at your subscriptions?</strong><small>You haven't checked on {{ items.stale_subscriptions|length }} in six months: {{ items.stale_subscriptions|map(attribute='name')|join(', ') }}.</small></div>
+    <span class="row-actions"><a class="button-link" href="{{ url_for('subscriptions') }}">Look now</a>
+    <form method="post" action="{{ url_for('subscriptions_reviewed') }}">{{ csrf() }}<input type="hidden" name="next" value="inbox"><button class="quiet">Still worth it</button></form></span></div>
 </section>
 {% endif %}
 

@@ -1,0 +1,51 @@
+{% extends "base.html" %}
+{% from "forms.html" import csrf %}
+{% from "business_parts.html" import head, year_tabs with context %}
+{% block title %}Tax set-aside{% endblock %}
+{% macro hidden(action) %}{{ csrf() }}<input type="hidden" name="business" value="{{ b.id }}"><input type="hidden" name="year" value="{{ year }}">{% if action %}<input type="hidden" name="action" value="{{ action }}">{% endif %}{% endmacro %}
+{% block content %}
+{% call head(b, businesses, 'business_tax', 'Tax set-aside') %}{{ year_tabs(b, 'business_tax', years, year) }}{% endcall %}
+{% if rate is not none %}
+<div class="metrics four">
+  <section class="tile featured"><h2>Still to put aside</h2><p class="figure">{{ left|money }}</p><small>{{ 'All caught up' if not left else 'For ' ~ year }}</small></section>
+  <section class="tile"><h2>Goal so far</h2><p class="figure">{{ target|money }}</p><small>{{ '%g'|format(rate / 100) }}% of what you received, after fees</small></section>
+  <section class="tile"><h2>In your tax fund</h2><p class="figure">{{ fund|money }}</p><small>Put aside and not paid yet</small></section>
+  <section class="tile"><h2>Paid</h2><p class="figure">{{ paid|money }}</p><small>Estimated payments for {{ year }}</small></section>
+</div>
+{% endif %}
+<section class="panel">
+  <h2>How much to put aside</h2>
+  <p class="muted">Clients don't withhold tax from what they pay you. Pick a percent and the app works out the amount for each payment. The right percent depends on your whole household's income, so ask a tax preparer. It's a savings goal, not a tax calculation, and it doesn't subtract your business costs.</p>
+  <form class="inline wrap" method="post">{{ hidden('rate') }}<label>Percent for {{ year }}<input name="rate" inputmode="decimal" maxlength="6" required value="{{ '%g'|format(rate / 100) if rate is not none else '' }}"></label><button class="primary">Save</button></form>
+</section>
+{% if rate is not none %}
+<section class="panel">
+  <h2>Estimated payments for {{ year }}</h2>
+  <p class="muted">These are the federal dates, and the periods aren't equal. Your state may use other dates.</p>
+  {% for q in quarters %}<div class="list-row biz-row"><div><strong>Due {{ q.due }}</strong>{% if q.settled %} <span class="tag ok">{{ 'Paid' if q.paid else 'Nothing to pay' }}</span>{% elif q.aside and q.due < today %} <span class="tag warn">Not recorded</span>{% endif %}<small>{{ q.name }} · received {{ q.income|money }} · set-aside {{ q.aside|money }}{% if q.paid %} · paid {{ q.paid|money }}{% endif %}</small></div>
+    {% if not q.settled and q.aside %}<form method="post">{{ hidden('none') }}<input type="hidden" name="quarter" value="{{ q.number }}"><button class="quiet">Nothing to pay</button></form>{% endif %}</div>{% endfor %}
+</section>
+<section class="panel">
+  <h2>Record it</h2>
+  <p class="muted">This only keeps track. Move the money and pay the tax yourself, at your bank and the tax agency's site.</p>
+  <div class="biz-two">
+    <form class="form-grid" method="post">{{ hidden('saved') }}<h3 class="wide">I put money aside</h3>
+      <label>Amount ($)<input name="amount" inputmode="decimal" maxlength="16" required value="{{ '%.2f'|format(left / 100) if left else '' }}"></label>
+      <label>Date<input name="moved_on" type="date" required max="{{ today }}" value="{{ today }}"></label>
+      <div class="wide"><button class="primary">Record</button></div></form>
+    <form class="form-grid" method="post">{{ hidden('paid') }}<h3 class="wide">I made an estimated payment</h3>
+      <label>Amount ($)<input name="amount" inputmode="decimal" maxlength="16" required></label>
+      <label>Date<input name="moved_on" type="date" required max="{{ today }}" value="{{ today }}"></label>
+      <label>For<select name="quarter">{% set likely = (quarters|selectattr("aside")|rejectattr("settled")|map(attribute="number")|list + [4])|first %}{% for q in quarters %}<option value="{{ q.number }}" {% if q.number == likely %}selected{% endif %}>{{ q.name }} (due {{ q.due }})</option>{% endfor %}</select></label>
+      <label>To<select name="payee"><option>Federal</option><option>State</option></select></label>
+      <div class="wide"><button class="primary">Record</button></div></form>
+  </div>
+  {% for m in moves %}<div class="list-row"><div><strong>{{ 'Put aside' if m.kind == 'saved' else (m.payee ~ ' payment')|trim|capitalize if m.amount else 'Nothing to pay' }}</strong><small>{{ m.moved_on }}{% if m.quarter %} · {{ quarters[m.quarter - 1].name }}{% endif %}</small></div><div class="inline"><strong class="amount">{{ m.amount|money }}</strong><form method="post" data-confirm="Remove this record?">{{ hidden('remove') }}<input type="hidden" name="move" value="{{ m.id }}"><button class="quiet">Remove</button></form></div></div>{% endfor %}
+</section>
+<section class="panel">
+  <h2>Each payment</h2>
+  {% for p in payments %}<div class="list-row"><div><strong>{{ 'Invoice ' ~ p.number if p.number else p.memo }}</strong><small>{{ p.day }} · {{ p.amount|money }}{% if p.fee %}, {{ p.fee|money }} fee{% endif %}</small></div><div class="end"><strong class="amount">{{ p.aside|money }}</strong><small>to put aside</small></div></div>
+  {% else %}<p class="muted empty">Nothing received in {{ year }} yet.</p>{% endfor %}
+</section>
+{% endif %}
+{% endblock %}

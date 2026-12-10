@@ -44,7 +44,17 @@
 
   <div class="inline wrap asset-actions">
     {% if can_lookup %}<form method="post" action="{{ url_for('asset_lookup', account_id=a.id) }}">{{ csrf() }}<button data-busy="Looking it up… (up to a minute)">{{ icon('sync') }} Look up today's value</button></form>{% endif %}
+    {% if a.zillow %}<a class="button-link" href="{{ a.zillow }}" rel="noopener noreferrer" target="_blank">Check on Zillow ↗</a>{% endif %}
+    <a class="button-link" href="{{ url_for('asset_documents', account_id=a.id) }}">Documents{{ ' (%d)'|format(a.documents) if a.documents }}</a>
   </div>
+  {% if a.purchase and a.purchase.status == 'waiting' %}<p class="small-note"><a href="{{ url_for('asset_documents', account_id=a.id, _anchor='figures') }}">{% if a.purchase.closing and a.purchase.closing > today %}Closing {{ a.purchase.closing }}: the value and mortgage are saved and waiting →{% else %}Ready to record: value and mortgage →{% endif %}</a></p>{% endif %}
+  {% if a.zillow %}
+  <form class="form-grid compact" method="post" action="{{ url_for('asset_value', account_id=a.id) }}">{{ csrf() }}<input type="hidden" name="note" value="Zillow">
+    <label>Zestimate ($)<input name="value" inputmode="decimal" required autocomplete="off" placeholder="Type it from Zillow"></label>
+    <div><button>Save Zestimate</button></div>
+  </form>
+  <p class="muted small-note">The button opens Zillow with this address. Type the Zestimate here to save it as today's value.</p>
+  {% endif %}
   <details><summary>Update the value by hand</summary>
     <form class="form-grid compact" method="post" action="{{ url_for('asset_value', account_id=a.id) }}">{{ csrf() }}
       <label>Worth today ($)<input name="value" inputmode="decimal" required value="{{ '%.2f'|format(a.value / 100) }}"></label>

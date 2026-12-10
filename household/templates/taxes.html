@@ -27,7 +27,7 @@
 
 <div class="metrics four">
   <section class="tile featured"><h2>Business expenses</h2><p class="figure">{{ business_total|money }}</p>
-    <small>{{ totals.business|money }} in purchases{% if office %} · {{ office.amount|money }} home office{% endif %}{% if mileage %} · {{ mileage|money }} mileage{% endif %}</small></section>
+    <small>{{ totals.business|money }} in purchases{% if office %} · {{ office.amount|money }} home office{% endif %}{% if mileage %} · {{ mileage|money }} mileage{% endif %}{% if payment_fees %} · {{ payment_fees|money }} payment fees{% endif %}</small></section>
   <section class="tile"><h2>Home office</h2><p class="figure">{% if office %}{{ office.amount|money }}{% else %}Not set up{% endif %}</p>
     <small>{% if office %}{{ 'Regular' if office.better == 'regular' else 'Simplified' }} method comes out higher{% else %}<a href="#office">Enter the office size</a>{% endif %}</small></section>
   <section class="tile"><h2>Personal deductions</h2><p class="figure">{{ itemized|money }}</p>
@@ -56,6 +56,13 @@
   {% else %}<p class="muted empty">Nothing in {{ year }} matches “{{ query }}”.</p>{% endif %}
   {% endif %}
 </section>
+
+{% if business_income %}
+<section class="panel" id="income">
+  <div class="section-head"><h2>{{ icon('briefcase') }} Business income</h2><a href="{{ url_for('business_home', year=year) }}">Open Business →</a></div>
+  {% for b in business_income %}<div class="list-row"><div><strong>{{ b.name }}</strong><small>Received in {{ year }}, before {{ b.fees|money }} in payment fees</small></div><strong class="amount">{{ b.income|money }}</strong></div>{% endfor %}
+</section>
+{% endif %}
 
 <section class="panel" id="business">
   <div class="section-head"><h2>{{ icon('briefcase') }} Business expenses</h2><small>{{ totals.business|money }} in purchases</small></div>

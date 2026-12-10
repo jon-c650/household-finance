@@ -14,6 +14,7 @@ If neither is available the receipt is stored and the fields are entered by hand
 import base64
 import io
 import json
+import re
 import logging
 import os
 from datetime import date
@@ -367,7 +368,20 @@ def ollama_chat(url, body, token=None, timeout=150):
         return _ollama_request(url, "/api/chat", body, token=token, timeout=timeout)
 
 
-def ocr_ollama(payload, mime, url, model=None, token=None):
+def ollama_options(context=None, **options):
+    """Request options; ``context`` sets num_ctx so every request asks for the same window and the
+    server keeps the model loaded instead of reloading it at a new size."""
+    if context:
+        options["num_ctx"] = int(context)
+    return options
+
+
+def env_context():
+    raw = os.environ.get("OLLAMA_NUM_CTX", "").strip()
+    return int(raw) if raw.isdigit() and int(raw) > 0 else None
+
+
+def ocr_ollama(payload, mime, url, model=None, token=None, context=None):
     if mime == "application/pdf":
         raise RuntimeError("Ollama reads photos only.")
     result = ollama_chat(url, {
@@ -375,7 +389,7 @@ def ocr_ollama(payload, mime, url, model=None, token=None):
         "stream": False,
         "format": OLLAMA_SCHEMA,
         # Room for 40 line items and a transcription; stops a looping model within seconds.
-        "options": {"temperature": 0, "num_predict": 3000},
+        "options": ollama_options(context, temperature=0, num_predict=3000),
         "messages": [{"role": "user", "content": PROMPT + " Use an empty string or 0 for anything you can't read.",
                       "images": [base64.standard_b64encode(payload).decode()]}],
     }, token=token)
@@ -384,6 +398,24 @@ def ocr_ollama(payload, mime, url, model=None, token=None):
         return _clean(json.loads(content))
     except json.JSONDecodeError as exc:
         raise RuntimeError("Ollama returned something other than receipt data.") from exc
+
+
+def ollama_models(url, token=None):
+    """The models installed on an Ollama server: [{name, size}] sorted by name (size like "35B")."""
+    tags = _ollama_request(url, "/api/tags", token=token, timeout=10)
+    found = []
+    for m in tags.get("models", []):
+        name = str(m.get("name") or "")
+        if name and re.fullmatch(r"[A-Za-z0-9._:/@-]{1,100}", name):
+            found.append(dict(name=name, size=str((m.get("details") or {}).get("parameter_size") or "")[:12]))
+    return sorted(found, key=lambda m: m["name"])
+
+
+def ollama_context_limit(url, model, token=None):
+    """The largest context window a model supports, in tokens, or None if the server doesn't say."""
+    info = _ollama_request(url, "/api/show", {"model": model}, token=token, timeout=10).get("model_info") or {}
+    sizes = [v for k, v in info.items() if k.endswith(".context_length") and isinstance(v, int) and v > 0]
+    return max(sizes) if sizes else None
 
 
 def test_ollama(url, model=None, token=None):
@@ -404,7 +436,7 @@ def env_engines():
         engines.append(("Claude", lambda payload, mime: ocr_claude(payload, mime)))
     if os.environ.get("OLLAMA_URL"):
         engines.append(("Ollama", lambda payload, mime: ocr_ollama(
-            payload, mime, os.environ["OLLAMA_URL"], os.environ.get("OLLAMA_MODEL"))))
+            payload, mime, os.environ["OLLAMA_URL"], os.environ.get("OLLAMA_MODEL"), context=env_context())))
     return engines
 
 

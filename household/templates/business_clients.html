@@ -1,0 +1,56 @@
+{% extends "base.html" %}
+{% from "forms.html" import csrf, choices %}
+{% from "icons.html" import icon %}
+{% from "business_parts.html" import head, test_note, line_editor with context %}
+{% block title %}Clients & retainers{% endblock %}
+{% macro client_fields(c=None) %}
+  <label>Client name<input name="name" maxlength="120" required value="{{ c.name if c else '' }}"></label>
+  <label>Contact person (optional)<input name="contact" maxlength="120" value="{{ c.contact if c else '' }}"></label>
+  <label>Main email for invoices<input name="email" type="email" maxlength="254" required value="{{ c.email if c else '' }}"></label>
+  <fieldset class="wide biz-contacts"><legend>Also email these contacts (optional)</legend>
+    {% set people = c.contacts if c else [] %}{% for n in range(people|length + 2) %}<div>
+      <input name="contact_name" maxlength="120" placeholder="Name" aria-label="Contact {{ n + 1 }} name" value="{{ people[n].name if n < people|length else '' }}">
+      <input name="contact_email" type="email" maxlength="254" placeholder="Email" aria-label="Contact {{ n + 1 }} email" value="{{ people[n].email if n < people|length else '' }}"></div>{% endfor %}
+    <small class="muted">Everyone gets the same email and can see who else it went to. Clear a row to remove someone. Save to get more rows.</small></fieldset>
+  <label class="wide">Address (optional)<textarea name="address" rows="3" maxlength="400">{{ c.address if c else '' }}</textarea></label>
+{% endmacro %}
+{% macro schedule_fields(s=None) %}
+  <label>How often{{ choices('cadence', cadences, s.cadence if s else 'Monthly') }}</label>
+  <label>Next invoice<input name="next_date" type="date" required min="{{ today }}" value="{{ s.next_date if s else '' }}"></label>
+  <label class="check wide"><input type="checkbox" name="auto" value="1" {% if not s or s.auto %}checked{% endif %}> Email it to the client automatically. Otherwise a draft waits in the Inbox</label>
+  <div class="wide"><h3>What to bill each time</h3>{{ line_editor(s.lines if s else [], 0 if s else 1, items) }}</div>
+{% endmacro %}
+{% block content %}
+{{ head(b, businesses, 'business_clients', 'Clients & retainers') }}
+{{ test_note(b) }}
+<section class="panel">
+  <h2>Clients</h2>
+  {% for c in clients %}
+  <div class="list-row biz-row"><div><strong>{{ c.name }}</strong>{% if not c.active %} <span class="tag">Archived</span>{% endif %}<small>{% if c.contact %}{{ c.contact }} · {% endif %}{{ c.email }}{% for p in c.contacts %}, {{ p.email }}{% endfor %}</small></div>
+    <a class="button-link" href="{{ url_for('business_documents', b=b.id, client=c.id) }}">Documents</a>
+    <details class="sub-edit"><summary class="button-link">Edit</summary>
+      <form class="form-grid" method="post" action="{{ url_for('update_client', client_id=c.id) }}">{{ csrf() }}{{ client_fields(c) }}<div class="wide"><button class="primary">Save</button></div></form>
+      <form method="post" action="{{ url_for('update_client', client_id=c.id) }}">{{ csrf() }}<button class="quiet" name="action" value="active">{{ 'Archive (stops their retainers)' if c.active else 'Restore' }}</button></form>
+    </details></div>
+  {% else %}<p class="muted empty">No clients yet.</p>{% endfor %}
+  <details class="biz-add" {% if not clients %}open{% endif %}><summary><strong>Add a client</strong></summary>
+    <form class="form-grid" method="post" action="{{ url_for('business_clients') }}">{{ csrf() }}<input type="hidden" name="business" value="{{ b.id }}">{{ client_fields() }}<div class="wide"><button class="primary">Add client</button></div></form></details>
+</section>
+{% set active = clients|selectattr('active')|list %}
+{% if active or schedules %}
+<section class="panel" id="retainers">
+  <h2>Retainers</h2>
+  <p class="muted">An invoice made on a schedule. The month is added to each line's details, and it goes out around when the daily bank sync runs.</p>
+  {% for s in schedules %}
+  <div class="list-row biz-row"><div><strong>{{ s.client_name }} · {{ s.amount|money }}</strong>{% if not s.active %} <span class="tag">Paused</span>{% endif %}<small>{{ s.description }} · {{ s.cadence }} · next {{ s.next_date }}{{ ', sent automatically' if s.auto else ', as a draft to check' }}</small></div>
+    <form method="post" action="{{ url_for('update_schedule', schedule_id=s.id) }}">{{ csrf() }}<button class="quiet" name="action" value="now">Draft one now</button></form>
+    <form method="post" action="{{ url_for('update_schedule', schedule_id=s.id) }}">{{ csrf() }}<button class="quiet" name="action" value="active">{{ 'Pause' if s.active else 'Resume' }}</button></form>
+    <details class="sub-edit"><summary class="button-link">Edit</summary><form class="form-grid" method="post" action="{{ url_for('update_schedule', schedule_id=s.id) }}">{{ csrf() }}{{ schedule_fields(s) }}<div class="wide"><button class="primary">Save</button></div></form></details></div>
+  {% endfor %}
+  {% if active %}<details class="biz-add" {% if not schedules %}open{% endif %}><summary><strong>Add a retainer</strong></summary>
+    <form class="form-grid" method="post" action="{{ url_for('add_schedule') }}">{{ csrf() }}<input type="hidden" name="business" value="{{ b.id }}">
+      <label>Client<select name="client">{% for c in active %}<option value="{{ c.id }}">{{ c.name }}</option>{% endfor %}</select></label>{{ schedule_fields() }}
+      <div class="wide"><button class="primary">Add retainer</button></div></form></details>{% endif %}
+</section>
+{% endif %}
+{% endblock %}

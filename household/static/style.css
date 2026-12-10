@@ -1018,3 +1018,83 @@ a.plan-card:hover { border-color: var(--brand); }
 .plan-settings summary { cursor: pointer; font-weight: 600; }
 .plan-settings form { margin-top: 0.75rem; }
 .retire-grid { margin-top: 1.1rem; }
+
+/* AI services: model picker (needs JavaScript) */
+.model-picker { display: none; gap: .5rem; align-items: center; flex-wrap: wrap; }
+.js .model-picker { display: flex; }
+.model-picker select { max-width: 100%; flex: 1 1 14rem; }
+.model-picker small { flex-basis: 100%; }
+/* Subscriptions */
+.sub-tags { display: flex; flex-wrap: wrap; gap: .3rem; margin-top: .3rem; }
+.sub-tags:empty { display: none; }
+.sub-edit { flex-basis: 100%; }
+.sub-edit > summary { list-style: none; display: inline-block; cursor: pointer; }
+.sub-edit > summary::-webkit-details-marker { display: none; }
+.sub-edit[open] { padding: .8rem 0; }
+.sub-edit[open] > form + form { margin-top: .6rem; }
+.sub-row .row-actions { flex-wrap: wrap; }
+/* Savings planner: how a chosen cut-back is going */
+.way-progress { grid-column: 1 / -1; display: grid; gap: .35rem; padding-top: .6rem; border-top: 1px solid var(--border); }
+.way-progress .section-head { margin: 0; }
+.way-progress .section-head > span { display: inline-flex; align-items: center; gap: .5rem; flex-wrap: wrap; }
+.trim-summary { display: flex; gap: .6rem; align-items: flex-start; padding: .7rem .85rem; margin-bottom: .8rem; border-radius: var(--radius-sm); background: var(--good-tint); color: var(--good-ink); }
+.trim-summary .icon { flex: none; margin-top: .15rem; }
+/* Business */
+.biz-row { flex-wrap: wrap; }
+.biz-row > div:first-child { flex: 1 1 14rem; }
+.biz-item > div:first-child { flex-basis: 7rem; }
+.biz-row .sub-edit { flex: 0 0 auto; }
+.biz-row .sub-edit[open] { flex: 1 0 100%; }
+.biz-add { margin-top: 1rem; }
+.biz-billto { white-space: pre-line; overflow-wrap: anywhere; }
+.biz-pick { cursor: pointer; }
+.biz-pick small { display: block; }
+.biz-lines-title { margin-top: 1.4rem; }
+.biz-line { display: grid; grid-template-columns: minmax(0, 1fr) 7.5rem 5.5rem 6rem 7.5rem auto; gap: .6rem; align-items: end; margin-bottom: .7rem; }
+.biz-line .biz-detail { grid-column: 1 / -1; grid-row: 2; }
+.biz-line-detail { display: block; color: var(--muted); }
+.biz-contacts { border: 0; padding: 0; margin: 0; min-width: 0; }
+.biz-contacts legend { font-size: .85rem; font-weight: 600; padding: 0; margin-bottom: .3rem; }
+.biz-contacts > div { display: grid; grid-template-columns: 1fr 1fr; gap: .6rem; margin-bottom: .5rem; }
+.biz-line-tools { margin: .4rem 0 1.2rem; }
+.biz-total { margin-left: auto; }
+html:not(.js) .biz-line-tools, html:not(.js) [data-remove-line] { display: none; }
+.biz-group td { background: var(--surface-3); }
+.biz-logo { display: block; max-width: 190px; max-height: 80px; margin-bottom: .6rem; }
+.panel input[type=color] { padding: .2rem; cursor: pointer; }
+@media (max-width: 900px) {
+  .biz-line { grid-template-columns: repeat(2, minmax(0, 1fr)); padding-bottom: .8rem; border-bottom: 1px solid var(--border); }
+  .biz-line .biz-what { grid-column: 1 / -1; }
+  .biz-line [data-remove-line] { grid-column: 1 / -1; justify-self: start; }
+}
+.form-grid textarea, .panel label > textarea { display: block; width: 100%; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); padding: .5rem .7rem; background: var(--surface); color: var(--ink); font: inherit; resize: vertical; }
+.biz-actions { margin-top: 1rem; }
+@media (max-width: 560px) { .table-scroll table.biz-tight { min-width: 0; } .table-scroll .biz-tight th, .table-scroll .biz-tight td { min-width: 0; width: auto; white-space: normal; padding-inline: .15rem; font-size: .78rem; letter-spacing: 0; } }
+.biz-two { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr)); gap: 1.5rem; margin-bottom: 1rem; align-items: start; }
+.biz-two h3 { margin: 0; }
+.biz-scroll { max-height: 26rem; overflow-y: auto; padding-right: .4rem; }
+/* Forms: every label, box and note on a line shares the same three rows, so a note under one box (or a
+   label that wraps) never moves it out of line with the others. Older browsers line fields up by the top. */
+.form-grid, .ahead-fields, .promo-found { align-items: start; }
+.inline.form-line { align-items: flex-end; }
+@supports (grid-template-rows: subgrid) {
+  .form-grid, .ahead-fields { row-gap: 0; margin-bottom: -.9rem; }
+  .form-grid > *, .ahead-fields > * { grid-row: span 3; margin-bottom: .9rem; }
+  :is(.form-grid, .ahead-fields) > label:not(.check):has(> :is(input, select, textarea):first-child):not(:has(> :nth-child(3))) { grid-template-rows: subgrid; row-gap: 0; align-items: end; }
+  :is(.form-grid, .ahead-fields) > label:not(.check):has(> :is(input, select, textarea):first-child):not(:has(> :nth-child(3))) > :first-child { grid-row: 2; align-self: start; margin-top: .3rem; }
+  :is(.form-grid, .ahead-fields) > label:not(.check):has(> :is(input, select, textarea):first-child):not(:has(> :nth-child(3))) > small { grid-row: 3; align-self: start; margin-top: .3rem; }
+  .form-grid > div:not(.wide):has(> button:only-child) { display: grid; grid-template-rows: subgrid; row-gap: 0; justify-items: start; }
+  .form-grid > div:not(.wide) > button:only-child { grid-row: 2; align-self: center; margin-top: .3rem; }
+  .form-grid > .check:not(.wide) { align-self: center; }
+  .ahead-fields > .check { align-self: center; }
+  @media (min-width: 701px) { .ahead-fields > .check { padding-top: 1.5rem; } }
+  .form-grid > div.inline:not(.wide):has(> button) { display: grid; grid-template-rows: subgrid; grid-auto-flow: column; justify-content: start; gap: 0 .7rem; }
+  .form-grid > div.inline:not(.wide):has(> button) > * { grid-row: 2; align-self: center; margin-top: .3rem; }
+}
+.panel + .columns { margin-top: 1.1rem; }
+.plan-option { display: flex; flex-direction: column; }
+.plan-option > form { margin-top: auto; padding-top: .8rem; }
+.plan-order-title { margin: .7rem 0 .2rem !important; color: var(--muted); }
+.plan-order { margin: 0; padding-left: 1.2rem; font-size: .88rem; }
+.plan-order li { margin: .15rem 0; overflow-wrap: anywhere; }
+.plan-order small { display: inline; white-space: nowrap; }

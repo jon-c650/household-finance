@@ -1,0 +1,13 @@
+{# One subscription heads-up, shared by the Inbox and the Subscriptions page. Expects r and csrf. #}
+{% from "forms.html" import csrf %}
+{% set s = r.sub %}
+<div class="list-row"><div><strong>{{ s.name }}</strong>
+  <small>{% if r.kind == 'trial' %}Free trial ends {{ r.date }}. After that it charges {{ s.current|money }} {{ s.cadence|lower }}.
+  {% elif r.kind == 'cancel' %}You planned to cancel this. It charges {{ s.current|money }} on {{ r.date }}.
+  {% elif r.kind == 'renewal' %}Renews {{ r.date }} for {{ s.current|money }}.
+  {% else %}Charged {{ s.check.amount|money }} on {{ r.date }}, after you cancelled on {{ s.cancelled_on }}. Worth checking with them.{% endif %}</small></div>
+  <div class="inline row-actions">
+    {% if s.cancel_url and r.kind != 'charged' %}<a class="button-link" href="{{ s.cancel_url }}" target="_blank" rel="noopener noreferrer">Cancel page</a>{% endif %}
+    {% if r.kind in ('trial', 'cancel') %}<form method="post" action="{{ url_for('subscription_status', sub_id=s.id) }}">{{ csrf() }}<input type="hidden" name="status" value="cancelled"><input type="hidden" name="next" value="{{ 'inbox' if request.endpoint == 'inbox' else '' }}"><button>I cancelled it</button></form>{% endif %}
+    <form method="post" action="{{ url_for('inbox_dismiss') }}">{{ csrf() }}<input type="hidden" name="kind" value="subscription"><input type="hidden" name="key" value="{{ r.key }}">{% if request.endpoint == 'subscriptions' %}<input type="hidden" name="next" value="subscriptions">{% endif %}<button class="quiet">Got it</button></form>
+  </div></div>

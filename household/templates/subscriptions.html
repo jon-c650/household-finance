@@ -1,0 +1,123 @@
+{% extends "base.html" %}
+{% from "forms.html" import csrf, choices, owner %}
+{% from "icons.html" import icon %}
+{% block title %}Subscriptions{% endblock %}
+{% macro status_button(s, status, text, cls='quiet') %}
+<form method="post" action="{{ url_for('subscription_status', sub_id=s.id) }}">{{ csrf() }}<input type="hidden" name="status" value="{{ status }}"><button class="{{ cls }}">{{ text }}</button></form>
+{% endmacro %}
+{% macro fields(s=None) %}
+  <label>Name<input name="name" maxlength="120" required value="{{ s.name if s else '' }}"></label>
+  <label>Amount ($)<input name="amount" inputmode="decimal" required value="{{ '%.2f'|format(s.amount / 100) if s else '' }}"></label>
+  <label>How often{{ choices('cadence', cadences, s.cadence if s else 'Monthly') }}</label>
+  <label>Whose{{ owner(owners, s.owner if s else 0) }}</label>
+  <label>Plan
+    <select name="status">{% for key, text in statuses.items() %}<option value="{{ key }}" {% if (s.status if s else 'keep') == key %}selected{% endif %}>{{ text }}</option>{% endfor %}</select></label>
+  <label>Next renewal (optional)<input name="renews" type="date" value="{{ s.renews or '' if s else '' }}"></label>
+  <label>Free trial ends (optional)<input name="trial_ends" type="date" value="{{ s.trial_ends or '' if s else '' }}"></label>
+  {% if s and s.status == 'cancelled' %}<label>Cancelled on<input name="cancelled_on" type="date" value="{{ s.cancelled_on or '' }}"></label>{% endif %}
+  <label class="wide">Where to cancel (optional)<input name="cancel_url" type="url" maxlength="500" placeholder="https://" value="{{ s.cancel_url if s else '' }}"></label>
+  <label class="wide">Note (optional)<input name="note" maxlength="300" placeholder="Shared with family, billed through the App Store…" value="{{ s.note if s else '' }}"></label>
+{% endmacro %}
+{% macro row(s) %}
+<div class="recurring-row sub-row">
+  <div class="who-what"><strong>{{ s.name }}</strong>
+    <small>{{ s.owner_name }}{% if s.charge %} · {{ s.charge.account_name }}{% endif %}{% if s.last_charge %} · last charged {{ s.last_charge }}{% endif %}{% if s.note %} · {{ s.note }}{% endif %}</small>
+    <small class="sub-tags">
+      {% if s.status == 'review' %}<span class="tag info">Thinking about it</span>{% elif s.status == 'cancel' %}<span class="tag warn">Plan to cancel</span>{% endif %}
+      {% if s.trial and s.status != 'cancelled' %}<span class="tag info">{{ icon('gift') }} Free trial until {{ s.trial }}</span>{% endif %}
+      {% if s.increase %}<span class="tag warn">{{ icon('up') }} Up from {{ s.increase[0]|money }} to {{ s.increase[1]|money }}</span>{% endif %}
+      {% if s.check %}
+        {% if s.check.state == 'confirmed' %}<span class="tag ok">{{ icon('check') }} Confirmed: no charge since</span>
+        {% elif s.check.state == 'watching' %}<span class="tag">Watching for charges until {{ s.check.date }}</span>
+        {% elif s.check.state == 'charged' %}<span class="tag bad">{{ icon('alert') }} Charged again {{ s.check.date }}</span>
+        {% else %}<span class="tag">Cancelled {{ s.cancelled_on }}</span>{% endif %}
+      {% elif s.status == 'cancelled' %}<span class="tag">Cancelled {{ s.cancelled_on }}</span>{% endif %}
+    </small></div>
+  <div class="end"><strong class="amount">{{ s.current|money }}</strong><small>{{ s.cadence }}</small></div>
+  <div class="end"><strong class="amount">{{ s.yearly|money }}</strong><small>{% if s.status == 'cancelled' %}a year{% if s.check and s.check.state != 'charged' %} saved{% endif %}{% elif s.next %}per year · {{ 'first charge' if s.trial else 'next' }} {{ s.next }}{% else %}per year{% endif %}</small></div>
+  <div class="inline row-actions">
+    {% if s.cancel_url and s.status != 'cancelled' %}<a class="button-link" href="{{ s.cancel_url }}" target="_blank" rel="noopener noreferrer">Cancel page</a>{% endif %}
+    {% if s.status == 'keep' %}{{ status_button(s, 'cancel', 'Plan to cancel') }}
+    {% elif s.status in ('review', 'cancel') %}{{ status_button(s, 'keep', 'Keep it') }}{% if s.status == 'review' %}{{ status_button(s, 'cancel', 'Plan to cancel') }}{% endif %}{% endif %}
+    {% if s.status != 'cancelled' %}{{ status_button(s, 'cancelled', 'I cancelled it', 'primary' if s.status == 'cancel' else 'quiet') }}
+    {% else %}{{ status_button(s, 'keep', 'Signed up again') }}{% endif %}
+    <details class="sub-edit"><summary class="button-link">Edit</summary>
+      <form class="form-grid" method="post" action="{{ url_for('update_subscription', sub_id=s.id) }}">{{ csrf() }}
+        {{ fields(s) }}
+        <div class="wide inline"><button class="primary">Save</button></div>
+      </form>
+      <form method="post" action="{{ url_for('delete_subscription', sub_id=s.id) }}">{{ csrf() }}<button class="quiet">Remove from list</button></form>
+    </details>
+  </div>
+</div>
+{% endmacro %}
+{% block content %}
+<div class="page-head">
+  <div><p class="eyebrow">What you pay for, and what you chose to keep</p><h1>Subscriptions</h1></div>
+</div>
+<div class="metrics">
+  {% if saved_count %}
+  <section class="tile featured"><span class="tile-icon good">{{ icon('sparkle') }}</span><h2>Cut by cancelling</h2><p class="figure">{{ saved_yearly|money }}</p><small>a year back in your pocket from {{ saved_count }} subscription{{ 's' if saved_count != 1 }}</small></section>
+  {% endif %}
+  <section class="tile{{ ' featured' if not saved_count }}"><span class="tile-icon">{{ icon('sync') }}</span><h2>Per month</h2><p class="figure">{{ monthly|money }}</p><small>{{ (deciding + keeping)|length }} active subscription{{ 's' if (deciding + keeping)|length != 1 }}</small></section>
+  <section class="tile"><span class="tile-icon violet">{{ icon('calendar') }}</span><h2>Per year</h2><p class="figure">{{ yearly|money }}</p><small>At current prices</small></section>
+  {% if not saved_count %}<section class="tile"><span class="tile-icon orange">{{ icon('flag') }}</span><h2>To decide</h2><p class="figure">{{ deciding|length }}</p><small>Thinking about it or planning to cancel</small></section>{% endif %}
+</div>
+
+{% if reminders %}
+<section class="panel inbox-group">
+  <div class="section-head"><h2>{{ icon('calendar') }} Coming up</h2></div>
+  {% for r in reminders %}{% include "subscription_reminder.html" %}{% endfor %}
+</section>
+{% endif %}
+
+{% if stale %}
+<section class="panel">
+  <div class="list-row"><div><strong>Time for a quick look?</strong><small>You haven't checked on {{ stale|length }} subscription{{ 's' if stale|length != 1 }} in six months: {{ stale|map(attribute='name')|join(', ') }}. Still using {{ 'them' if stale|length != 1 else 'it' }}?</small></div>
+    <form method="post" action="{{ url_for('subscriptions_reviewed') }}">{{ csrf() }}<button>Still worth it</button></form></div>
+</section>
+{% endif %}
+
+{% if deciding %}
+<section class="panel">
+  <h2>To decide</h2>
+  {% for s in deciding %}{{ row(s) }}{% endfor %}
+</section>
+{% endif %}
+
+<section class="panel">
+  <h2>Keeping</h2>
+  {% for s in keeping %}{{ row(s) }}
+  {% else %}<p class="muted">{% if deciding or cancelled %}Nothing marked to keep yet.{% else %}No subscriptions on your list yet. Add the ones found in your transactions below, or add one by hand.{% endif %}</p>{% endfor %}
+</section>
+
+{% if likely %}
+<section class="panel">
+  <h2>Found in your transactions</h2>
+  <p class="muted">These charge on a schedule and look like subscriptions. Add them to keep track of renewals and decide what's worth keeping.</p>
+  {% for r in likely %}
+  <div class="list-row"><div><strong>{{ r.name }}</strong><small>{{ r.cadence }} · {{ r.typical|money }} · {{ r.account_name }} · next around {{ r.next_date }}</small></div>
+    <form method="post">{{ csrf() }}<input type="hidden" name="key" value="{{ r.key }}"><button>{{ icon('plus') }} Add</button></form></div>
+  {% endfor %}
+</section>
+{% endif %}
+{% if other_count %}<p class="muted small-note">{{ other_count }} more recurring charge{{ 's' if other_count != 1 }} on the <a href="{{ url_for('recurring') }}">Recurring charges</a> page can be added as subscriptions too.</p>{% endif %}
+
+{% if cancelled %}
+<section class="panel">
+  <h2>Cancelled</h2>
+  <p class="muted">After you cancel, the app watches for the next charge. If none comes when one was due, the cancellation is confirmed.</p>
+  {% for s in cancelled %}{{ row(s) }}{% endfor %}
+</section>
+{% endif %}
+
+<section class="panel">
+  <details><summary><strong>Add a subscription by hand</strong></summary>
+  <p class="muted">For a free trial or something that hasn't charged yet. Ones that already charge you are easier to add from the list above or the Recurring charges page, which lets the app check when they stop.</p>
+  <form class="form-grid" method="post">{{ csrf() }}
+    {{ fields() }}
+    <div class="wide"><button class="primary">Add subscription</button></div>
+  </form>
+  </details>
+</section>
+{% endblock %}

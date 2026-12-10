@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% from "forms.html" import csrf %}
+{% from "business_parts.html" import business_fields with context %}
+{% block title %}Add a business{% endblock %}
+{% block content %}
+<div class="page-head"><div><p class="eyebrow">Side gigs and self-employment</p><h1>{{ 'Business' if first else 'Add a business' }}</h1></div></div>
+<section class="panel">
+  <h2>{{ 'Set up your first business' if first else 'New business' }}</h2>
+  <p class="muted">Each business has its own clients, invoices, income and costs. These details appear on its invoices. Moving from another invoicing app? Set the next number to follow your last invoice.</p>
+  <form class="form-grid" method="post" action="{{ url_for('business_home') }}">{{ csrf() }}{{ business_fields(None, owners) }}
+    <div class="wide inline"><button class="primary">Add business</button>{% if not first %}<a href="{{ url_for('business_home') }}">Cancel</a>{% endif %}</div></form>
+</section>
+{% endblock %}

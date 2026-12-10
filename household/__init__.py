@@ -13,6 +13,7 @@ import urllib.parse
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -22,7 +23,7 @@ import pyotp
 import webauthn
 import qrcode
 from cryptography.fernet import Fernet
-from flask import (Flask, abort, flash, g, has_request_context, redirect, render_template, request,
+from flask import (Flask, abort, flash, g, has_request_context, jsonify, redirect, render_template, request,
                    send_file, session, url_for)
 from psycopg.rows import dict_row
 from qrcode.image.svg import SvgPathImage
@@ -31,11 +32,13 @@ from werkzeug.security import check_password_hash, generate_password_hash
 
 from . import ai as ai_helpers
 from . import backup as backups
+from . import business as business_pages
 from . import receipts as receipt_ocr
 from . import simplefin
 from . import statements as statement_pdf
 from . import mailer
 from . import websearch
+from . import papers
 from . import payoff
 from .finance import (retirement_projection, columns as column_layout, ASSET_KINDS, CATEGORIES, DEBTS, ESSENTIAL, INSTITUTIONS, KIND_GROUPS, KINDS, MAX_FILE, MONTHS_PER,
                       NON_SPENDING, SAVINGS_KINDS, add_months, allocate, goal_progress, goal_speedup, months_between, savings_plan,
@@ -43,7 +46,7 @@ from .finance import (retirement_projection, columns as column_layout, ASSET_KIN
                       merchant_aliases, merchant_key, paired_columns, rule_pattern, import_rows, keyed_rows, label, next_due, parse_ofx,
                       plan_values, preset_range, scenario, FORECAST_EVERY, FORECAST_KINDS, forecast, forecast_settled,
                       month_from_index, month_index, BUSINESS_TYPES, TAX_EXTRA_KINDS, TAX_GUESS, TAX_KINDS,
-                      home_office, tax_deductible)
+                      home_office, tax_deductible, trim_progress, SUB_CADENCES, cancel_check, sub_step, sub_upcoming)
 
 
 # The household's time zone sets "today", month boundaries and every time shown. Admin can change it.
@@ -199,7 +202,8 @@ def create_app(config=None):
 
     @app.errorhandler(413)
     def too_large(_error):
-        limit = (statement_pdf.MAX_STATEMENT if request.endpoint == "statement_upload" else receipt_ocr.MAX_RECEIPT)
+        limit = {"statement_upload": statement_pdf.MAX_STATEMENT,
+                 "asset_documents_upload": papers.MAX_UPLOAD, "business_documents_upload": papers.MAX_UPLOAD}.get(request.endpoint, receipt_ocr.MAX_RECEIPT)
         flash(f"That file is too large to upload (the limit is {limit // 1_000_000} MB).", "error")
         back = request.referrer or ""
         same_site = urllib.parse.urlsplit(back).netloc == request.host
@@ -274,6 +278,8 @@ def create_app(config=None):
             return
         if request.endpoint == "statement_upload":  # statements can be much larger than receipt photos
             request.max_content_length = statement_pdf.MAX_STATEMENT + 65536
+        if request.endpoint in ("asset_documents_upload", "business_documents_upload"):
+            request.max_content_length = papers.MAX_UPLOAD + 65536
         if request.endpoint == "admin_backup_restore" and session.get("admin_until", 0) > time.time():
             request.max_content_length = RESTORE_MAX  # only for an unlocked admin session
         apply_zone()
@@ -849,7 +855,8 @@ def create_app(config=None):
     def plan_debts(rows):
         return [dict(id=r["id"], name=r["name"], kind=r["kind"], balance=r["owed"], apr_bp=r["apr_bp"],
                      minimum=r["minimum"], promos=[dict(id=p["id"], balance=p["balance"], ends=p["ends"],
-                                                       deferred=p["deferred"]) for p in r["promos"]])
+                                                       deferred=p["deferred"])
+                                                  for p in payoff.distinct_promos(r["promos"], r["owed"])])
                 for r in rows if r["included"]]
 
     def spare_money(rows):
@@ -886,7 +893,9 @@ def create_app(config=None):
                 o["date"] = payoff.month_label(start, o["months"] - 1) if o["months"] else None
         this_month = [dict(name=names[i], amount=a, minimum=next(d for d in debts if d["id"] == i)["minimum"])
                       for i, a in (results[chosen]["schedule"][0].items() if results[chosen]["schedule"] else []) if a > 0]
-        return dict(results=results, best=best, chosen=chosen, this_month=this_month,
+        apart = payoff.first_difference(results)
+        return dict(results=results, best=best, chosen=chosen, this_month=this_month, same=apart is None,
+                    apart=payoff.month_label(start, apart) if apart else None,
                     more=dict(months=more["months"], interest=more["interest"],
                               date=payoff.month_label(start, more["months"] - 1) if more["finished"] else None),
                     minimums=results["minimum"]["budget"])
@@ -1009,6 +1018,28 @@ def create_app(config=None):
             flash("Plan saved.", "success")
 
         return mutation(save, "debt_plan")
+
+    @app.post("/debt/choose")
+    def debt_plan_choose():
+        """Switch plans from its card. The extra payment, debts and progress stay as they are."""
+        def save():
+            settings, strategy = debt_settings(), request.form.get("strategy")
+            if strategy not in payoff.STRATEGIES:
+                raise ValueError("Choose a plan.")
+            rows = debt_rows(settings)
+            started, start_total = settings["started"], settings["start_total"]
+            if not started:
+                started, start_total = date.today().isoformat(), sum(r["owed"] for r in rows if r["included"])
+            sql("DELETE FROM debt_plan WHERE id=1")
+            sql("INSERT INTO debt_plan VALUES (1, ?, ?, ?, ?, ?, ?)",
+                (settings["extra"], strategy, json.dumps(settings["choices"]), started, start_total, datetime.now(timezone.utc).isoformat()))
+            name = payoff.STRATEGIES[strategy][0]
+            audit("Debt plan updated", f"{name}, {money(settings['extra'])} extra a month")
+            view = plan_view(rows, dict(settings, strategy=strategy))
+            finish = view["results"][strategy]["date"] if view else None
+            flash(f"{name} is now your plan." + (f" Debt-free by {finish}." if finish else ""), "success")
+
+        return mutation(save, "debt_plan", _anchor="compare")
 
     @app.post("/debt/statement-terms")
     def debt_statement_terms():
@@ -1197,6 +1228,9 @@ def create_app(config=None):
             asset["value"] = balance(asset, today) if asset["opened"] <= today else 0
             detail = sql("SELECT * FROM asset_detail WHERE account=?", (asset["id"],)).fetchone()
             asset["detail"] = dict(detail) if detail else dict(description="", loan=None, purchase_price=None, purchase_date=None)
+            asset["documents"] = sql("SELECT COUNT(*) AS n FROM asset_document WHERE account=?", (asset["id"],)).fetchone()["n"]
+            asset["purchase"] = home["purchase"](asset["id"])
+            asset["zillow"] = websearch.zillow_link(asset["detail"]["description"]) if asset["kind"] == "Property" else None
             asset["loan"] = loan_by_id.get(asset["detail"]["loan"])
             asset["equity"] = asset["value"] + asset["loan"]["balance"] if asset["loan"] else None
             last = sql("SELECT MAX(posted) AS posted FROM entry WHERE account=? AND memo LIKE ?",
@@ -1290,8 +1324,9 @@ def create_app(config=None):
             if not config or not service:
                 raise ValueError("Looking up values needs web search and an AI service under Admin → AI services.")
             try:
-                sources = websearch.gather(config["url"], [q.format(description) for q in QUERIES[account["kind"]]],
-                                           auth=search_auth())
+                sources = websearch.gather(config["url"], [q.format(description) for q in QUERIES[account["kind"]]], auth=search_auth(),
+                                           must_mention=websearch.address_words(description)
+                                           if account["kind"] == "Property" else ())
                 purchase = (f"{money(detail['purchase_price'])}" + (f" on {detail['purchase_date']}" if detail["purchase_date"] else "")
                             if detail and detail["purchase_price"] else None)
                 found = ai_helpers.estimate_asset(service, account["kind"], description, sources, purchase)
@@ -1464,7 +1499,7 @@ def create_app(config=None):
         # Statements alone don't count: each sync records the bank's balance as one automatically.
         checks = (("entry", "it has transactions"), ("bill", "it has bills"),
                   ("savings_goal", "a savings goal uses it"), ("bank_link", "it is linked to a bank"),
-                  ("statement_file", "it has uploaded statements"))
+                  ("statement_file", "it has uploaded statements"), ("asset_document", "documents are saved with it"))
         for table, reason in checks:
             if sql(f"SELECT 1 FROM {table} WHERE account=? LIMIT 1", (account_id,)).fetchone():
                 return reason
@@ -1488,6 +1523,7 @@ def create_app(config=None):
         sql("DELETE FROM card_style WHERE account=?", (account_id,))
         sql("DELETE FROM asset_estimate WHERE account=?", (account_id,))
         sql("DELETE FROM asset_detail WHERE account=?", (account_id,))
+        sql("DELETE FROM asset_purchase WHERE account=?", (account_id,))
         sql("UPDATE asset_detail SET loan=NULL WHERE loan=?", (account_id,))
         sql("UPDATE project SET asset=NULL WHERE asset=?", (account_id,))
         sql("UPDATE audit SET account=NULL WHERE account=?", (account_id,))  # keep the history, drop the link
@@ -3642,7 +3678,8 @@ def create_app(config=None):
     def recurring():
         found = recurring_charges()
         active = [r for r in found if r["active"] and r["state"] != "dismissed"]
-        return show("recurring.html", active=active,
+        linked = {row["match_key"] for row in sql("SELECT match_key FROM subscription WHERE match_key IS NOT NULL")}
+        return show("recurring.html", active=active, linked=linked,
                     stopped=[r for r in found if not r["active"] and r["state"] != "dismissed"],
                     dismissed=[r for r in found if r["state"] == "dismissed"],
                     monthly=sum(r["monthly"] for r in active), yearly=sum(r["yearly"] for r in active))
@@ -3673,6 +3710,222 @@ def create_app(config=None):
             audit("Recurring charge " + ("tracked" if action == "track" else "dismissed"), item["name"])
 
         return mutation(save, back)
+
+    # ------------------------------------------------------------------ subscriptions
+    SUB_STATUS = {"keep": "Keeping", "review": "Thinking about it", "cancel": "Plan to cancel", "cancelled": "Cancelled"}
+
+    def subscription_rows(today=None, charges_found=None):
+        """Saved subscriptions with their current amount, next charge, trial and cancellation check."""
+        today = today or date.today()
+        subs = [dict(row) for row in sql("SELECT * FROM subscription ORDER BY name")]
+        if not subs:
+            return []
+        found = {r["key"]: r for r in (charges_found if charges_found is not None else recurring_charges())}
+        keys = {s["match_key"] for s in subs if s["match_key"]}
+        history = {}
+        if keys:
+            since = (today - timedelta(days=800)).isoformat()
+            for row in sql("""SELECT entry.posted, entry.memo, entry.amount FROM entry
+                              LEFT JOIN excluded_entry ON entry.id=excluded_entry.entry
+                              WHERE excluded_entry.entry IS NULL AND entry.amount<0 AND entry.posted>=?""", (since,)):
+                key = merchant_key(row["memo"]).casefold()
+                if key in keys:
+                    history.setdefault(key, []).append((row["posted"], -row["amount"]))
+        people, stale = owner_labels(), (today - timedelta(days=180)).isoformat()
+        for sub in subs:
+            item = found.get(sub["match_key"]) if sub["match_key"] else None
+            charges = sorted(history.get(sub["match_key"], []))
+            sub["charge"] = item
+            sub["last_charge"] = charges[-1][0] if charges else None
+            sub["increase"] = item["increase"] if item and item["active"] else None
+            sub["current"] = item["typical"] if item and item["varies"] else (charges[-1][1] if charges else sub["amount"])
+            per_year = SUB_CADENCES[sub["cadence"]]
+            sub["yearly"] = round(sub["current"] * per_year)
+            sub["monthly"] = round(sub["current"] * per_year / 12)
+            sub["owner_name"] = people.get(sub["owner"], "Joint")
+            sub["status_name"] = SUB_STATUS[sub["status"]]
+            sub["trial"] = sub["trial_ends"] if sub["trial_ends"] and sub["trial_ends"] >= today.isoformat() else None
+            nxt = None
+            if sub["status"] != "cancelled":
+                if sub["trial"]:
+                    nxt = date.fromisoformat(sub["trial"])
+                elif sub["renews"]:
+                    nxt = sub_upcoming(sub["renews"], sub["cadence"], today)
+                elif charges:
+                    nxt = sub_upcoming(sub_step(date.fromisoformat(charges[-1][0]), sub["cadence"]).isoformat(),
+                                       sub["cadence"], today)
+            sub["next"] = nxt.isoformat() if nxt else None
+            sub["days_to_next"] = (nxt - today).days if nxt else None
+            sub["check"] = (cancel_check(sub["cancelled_on"], sub["cadence"], charges, today)
+                            if sub["status"] == "cancelled" and sub["cancelled_on"] else None)
+            sub["stale"] = sub["status"] in ("keep", "review") and sub["reviewed"][:10] < stale
+        return subs
+
+    def subscription_reminders(subs, today=None):
+        """Things worth a heads-up: trials ending, yearly renewals, plans to cancel and charges after cancelling."""
+        today = today or date.today()
+        skip, out = dismissed("subscription"), []
+        for sub in subs:
+            if sub["status"] == "cancelled":
+                check = sub["check"]
+                if check and check["state"] == "charged":
+                    out.append(dict(sub=sub, kind="charged", date=check["date"], key=f"{sub['id']}:charged:{check['date']}"))
+                continue
+            days = sub["days_to_next"]
+            if sub["trial"] and days is not None and days <= 5:
+                out.append(dict(sub=sub, kind="trial", date=sub["trial"], key=f"{sub['id']}:trial:{sub['trial']}"))
+            elif days is not None and days <= 14 and (sub["status"] == "cancel" or sub["cadence"] in ("Quarterly", "Yearly")):
+                out.append(dict(sub=sub, kind="cancel" if sub["status"] == "cancel" else "renewal", date=sub["next"],
+                                key=f"{sub['id']}:renewal:{sub['next']}"))
+        return [r for r in out if r["key"] not in skip]
+
+    def subscription_fields(form, existing=None):
+        name = label(form.get("name", ""), 120)
+        if not name:
+            raise ValueError("Give the subscription a name.")
+        try:
+            amount = cents(form.get("amount", ""))
+        except ValueError:
+            raise ValueError("Enter the amount it charges, like 15.49.")
+        if amount < 0:
+            raise ValueError("Enter the amount it charges, like 15.49.")
+        cadence = form.get("cadence")
+        if cadence not in SUB_CADENCES:
+            raise ValueError("Choose how often it charges.")
+        status = form.get("status") or (existing or {}).get("status") or "keep"
+        if status not in SUB_STATUS:
+            raise ValueError("Choose what you want to do with it.")
+        dates = {}
+        for field in ("renews", "trial_ends", "cancelled_on"):
+            raw = (form.get(field) or "").strip()
+            if raw:
+                try:
+                    date.fromisoformat(raw)
+                except ValueError:
+                    raise ValueError("Use dates from the date picker.")
+            dates[field] = raw or None
+        url = (form.get("cancel_url") or "").strip()[:500]
+        if url and not re.match(r"https?://[^\s<>\"']+$", url):
+            raise ValueError("The cancel link must start with https:// or http://.")
+        if status == "cancelled" and not dates["cancelled_on"]:
+            dates["cancelled_on"] = (existing or {}).get("cancelled_on") or date.today().isoformat()
+        if status != "cancelled":
+            dates["cancelled_on"] = None
+        return dict(name=name, amount=amount, cadence=cadence, owner=owner_value(form.get("owner", "0")), status=status,
+                    cancel_url=url, note=" ".join((form.get("note") or "").split())[:300], **dates)
+
+    @app.route("/subscriptions", methods=["GET", "POST"])
+    def subscriptions():
+        if request.method == "POST":
+            def save():
+                key = (request.form.get("key") or "").strip()
+                form = request.form.to_dict()
+                if key:
+                    item = next((r for r in recurring_charges() if r["key"] == key), None)
+                    if not item:
+                        raise ValueError("That charge wasn't found. It may have been renamed.")
+                    if sql("SELECT 1 FROM subscription WHERE match_key=?", (key,)).fetchone():
+                        raise ValueError(f"{item['name']} is already on your subscriptions list.")
+                    account = sql("SELECT owner FROM account WHERE id=?", (item["account"],)).fetchone()
+                    form.setdefault("name", item["name"])
+                    form.setdefault("amount", f"{item['last'] / 100:.2f}")
+                    form.setdefault("cadence", item["cadence"])
+                    form.setdefault("owner", str(account["owner"] if account else 0))
+                fields = subscription_fields(form)
+                now = datetime.now(timezone.utc).isoformat()
+                sql("""INSERT INTO subscription (id, name, match_key, amount, cadence, owner, status, renews, trial_ends,
+                       cancel_url, note, cancelled_on, reviewed, created, created_by)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (uuid4().hex, fields["name"], key or None, fields["amount"], fields["cadence"], fields["owner"],
+                     fields["status"], fields["renews"], fields["trial_ends"], fields["cancel_url"], fields["note"],
+                     fields["cancelled_on"], now, now, g.user["name"]))
+                audit("Subscription added", fields["name"])
+                flash(f"{fields['name']} added to your subscriptions.", "success")
+
+            back = "recurring" if request.form.get("next") == "recurring" else "subscriptions"
+            return mutation(save, back)
+        charges = recurring_charges()
+        subs = subscription_rows(charges_found=charges)
+        linked = {s["match_key"] for s in subs if s["match_key"]}
+        live = [s for s in subs if s["status"] != "cancelled"]
+        cancelled = [s for s in subs if s["status"] == "cancelled"]
+        saved = [s for s in cancelled if not (s["check"] and s["check"]["state"] == "charged")]
+        found = [r for r in charges if r["active"] and r["state"] != "dismissed" and r["key"] not in linked]
+        return show("subscriptions.html",
+                    deciding=[s for s in live if s["status"] in ("review", "cancel")],
+                    keeping=[s for s in live if s["status"] == "keep"], cancelled=cancelled,
+                    monthly=sum(s["monthly"] for s in live), yearly=sum(s["yearly"] for s in live),
+                    saved_yearly=sum(s["yearly"] for s in saved), saved_count=len(saved),
+                    stale=[s for s in live if s["stale"]], reminders=subscription_reminders(subs),
+                    likely=[r for r in found if r["category"] == "Subscriptions"],
+                    other_count=sum(1 for r in found if r["category"] != "Subscriptions"),
+                    cadences=list(SUB_CADENCES), statuses=SUB_STATUS)
+
+    def get_subscription(sub_id):
+        return dict(sql("SELECT * FROM subscription WHERE id=?", (sub_id,)).fetchone() or abort(404))
+
+    @app.post("/subscriptions/<sub_id>")
+    def update_subscription(sub_id):
+        sub = get_subscription(sub_id)
+
+        def save():
+            fields = subscription_fields(request.form, sub)
+            sql("""UPDATE subscription SET name=?, amount=?, cadence=?, owner=?, status=?, renews=?, trial_ends=?,
+                   cancel_url=?, note=?, cancelled_on=?, reviewed=? WHERE id=?""",
+                (fields["name"], fields["amount"], fields["cadence"], fields["owner"], fields["status"], fields["renews"],
+                 fields["trial_ends"], fields["cancel_url"], fields["note"], fields["cancelled_on"],
+                 datetime.now(timezone.utc).isoformat(), sub_id))
+            audit("Subscription updated", f"{fields['name']} · {SUB_STATUS[fields['status']]}")
+            flash(f"{fields['name']} saved.", "success")
+
+        return mutation(save, "subscriptions")
+
+    @app.post("/subscriptions/<sub_id>/status")
+    def subscription_status(sub_id):
+        sub = get_subscription(sub_id)
+        status = request.form.get("status")
+
+        def save():
+            now = datetime.now(timezone.utc).isoformat()
+            if status == "reviewed":
+                sql("UPDATE subscription SET reviewed=? WHERE id=?", (now, sub_id))
+                return
+            if status not in SUB_STATUS:
+                abort(400)
+            cancelled_on = None
+            if status == "cancelled":
+                raw = request.form.get("cancelled_on") or date.today().isoformat()
+                try:
+                    cancelled_on = date.fromisoformat(raw).isoformat()
+                except ValueError:
+                    raise ValueError("Use a date from the date picker.")
+            sql("UPDATE subscription SET status=?, cancelled_on=?, reviewed=? WHERE id=?", (status, cancelled_on, now, sub_id))
+            audit("Subscription " + ("cancelled" if status == "cancelled" else "updated"), f"{sub['name']} · {SUB_STATUS[status]}")
+            if status == "cancelled":
+                flash(f"Nice work. {sub['name']} is marked cancelled, and the app will watch for any further charges.", "success")
+
+        back = "inbox" if request.form.get("next") == "inbox" else "subscriptions"
+        return mutation(save, back)
+
+    @app.post("/subscriptions/reviewed")
+    def subscriptions_reviewed():
+        now = datetime.now(timezone.utc).isoformat()
+        changed = sql("UPDATE subscription SET reviewed=? WHERE status IN ('keep','review') AND reviewed<?",
+                      (now, (date.today() - timedelta(days=180)).isoformat())).rowcount
+        if changed:
+            audit("Subscriptions reviewed", f"{changed} looked at")
+        db().commit()
+        flash("Thanks for checking in on your subscriptions.", "success")
+        return redirect(url_for(request.form.get("next") if request.form.get("next") == "inbox" else "subscriptions"))
+
+    @app.post("/subscriptions/<sub_id>/delete")
+    def delete_subscription(sub_id):
+        sub = get_subscription(sub_id)
+        sql("DELETE FROM subscription WHERE id=?", (sub_id,))
+        audit("Subscription removed", sub["name"])
+        db().commit()
+        flash(f"{sub['name']} removed from your subscriptions.", "success")
+        return redirect(url_for("subscriptions"))
 
     # ------------------------------------------------------------------ cash flow
     def monthly_flow(start, end, owner=None):
@@ -4116,6 +4369,80 @@ def create_app(config=None):
                     spending=avg_spending, fixed_items=fixed_items, fixed=fixed_default,
                     variable=max(0, avg_spending - fixed_default), unsorted=unsorted, ways=ways[:8])
 
+    def weighted_spending(slot, start, end):
+        """(date, category, amount) for spending from start to end: the household's when ``slot`` is 0,
+        otherwise one person's own accounts plus half of joint ones, as in the planner."""
+        out = []
+        for row in activity_rows(start, end):
+            if not is_spending(row):
+                continue
+            if not slot:
+                weight = 1
+            elif row["account"]:
+                weight = 1 if row["owner"] == slot else (0.5 if row["owner"] == 0 else 0)
+            else:
+                weight = 1 if row["owner"] == slot else 0
+            if weight:
+                out.append((row["posted"], row["category"], -row["amount"] * weight))
+        return out
+
+    def trim_baseline(slot, category, lookback, cache):
+        """What ``slot`` spent on ``category`` a month, as Ways to save shows it right now."""
+        if slot not in cache:
+            cache[slot] = {w["category"]: w["monthly"] for w in plan_inputs(lookback, slot or None)["ways"]}
+        return cache[slot].get(category, 0)
+
+    def start_trim(slot, category, lookback, cache, started=None):
+        sql("""INSERT INTO plan_trim_start VALUES (?, ?, ?, ?) ON CONFLICT (who, category) DO NOTHING""",
+            (slot, category, started or date.today().isoformat(), trim_baseline(slot, category, lookback, cache)))
+
+    def trim_results(slots, lookback, today=None):
+        """How each chosen cut-back is going, per category, adding up the chosen people's own figures."""
+        today = today or date.today()
+        chosen = [(slot, r["category"], r["pct"], r["updated"]) for slot in slots
+                  for r in sql("SELECT category, pct, updated FROM plan_trim WHERE who=?", (slot,))]
+        if not chosen:
+            return {}
+        starts = {(r["who"], r["category"]): dict(r) for r in sql("SELECT * FROM plan_trim_start")}
+        cache, added = {}, False
+        for slot, category, _, updated in chosen:  # cut-backs chosen before progress was tracked
+            if (slot, category) not in starts:
+                start_trim(slot, category, lookback, cache, updated[:10])
+                added = True
+        if added:
+            db().commit()
+            starts = {(r["who"], r["category"]): dict(r) for r in sql("SELECT * FROM plan_trim_start")}
+        first_day = min(starts[(s, c)]["started"] for s, c, _, _ in chosen)
+        spending = {slot: weighted_spending(slot, first_day, today.isoformat()) for slot in {c[0] for c in chosen}}
+        month_first = today.replace(day=1).isoformat()
+        sums = {}
+        for slot, category, pct, _ in chosen:
+            start = starts[(slot, category)]
+            if not start["baseline"]:
+                continue
+            days = (today - date.fromisoformat(start["started"])).days + 1
+            before = start["baseline"] * days / 30.44
+            mine = [(d, a) for d, c, a in spending[slot] if c == category and d >= start["started"]]
+            total = sums.setdefault(category, dict(spent=0, before=0, goal=0, month_spent=0, month_goal=0, days=0,
+                                                   started=start["started"], pct=set(), month=False))
+            total["spent"] += sum(a for _, a in mine)
+            total["before"] += before
+            total["goal"] += before * (100 - pct) / 100
+            total["days"] = max(total["days"], days)
+            total["started"] = min(total["started"], start["started"])
+            total["pct"].add(pct)
+            if start["started"] < month_first:  # a whole month of the cut-back to compare
+                total["month"] = True
+                total["month_spent"] += sum(a for d, a in mine if d >= month_first)
+                total["month_goal"] += start["baseline"] * (100 - pct) / 100
+        out = {}
+        for category, t in sums.items():
+            result = trim_progress(round(t["spent"]), round(t["before"]), round(t["goal"]),
+                                   round(t["month_spent"]), round(t["month_goal"]), t["days"])
+            out[category] = dict(result, started=t["started"], month=t["month"],
+                                 stop=t["pct"] == {100})
+        return out
+
     @app.get("/savings/plan")
     def savings_plan_page():
         args = request.args
@@ -4200,7 +4527,11 @@ def create_app(config=None):
                                                          buffer_pct, cut_pct))
             for slot, name in people.items() for p in [person_inputs[slot]]]
         top = max(plan["income"], plan["fixed"] + plan["variable"] + plan["buffer"], 1)
-        return show("savings_plan.html", plan=plan, lookback=lookback, start=inputs["start"],
+        results = trim_results([who] if who is not None else (list(people) or [0]), lookback)
+        for w in ways:
+            w["progress"] = results.get(w["category"])
+        return show("savings_plan.html", plan=plan, trim_kept=sum(max(0, r["kept"]) for r in results.values() if r["status"] != "early"),
+                    trim_count=len(results), month_name=date.today().strftime("%B"), lookback=lookback, start=inputs["start"],
                     end=end, months=inputs["months"], who=who, people=people, each=each, ways=ways, cuts=cuts,
                     joint_savings=bool(savings_accounts(0)),
                     avg_income=avg_income, avg_spending=avg_spending, fixed_items=fixed_items[:12],
@@ -4219,8 +4550,10 @@ def create_app(config=None):
         who = int(form["who"]) if form.get("who") in ("1", "2") else None
         slots = [who] if who is not None else (people or [0])
 
+        lookback = int(form["months"]) if form.get("months") in ("3", "6", "12") else 6
+
         def save():
-            now = datetime.now(timezone.utc).isoformat()
+            now, cache = datetime.now(timezone.utc).isoformat(), {}
             for raw in ([] if form.get("clear") else form.getlist("trim")):
                 category, _, pct = raw.partition(":")
                 if category not in CATEGORIES or pct == "keep":
@@ -4229,11 +4562,14 @@ def create_app(config=None):
                     if pct in ("25", "50", "100"):
                         sql("""INSERT INTO plan_trim VALUES (?, ?, ?, ?) ON CONFLICT (who, category)
                                DO UPDATE SET pct=excluded.pct, updated=excluded.updated""", (slot, category, int(pct), now))
+                        start_trim(slot, category, lookback, cache)
                     else:
                         sql("DELETE FROM plan_trim WHERE who=? AND category=?", (slot, category))
+                        sql("DELETE FROM plan_trim_start WHERE who=? AND category=?", (slot, category))
             if form.get("clear"):
                 for slot in slots:
                     sql("DELETE FROM plan_trim WHERE who=?", (slot,))
+                    sql("DELETE FROM plan_trim_start WHERE who=?", (slot,))
             audit("Savings plan cut-backs", "Cleared" if form.get("clear") else "Updated")
 
         keep = {k: form.get(k) for k in ("months", "buffer", "cut", "income", "fixed", "variable") if form.get(k)}
@@ -4536,10 +4872,13 @@ def create_app(config=None):
                                                               guess=TAX_GUESS[r["category"]], count=0, total=0))
                 c["count"] += 1
                 c["total"] -= r["amount"]
+        received = biz.received(year)
+        fees = sum(b["fees"] for b in received)
         return dict(
+            business_income=received, payment_fees=fees,
             entries=entries, lines=lines, skipped=skipped, totals=totals, business=business, settings=settings,
             mileage=mileage, home_costs=home_costs, office=office,
-            business_total=totals["business"] + mileage + (office["amount"] if office else 0),
+            business_total=totals["business"] + mileage + fees + (office["amount"] if office else 0),
             itemized=totals["mortgage_interest"] + totals["property_tax"] + totals["charity"] + totals["medical"],
             candidates=sorted(candidates.values(), key=lambda c: -c["total"]))
 
@@ -4721,6 +5060,10 @@ def create_app(config=None):
         for kind, title in TAX_EXTRA_KINDS.items():
             if s["totals"][kind]:
                 writer.writerow([title, "", "", "", "", "", "", money_text(s["totals"][kind])])
+        for b in s["business_income"]:
+            writer.writerow([f"Business income, {b['name']}", "Before payment fees", "", "", "", "", "", money_text(b["income"])])
+        if s["payment_fees"]:
+            writer.writerow(["Payment processing fees", "", "", "", "", "", "", money_text(s["payment_fees"])])
         if s["mileage"]:
             writer.writerow(["Business mileage", f"{settings['miles']} miles at {settings['mile_rate'] / 10:g}¢",
                              "", "", "", "", "", money_text(s["mileage"])])
@@ -5277,11 +5620,12 @@ def create_app(config=None):
         for row in ai_rows():
             if row["enabled"]:
                 return dict(kind=row["kind"], name=row["name"], url=row["url"], model=row["model"],
-                            secret=service_secret(row))
+                            secret=service_secret(row), context=row["context"])
         if not ai_rows():
             if os.environ.get("OLLAMA_URL"):
                 return dict(kind="ollama", name="Ollama", url=os.environ["OLLAMA_URL"],
-                            model=os.environ.get("OLLAMA_MODEL") or receipt_ocr.DEFAULT_OLLAMA_MODEL, secret=None)
+                            model=os.environ.get("OLLAMA_MODEL") or receipt_ocr.DEFAULT_OLLAMA_MODEL, secret=None,
+                            context=receipt_ocr.env_context())
             if receipt_ocr.claude_enabled():
                 return dict(kind="claude", name="Claude", url="", model=os.environ.get("RECEIPT_MODEL")
                             or receipt_ocr.DEFAULT_CLAUDE_MODEL, secret=None)
@@ -5844,6 +6188,8 @@ def create_app(config=None):
             items["fsa"].append(dict(id=row["id"], name=row["name"], deadline=row["deadline"], count=row["n"],
                                      total=row["total"], missing=missing, days_left=days_left,
                                      urgent=days_left <= 30))
+        items["business"] = biz.attention(today)
+        items["closings"] = home["closings"](today)
         first, last = month_range()
         budgets_now, _, _ = budget_rows(first, last)
         items["budgets"] = [b for b in budgets_now if b["status"] in ("over", "close")]
@@ -5854,13 +6200,17 @@ def create_app(config=None):
             items["increases"] = [r for r in charges if r["active"] and r["increase"]
                                   and f"{r['key']}:{r['last_date']}" not in skip]
             items["suggestions"] = [r for r in found if r["bill_cadence"]][:8]
+            subs = subscription_rows(charges_found=charges)
+            items["subscriptions"] = subscription_reminders(subs)
+            items["stale_subscriptions"] = [s for s in subs if s["stale"]]
         return items
 
     def attention_count(items):
         return (sum(1 for b in items.get("fsa", []) if b["urgent"])  # only nag near the claim deadline
                 + len(items["uncategorized"]) + len(items["review"]) + len(items["unmatched"]) + len(items["bills"])
                 + len(items["connections"]) + len(items.get("stale_banks", [])) + len(items.get("gaps", [])) + (1 if items.get("transfers") else 0)
-                + len(items["budgets"]) + len(items.get("increases", [])))
+                + len(items["budgets"]) + len(items.get("increases", [])) + len(items.get("subscriptions", []))
+                + len(items.get("business", [])) + len(items.get("closings", [])))
 
     @app.get("/inbox")
     def inbox():
@@ -5979,12 +6329,12 @@ def create_app(config=None):
     @app.post("/inbox/dismiss")
     def inbox_dismiss():
         kind, key = request.form.get("kind", ""), request.form.get("key", "")
-        if kind in ("receipt", "increase") and key:
+        if kind in ("receipt", "increase", "subscription") and key:
             sql("INSERT INTO dismissal VALUES (?, ?, ?) ON CONFLICT (kind, key) DO NOTHING",
                 (kind, key[:300], datetime.now(timezone.utc).isoformat()))
             audit("Inbox item dismissed", kind)
             db().commit()
-        return redirect(url_for("inbox"))
+        return redirect(url_for("subscriptions" if request.form.get("next") == "subscriptions" else "inbox"))
 
     # ------------------------------------------------------------------ users & access
     ROLES = {"admin": "Admin", "member": "Full access", "viewer": "View only"}
@@ -6182,7 +6532,8 @@ def create_app(config=None):
     AI_KINDS = {"ollama": "Your own AI server (Ollama)", "claude": "Claude (Anthropic cloud)"}
 
     def ai_rows():
-        return list(sql("SELECT * FROM ai_service ORDER BY priority, created"))
+        contexts = {r["service"]: r["tokens"] for r in sql("SELECT service, tokens FROM ai_service_context")}
+        return [dict(row, context=contexts.get(row["id"])) for row in sql("SELECT * FROM ai_service ORDER BY priority, created")]
 
     def service_secret(row):
         return cipher.decrypt(row["secret"].encode()).decode() if row["secret"] else None
@@ -6191,7 +6542,8 @@ def create_app(config=None):
         secret = service_secret(row)
         if row["kind"] == "claude":
             return lambda payload, mime: receipt_ocr.ocr_claude(payload, mime, api_key=secret, model=row["model"])
-        return lambda payload, mime: receipt_ocr.ocr_ollama(payload, mime, row["url"], row["model"], token=secret)
+        return lambda payload, mime: receipt_ocr.ocr_ollama(payload, mime, row["url"], row["model"], token=secret,
+                                                            context=row.get("context"))
 
     def ai_engines():
         """Receipt engines in priority order: the admin's AI services, else environment settings."""
@@ -6226,6 +6578,22 @@ def create_app(config=None):
             raise ValueError("Paste the Anthropic API key for this service.")
         secret = cipher.encrypt(key.encode()).decode() if key else (existing["secret"] if existing else None)
         return kind, name, url, model, secret
+
+    def context_field(form):
+        """The context window from the form, in tokens, or None for Ollama's default."""
+        raw = re.sub(r"[\s,]", "", form.get("context", "")).lower()
+        if not raw:
+            return None
+        match = re.fullmatch(r"(\d+)(k?)", raw)
+        tokens = int(match.group(1)) * (1024 if match.group(2) else 1) if match else 0
+        if not 512 <= tokens <= 2_097_152:
+            raise ValueError("Enter the context window in tokens, such as 8192 or 32k, or leave it blank for Ollama's default.")
+        return tokens
+
+    def save_context(service_id, tokens):
+        sql("DELETE FROM ai_service_context WHERE service=?", (service_id,))
+        if tokens:
+            sql("INSERT INTO ai_service_context VALUES (?, ?)", (service_id, tokens))
 
     def run_test(row):
         secret = service_secret(row)
@@ -6292,16 +6660,37 @@ def create_app(config=None):
     def admin_ai_add():
         def save():
             kind, name, url, model, secret = service_fields(request.form)
+            context = context_field(request.form) if kind == "ollama" else None
             priority = (sql("SELECT COALESCE(MAX(priority),0) AS p FROM ai_service").fetchone()["p"] or 0) + 1
             service_id = uuid4().hex
             sql("""INSERT INTO ai_service (id, kind, name, url, model, secret, priority, created)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
                 (service_id, kind, name, url, model, secret, priority, datetime.now(timezone.utc).isoformat()))
-            audit("Admin added AI service", f"{name} · {AI_KINDS[kind]}")
+            save_context(service_id, context)
+            audit("Admin added AI service", f"{name} · {AI_KINDS[kind]}" + (f" · context {context}" if context else ""))
             ok, status = run_test(sql("SELECT * FROM ai_service WHERE id=?", (service_id,)).fetchone())
             flash(f"{name} added. {status}", "success" if ok else "error")
 
         return mutation(save, "admin_ai")
+
+    @app.post("/admin/ai/models")
+    def admin_ai_models():
+        """The models on an Ollama server, for the model picker. Uses the address and token typed in the
+        form, or the saved ones for an existing service. With ``model``, also its largest context window."""
+        form = request.form
+        row = sql("SELECT * FROM ai_service WHERE id=? AND kind='ollama'", (form.get("service", ""),)).fetchone()
+        try:
+            url = clean_url(form.get("url") or (row["url"] if row else ""))
+        except ValueError as exc:
+            return jsonify(error=str(exc)), 400
+        token = form.get("key", "").strip() or (service_secret(row) if row else None)
+        try:
+            models = receipt_ocr.ollama_models(url, token)
+            model = form.get("model", "").strip()
+            limit = receipt_ocr.ollama_context_limit(url, model, token) if model else None
+        except RuntimeError as exc:
+            return jsonify(error=str(exc)[:300]), 502
+        return jsonify(models=models, limit=limit)
 
     def get_service(service_id):
         row = sql("SELECT * FROM ai_service WHERE id=?", (service_id,)).fetchone()
@@ -6316,8 +6705,10 @@ def create_app(config=None):
         def save():
             if action == "edit":
                 kind, name, url, model, secret = service_fields(request.form, row)
+                context = context_field(request.form) if kind == "ollama" else None
                 sql("UPDATE ai_service SET name=?, url=?, model=?, secret=? WHERE id=?", (name, url, model, secret, row["id"]))
-                audit("Admin updated AI service", name)
+                save_context(row["id"], context)
+                audit("Admin updated AI service", name + (f" · context {context}" if context else ""))
                 ok, status = run_test(get_service(row["id"]))
                 flash(f"{name} saved. {status}", "success" if ok else "error")
             elif action == "test":
@@ -6335,6 +6726,7 @@ def create_app(config=None):
                     for position, r in enumerate(rows, start=1):
                         sql("UPDATE ai_service SET priority=? WHERE id=?", (position, r["id"]))
             elif action == "delete":
+                sql("DELETE FROM ai_service_context WHERE service=?", (row["id"],))
                 sql("DELETE FROM ai_service WHERE id=?", (row["id"],))
                 audit("Admin removed AI service", row["name"])
                 flash(f"{row['name']} removed.", "success")
@@ -6685,7 +7077,7 @@ def create_app(config=None):
         hosts = [h.strip() for h in os.environ.get("PUBLIC_HOST", "").split(",") if h.strip()]
         return f"https://{hosts[0]}{path}" if hosts else path
 
-    def send_mail(to, subject, body, html=None, attachments=()):
+    def send_mail(to, subject, body, html=None, attachments=(), **sender):
         """Send through the configured server. Raises mailer.MailError; records the outcome for Admin → Email."""
         config = mail_config()
         if not config or not config["enabled"]:
@@ -6693,13 +7085,14 @@ def create_app(config=None):
         password = cipher.decrypt(config["secret"].encode()).decode() if config["secret"] else ""
         now = datetime.now(timezone.utc).isoformat()
         try:
-            mailer.send(config, password, to, subject, body, html=html, attachments=attachments)
+            refused = mailer.send(config, password, to, subject, body, html=html, attachments=attachments, **sender)
         except mailer.MailError as exc:
             sql("UPDATE mail_settings SET last_status=?, last_checked=? WHERE id=1", ("✗ " + str(exc)[:300], now))
             db().commit()
             raise
         sql("UPDATE mail_settings SET last_status=?, last_checked=? WHERE id=1", ("✓ Sent", now))
         db().commit()
+        return refused
 
     def reminder_lines():
         """What needs attention now, as dicts (key, kind, title, detail, text). The key makes each reminder go out once."""
@@ -6744,6 +7137,11 @@ def create_app(config=None):
             if claim["urgent"]:
                 add(f"fsa:{claim['id']}:{today.isocalendar()[1]}", "fsa", claim["name"],
                     f"{claim['count']} claim(s) for {money(claim['total'])} to submit, {claim['days_left']} days left")
+        for item in items["closings"]:
+            add(f"closing:{item['account']}:{item['closing']}", "closing", item["name"],
+                f"Closing was set for {nice(item['closing'])}. Record the value and mortgage")
+        for item in items["business"]:
+            add(f"business:{item['key']}", "business", item["title"], item["detail"])
         cards, _, _ = card_rows()
         for card in cards:
             if card["used_pct"] is not None and card["used_pct"] >= 90:
@@ -7100,6 +7498,17 @@ def create_app(config=None):
                     passkey_host=app.config["PASSKEY_HOST"],
                     needs_code=time.time() - session.get("verified_at", 0) >= PASSKEY_FRESH, mail_pref=sql(
             "SELECT * FROM mail_preference WHERE user_id=?", (g.user["id"],)).fetchone(), mail_ready=bool(mail_config()))
+
+    home = papers.register(app, SimpleNamespace(
+        sql=sql, show=show, mutation=mutation, audit=audit, balance=balance, money=money, get_account=get_account,
+        get_asset=get_asset, set_value=set_value, set_debt_terms=set_debt_terms, percent_bp=percent_bp,
+        text_service=text_service, rate_limit=rate_limit))
+
+    # ------------------------------------------------------------------ business
+    biz = business_pages.register(app, SimpleNamespace(
+        sql=sql, db=db, show=show, mutation=mutation, audit=audit, cipher=cipher, owner_value=owner_value,
+        owner_labels=owner_labels, send_mail=send_mail, mail_config=mail_config, tax_summary=tax_summary,
+        tax_years=tax_years, apply_zone=apply_zone))
 
     @app.context_processor
     def constants():

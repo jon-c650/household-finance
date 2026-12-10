@@ -24,7 +24,7 @@ from household.statements import read_statement
 from household.finance import (retirement_projection, merchant_key, add_months, goal_speedup, allocate, budget_status, detect_recurring, flow_ratio, goal_progress,
                                guess_category, parse_ofx, savings_plan,
                                parse_receipt_text, preset_range, forecast, forecast_settled, home_office,
-                               tax_deductible)
+                               tax_deductible, cancel_check, sub_upcoming, trim_progress)
 
 from test_mvp import HouseholdCase
 
@@ -995,6 +995,99 @@ class PlanningTest(PlanningBase):
         self.assertNotIn(b"Bills due this week", self.get(self.alex, "/inbox").data)
         self.assertIn(b"Bill paid", self.get(self.alex, "/activity").data)
 
+class SubscriptionTest(PlanningBase):
+    def test_cancel_check(self):
+        charges = [("2026-01-05", 1549), ("2026-02-05", 1549), ("2026-03-05", 1549)]
+        self.assertEqual(cancel_check("2026-03-10", "Monthly", charges, date(2026, 3, 20))["state"], "watching")
+        self.assertEqual(cancel_check("2026-03-10", "Monthly", charges, date(2026, 4, 20)),
+                         dict(state="confirmed", date="2026-04-05"))
+        charged = cancel_check("2026-03-01", "Monthly", charges, date(2026, 3, 20))
+        self.assertEqual((charged["state"], charged["date"], charged["amount"]), ("charged", "2026-03-05", 1549))
+        self.assertEqual(cancel_check("2026-03-10", "Monthly", [], date(2026, 4, 20))["state"], "unknown")
+        self.assertEqual(sub_upcoming("2025-01-31", "Yearly", date(2026, 12, 8)), date(2027, 1, 31))
+        self.assertEqual(sub_upcoming("2026-10-31", "Monthly", date(2026, 12, 8)), date(2026, 12, 31))
+
+    def test_add_from_charges_cancel_and_confirm(self):
+        self.importing([(D(30 * n + 2), "SPOTIFY USA", "-11.99") for n in range(3, -1, -1)])
+        page = self.get(self.alex, "/recurring").data
+        self.assertIn(b"Add as subscription", page)
+        self.post(self.alex, "/subscriptions", key="spotify usa", next="recurring")
+        self.assertIn(b"Subscription</a>", self.get(self.alex, "/recurring").data)
+        page = self.get(self.alex, "/subscriptions").data.decode()
+        self.assertIn("Spotify Usa", page)
+        self.assertIn("$11.99", page)
+        self.assertIn("$143.88", page)  # a year
+        # Adding it twice is refused.
+        self.post(self.alex, "/subscriptions", key="spotify usa")
+        self.assertIn("already on your subscriptions list", self.get(self.alex, "/subscriptions").data.decode())
+        sub_id = re.search(r'/subscriptions/([a-f0-9]{32})/status', page).group(1)
+        self.post(self.alex, f"/subscriptions/{sub_id}/status", status="cancelled", cancelled_on=D(1))
+        page = self.get(self.alex, "/subscriptions").data.decode()
+        self.assertIn("Cut by cancelling", page)
+        self.assertIn("Watching for charges until", page)
+        # A charge after the cancel date is flagged in the inbox.
+        self.importing([(D(0), "SPOTIFY USA", "-11.99")])
+        inbox = self.get(self.alex, "/inbox").data.decode()
+        self.assertIn("Subscriptions coming up", inbox)
+        self.assertIn("after you cancelled", inbox)
+        self.assertNotIn("Cut by cancelling", self.get(self.alex, "/subscriptions").data.decode())
+        self.assertIn(b"Subscription cancelled", self.get(self.alex, "/activity").data)
+
+    def test_confirmed_after_the_next_charge_never_comes(self):
+        self.importing([(D(30 * n + 50), "HULU 877", "-17.99") for n in range(3, -1, -1)])
+        self.post(self.alex, "/subscriptions", key="hulu")
+        page = self.get(self.alex, "/subscriptions").data.decode()
+        sub_id = re.search(r'/subscriptions/([a-f0-9]{32})/status', page).group(1)
+        self.post(self.alex, f"/subscriptions/{sub_id}/status", status="cancelled", cancelled_on=D(45))
+        page = self.get(self.alex, "/subscriptions").data.decode()
+        self.assertIn("Confirmed: no charge since", page)
+        self.assertIn("$215.88", page)  # saved a year
+
+    def test_manual_trial_and_renewal_reminders(self):
+        self.post(self.alex, "/subscriptions", name="Paramount Plus", amount="7.99", cadence="Monthly", owner="1",
+                  status="review", trial_ends=(TODAY + timedelta(days=3)).isoformat(), cancel_url="https://example.com/cancel")
+        self.post(self.alex, "/subscriptions", name="Costco", amount="65", cadence="Yearly", owner="0",
+                  status="keep", renews=(TODAY + timedelta(days=10)).isoformat())
+        self.post(self.alex, "/subscriptions", name="Bad link", amount="1", cadence="Monthly", owner="0",
+                  cancel_url="javascript:alert(1)")
+        page = self.get(self.alex, "/subscriptions").data.decode()
+        self.assertIn("must start with https://", page)
+        self.assertNotIn("Bad link</strong>", page)
+        self.assertIn("Thinking about it", page)
+        self.assertIn('href="https://example.com/cancel"', page)
+        inbox = self.get(self.alex, "/inbox").data.decode()
+        self.assertIn("Free trial ends", inbox)
+        self.assertIn("Renews", inbox)
+        key = re.search(r'name="key" value="([a-f0-9]{32}:renewal:[0-9-]+)"', inbox).group(1)
+        self.post(self.alex, "/inbox/dismiss", kind="subscription", key=key)
+        inbox = self.get(self.alex, "/inbox").data.decode()
+        self.assertNotIn("Renews", inbox)
+        self.assertIn("Free trial ends", inbox)
+        # Editing keeps it and records a review.
+        sub_id = re.search(r'/subscriptions/([a-f0-9]{32})"', page).group(1)
+        self.post(self.alex, f"/subscriptions/{sub_id}", name="Paramount+", amount="8.99", cadence="Monthly", owner="1",
+                  status="cancel")
+        page = self.get(self.alex, "/subscriptions").data.decode()
+        self.assertIn("Paramount+", page)
+        self.assertIn("Plan to cancel", page)
+        self.post(self.alex, f"/subscriptions/{sub_id}/delete")
+        self.assertNotIn("Paramount+</strong>", self.get(self.alex, "/subscriptions").data.decode())
+
+    def test_review_nudge_after_six_months(self):
+        self.post(self.alex, "/subscriptions", name="Gym app", amount="9.99", cadence="Monthly", owner="0")
+        self.assertNotIn("quick look", self.get(self.alex, "/inbox").data.decode())
+        if self.app.config.get("DATABASE_URL"):
+            import psycopg
+            with psycopg.connect(self.app.config["DATABASE_URL"]) as conn:
+                conn.execute("UPDATE subscription SET reviewed=%s", (D(200),))
+        else:
+            with sqlite3.connect(self.app.config["SQLITE_PATH"]) as conn:
+                conn.execute("UPDATE subscription SET reviewed=?", (D(200),))
+        self.assertIn("quick look at your subscriptions", self.get(self.alex, "/inbox").data.decode())
+        self.post(self.alex, "/subscriptions/reviewed", next="inbox")
+        self.assertNotIn("quick look", self.get(self.alex, "/inbox").data.decode())
+
+
 class ExpenseReportTest(PlanningBase):
     def test_category_drilldown_shows_all_time(self):
         self.importing([(months_ago(6, 4), "HILTON CHICAGO", "-410.00"), (D(1), "MARRIOTT DENVER", "-220.00"),
@@ -1173,6 +1266,57 @@ class SavingsPageTest(PlanningBase):
         self.assertEqual(len(self.app_rows("SELECT * FROM plan_trim")), 2)
         self.post(self.alex, "/savings/plan/trims", months="3", clear="1")
         self.assertEqual(self.app_rows("SELECT * FROM plan_trim"), [])
+
+
+class CutBackProgressTest(PlanningBase):
+    def write(self, query, params=()):
+        if self.app.config.get("DATABASE_URL"):
+            import psycopg
+            with psycopg.connect(self.app.config["DATABASE_URL"]) as conn:
+                conn.execute(query.replace("?", "%s"), params)
+        else:
+            with sqlite3.connect(self.app.config["SQLITE_PATH"]) as conn:
+                conn.execute(query, params)
+
+    def test_progress_states(self):
+        self.assertEqual(trim_progress(50, 300, 150, 0, 0, 3)["status"], "early")
+        met = trim_progress(100, 300, 150, 0, 0, 30)
+        self.assertEqual((met["status"], met["kept"], met["percent"]), ("met", 200, 100))
+        part = trim_progress(200, 300, 150, 0, 0, 30)
+        self.assertEqual((part["status"], part["kept"], part["percent"]), ("partway", 100, 67))
+        self.assertEqual(trim_progress(320, 300, 150, 0, 0, 30)["status"], "not_yet")
+        self.assertEqual(trim_progress(0, 300, 0, 0, 0, 30)["percent"], 100)  # stopped completely
+
+    def test_chosen_cut_back_shows_how_it_is_going(self):
+        self.importing([(months_ago(n, 9), "DD *DOORDASH CHIPO", "-300.00") for n in (3, 2, 1)])
+        self.post(self.alex, "/savings/plan/trims", months="3", trim="Dining:50")
+        starts = self.app_rows("SELECT * FROM plan_trim_start")
+        # The card is joint, so each person's own share of it is half.
+        self.assertEqual(sorted((r["who"], r["category"], r["started"], r["baseline"]) for r in starts),
+                         [(1, "Dining", TODAY.isoformat(), 15000), (2, "Dining", TODAY.isoformat(), 15000)])
+        plan = self.get(self.alex, "/savings/plan?months=3").data.decode()
+        self.assertIn("Just started", plan)
+        # 30 days in, with $100 spent instead of about $295.66 at the old pace: on track, and the kept amount leads.
+        self.write("UPDATE plan_trim_start SET started=?", (D(29),))
+        self.importing([(D(10), "DD *DOORDASH CHIPO", "-100.00")])
+        plan = self.get(self.alex, "/savings/plan?months=3").data.decode()
+        self.assertIn("On track", plan)
+        self.assertIn("$195.66 kept", plan)
+        self.assertIn("Your cut-backs have kept about <strong>$195.66</strong>", plan)
+        # Changing how much to cut keeps the start date; choosing no change ends the tracking.
+        self.post(self.alex, "/savings/plan/trims", months="3", trim="Dining:100")
+        self.assertEqual({r["started"] for r in self.app_rows("SELECT started FROM plan_trim_start")}, {D(29)})
+        self.assertIn("Partway there", self.get(self.alex, "/savings/plan?months=3").data.decode())
+        self.post(self.alex, "/savings/plan/trims", months="3", trim="Dining:0")
+        self.assertEqual(self.app_rows("SELECT * FROM plan_trim_start"), [])
+
+    def test_cut_backs_chosen_earlier_start_tracking(self):
+        self.importing([(months_ago(n, 9), "DD *DOORDASH CHIPO", "-300.00") for n in (3, 2, 1)])
+        self.write("INSERT INTO plan_trim VALUES (?, ?, ?, ?)", (0, "Dining", 50, D(20) + "T12:00:00+00:00"))
+        self.write("INSERT INTO plan_trim VALUES (?, ?, ?, ?)", (1, "Dining", 50, D(20) + "T12:00:00+00:00"))
+        plan = self.get(self.alex, "/savings/plan?months=3&who=1").data.decode()
+        self.assertIn("since " + D(20), plan)
+        self.assertTrue(self.app_rows("SELECT * FROM plan_trim_start WHERE who=1"))
 
 
 class SavingsChartTest(PlanningBase):
@@ -1447,6 +1591,31 @@ class AssetTest(AdminBase):
             text = websearch.gather("http://searx.lan", ["q"])[0]["text"]
         self.assertEqual(websearch.money_mentions(text), [1615000, 3810000])  # figures in a blocked site's title count
         self.assertIn("$100,000", gathered[0]["text"])
+        # A second search is sent only when the first didn't find enough, and an empty answer says so.
+        hits = [dict(title=f"Home {n}", url=f"https://example.com/{n}", snippet="Worth $400,000") for n in range(8)]
+        for found, searches in ((hits, 1), (hits[:2], 2)):
+            with mock.patch("household.websearch.search", return_value=found) as searched, \
+                    mock.patch("household.websearch.fetch_text", return_value=""):
+                self.assertEqual(len(websearch.gather("http://searx.lan", ["a", "b"])), min(len(found), 6))
+                self.assertEqual(searched.call_count, searches)
+        with mock.patch("household.websearch.search", return_value=[]):
+            with self.assertRaisesRegex(websearch.SearchError, "with no results"):
+                websearch.gather("http://searx.lan", ["a", "b"])
+        # For a home, pages that aren't about its address are ignored.
+        self.assertEqual(websearch.address_words("12 N. Oak St, Springfield, IL 62701"), ("12", "oak"))
+        self.assertEqual(websearch.address_words("Cabin by the lake"), ())
+        self.assertEqual(websearch.zillow_link("12 N. Oak St. #4, Springfield, IL 62701"),
+                         "https://www.zillow.com/homes/12-N-Oak-St-4,-Springfield,-IL-62701_rb/")
+        self.assertIsNone(websearch.zillow_link("Cabin by the lake"))
+        stray = dict(title="12 - Wikipedia", url="https://example.org/12", snippet="The number 12, $5")
+        home = dict(title="Home for sale", url="https://example.com/12-N-Oak-St-Springfield", snippet="Worth $400,000")
+        with mock.patch.object(websearch, "fetch_text", return_value=""):
+            with mock.patch.object(websearch, "search", return_value=[stray, home]):
+                self.assertEqual([s["url"] for s in websearch.gather("http://searx.lan", ["a"], must_mention=("12", "oak"))],
+                                 [home["url"]])
+            with mock.patch.object(websearch, "search", return_value=[stray]):
+                with self.assertRaisesRegex(websearch.SearchError, "none about this address"):
+                    websearch.gather("http://searx.lan", ["a", "b"], must_mention=("12", "oak"))
         self.assertEqual(websearch.fetch_text("http://example.com/"), "")  # HTTPS only
         self.assertEqual(websearch.fetch_text("https://192.168.1.20/"), "")  # never the home network
         self.assertEqual(websearch.fetch_text("https://localhost/"), "")
@@ -1676,7 +1845,7 @@ class AIServicesTest(AdminBase):
         with mock.patch.object(receipt_ocr, "test_ollama", return_value="Connected · qwen2.5vl:7b is installed"), \
                 mock.patch.object(receipt_ocr, "test_claude", return_value="Connected · Claude"):
             self.post(self.alex, "/admin/ai", kind="ollama", name="Home AI server", url="http://10.0.0.9:11434/",
-                      model="qwen2.5vl:7b", key="")
+                      model="qwen2.5vl:7b", key="", context="32k")
             self.post(self.alex, "/admin/ai", kind="claude", name="Claude", model="claude-opus-5-5", key="")
             self.post(self.alex, "/admin/ai", kind="claude", name="Claude", model="claude-opus-5-5",
                       key="sk-ant-test-1234567890abcd")
@@ -1688,8 +1857,8 @@ class AIServicesTest(AdminBase):
         # Upload uses the first service; when it fails the next one is tried.
         seen = []
 
-        def fake_ollama(payload, mime, url, model, token=None):
-            seen.append(("ollama", url, model))
+        def fake_ollama(payload, mime, url, model, token=None, context=None):
+            seen.append(("ollama", url, model, context))
             raise RuntimeError("down")
 
         def fake_claude(payload, mime, api_key=None, model=None):
@@ -1701,7 +1870,8 @@ class AIServicesTest(AdminBase):
                 mock.patch.object(receipt_ocr, "ocr_claude", side_effect=fake_claude), \
                 mock.patch.object(receipt_ocr, "tesseract_enabled", return_value=False):
             response = self.post(self.alex, "/receipts", owner="1", file=(io.BytesIO(jpeg()), "a.jpg"))
-        self.assertEqual(seen[0], ("ollama", "http://10.0.0.9:11434", "qwen2.5vl:7b"))
+        self.assertEqual(seen[0], ("ollama", "http://10.0.0.9:11434", "qwen2.5vl:7b", 32768))
+        self.assertIn(b"context 32,768", self.get(self.alex, "/admin/ai").data)
         self.assertEqual(seen[1], ("claude", "sk-ant-test-1234567890abcd", "claude-opus-5-5"))
         self.assertIn(b"Claude", self.get(self.alex, response.location).data)
         self.assertIn(b"Receipts are read by Home AI server", self.get(self.alex, "/receipts").data)
@@ -1714,6 +1884,57 @@ class AIServicesTest(AdminBase):
         self.assertLess(page.index("Claude (Anthropic cloud) \u00b7"), page.index("Your own AI server (Ollama) \u00b7"))
         self.assertIn("Paused", page)
 
+    def test_ollama_context_window(self):
+        self.enroll(self.alex, "alex")
+        self.unlock_admin(self.alex, "alex")
+        with mock.patch.object(receipt_ocr, "test_ollama", return_value="Connected"):
+            self.post(self.alex, "/admin/ai", kind="ollama", name="Home AI server", url="http://10.0.0.9:11434",
+                      model="gemma3:12b", key="", context="8,192")
+            service_id = re.findall(r"/admin/ai/([a-f0-9]+)/test", self.get(self.alex, "/admin/ai").data.decode())[0]
+            page = self.get(self.alex, "/admin/ai").data.decode()
+            self.assertIn('name="context" inputmode="numeric" list="context-sizes" value="8192"', page)
+            # Text questions send the same window, so Ollama keeps the model loaded.
+            captured = {}
+
+            def fake_request(url, path, body=None, token=None, timeout=150):
+                captured.update(body=body)
+                return {"message": {"content": json.dumps({"summary": "ok"})}}
+
+            with mock.patch.object(receipt_ocr, "_ollama_request", side_effect=fake_request):
+                ai_helpers.call_json(dict(kind="ollama", url="http://x", model="m", context=8192), "hi",
+                                     ai_helpers.SUMMARY_SCHEMA)
+            self.assertEqual(captured["body"]["options"]["num_ctx"], 8192)
+            # Nonsense is refused and the saved value kept; blank goes back to Ollama's default.
+            self.post(self.alex, f"/admin/ai/{service_id}/edit", name="Home AI server", url="http://10.0.0.9:11434",
+                      model="gemma3:12b", key="", context="lots")
+            self.assertIn("context 8,192", self.get(self.alex, "/admin/ai").data.decode())
+            self.post(self.alex, f"/admin/ai/{service_id}/edit", name="Home AI server", url="http://10.0.0.9:11434",
+                      model="gemma3:12b", key="", context="")
+            self.assertNotIn("context 8,192", self.get(self.alex, "/admin/ai").data.decode())
+            with mock.patch.object(receipt_ocr, "_ollama_request", side_effect=fake_request):
+                ai_helpers.call_json(dict(kind="ollama", url="http://x", model="m"), "hi", ai_helpers.SUMMARY_SCHEMA)
+            self.assertNotIn("num_ctx", captured["body"]["options"])
+
+    def test_ollama_model_list(self):
+        self.enroll(self.alex, "alex")
+        self.unlock_admin(self.alex, "alex")
+
+        def fake_request(url, path, body=None, token=None, timeout=150):
+            if path == "/api/tags":
+                return {"models": [{"name": "qwen4:35b-a3b", "details": {"parameter_size": "35B"}},
+                                   {"name": "gemma3:12b", "details": {}}, {"name": "bad name;rm"}]}
+            return {"model_info": {"general.architecture": "qwen", "qwen.context_length": 262144}}
+
+        with mock.patch.object(receipt_ocr, "_ollama_request", side_effect=fake_request):
+            answer = self.post(self.alex, "/admin/ai/models", url="http://10.0.0.9:11434", model="qwen4:35b-a3b").get_json()
+        self.assertEqual(answer["models"], [dict(name="gemma3:12b", size=""), dict(name="qwen4:35b-a3b", size="35B")])
+        self.assertEqual(answer["limit"], 262144)
+        response = self.post(self.alex, "/admin/ai/models", url="not a url")
+        self.assertEqual(response.status_code, 400)
+        with mock.patch.object(receipt_ocr, "_ollama_request", side_effect=RuntimeError("Could not reach it")):
+            response = self.post(self.alex, "/admin/ai/models", url="http://10.0.0.9:11434")
+        self.assertEqual((response.status_code, response.get_json()["error"]), (502, "Could not reach it"))
+
     def test_ollama_engine_request(self):
         captured = {}
 
@@ -1724,12 +1945,13 @@ class AIServicesTest(AdminBase):
                 "category": "Gas & fuel", "payment": "", "items": [], "text": "SHELL"})}}
 
         with mock.patch.object(receipt_ocr, "_ollama_request", side_effect=fake_request):
-            fields = receipt_ocr.ocr_ollama(jpeg(), "image/jpeg", "http://10.0.0.9:11434", "qwen2.5vl:7b")
+            fields = receipt_ocr.ocr_ollama(jpeg(), "image/jpeg", "http://10.0.0.9:11434", "qwen2.5vl:7b", context=16384)
         self.assertEqual((fields["merchant"], fields["total"], fields["tax"], fields["category"]),
                          ("Shell", 5240, None, "Gas & fuel"))
         self.assertEqual(captured["path"], "/api/chat")
         self.assertEqual(captured["body"]["format"]["type"], "object")
         self.assertEqual(captured["body"]["options"]["num_predict"], 3000)
+        self.assertEqual(captured["body"]["options"]["num_ctx"], 16384)
         self.assertIs(captured["body"]["think"], False)
         self.assertEqual(len(captured["body"]["messages"][0]["images"]), 1)
         with mock.patch.object(receipt_ocr, "_ollama_request", return_value={"models": [{"name": "llava:latest"}]}):
@@ -2499,6 +2721,26 @@ if __name__ == "__main__":
 class PayoffMathTest(unittest.TestCase):
     START = date(2026, 12, 1)
 
+    def test_overlapping_promos_count_once(self):
+        from household import payoff
+        whole = dict(id="w", balance=100000, ends="2028-08-15", deferred=False, whole=True)
+        inside = dict(id="i", balance=40000, ends="2028-08-15", deferred=False, whole=False)
+        self.assertEqual([p["id"] for p in payoff.distinct_promos([whole, inside], 100000)], ["w"])
+        for apart in (dict(inside, deferred=True), dict(inside, ends="2029-01-01")):
+            found = payoff.distinct_promos([whole, apart], 100000)
+            self.assertEqual({p["id"]: p["balance"] for p in found}, dict(i=40000, w=60000))
+        self.assertEqual(payoff.distinct_promos([inside], 100000), [inside])
+
+    def test_when_plans_start_to_differ(self):
+        from household import payoff
+        debts = [dict(id="a", name="Small", kind="Credit card", balance=10000, apr_bp=1000, minimum=5000, promos=[]),
+                 dict(id="b", name="Middle", kind="Credit card", balance=200000, apr_bp=1500, minimum=5000, promos=[]),
+                 dict(id="c", name="Large", kind="Credit card", balance=400000, apr_bp=2500, minimum=12000, promos=[])]
+        apart = payoff.first_difference(payoff.compare(debts, 0, self.START))
+        self.assertEqual(apart, 2)  # minimums only, until the small one is gone
+        self.assertEqual(payoff.first_difference(payoff.compare(debts, 10000, self.START)), 0)
+        self.assertIsNone(payoff.first_difference(payoff.compare(debts[:1], 0, self.START)))
+
     def debts(self):
         from household import payoff  # noqa: F401
         return [dict(id="a", name="Store card", kind="Credit card", balance=300000, apr_bp=2999, minimum=9000,
@@ -2732,6 +2974,17 @@ class DebtPageTest(AdminBase):
         self.assertIn("Sofa", html)
         self.assertIn("This month on your plan", html)
         self.assertNotIn("No interest rate yet", html)
+        self.assertIn("Use Snowball", html)
+        self.assertNotIn("Use Promo-first", html)
+        self.post(self.alex, "/debt/choose", strategy="snowball")  # only the plan changes
+        after = self.app_rows("SELECT * FROM debt_plan")[0]
+        self.assertEqual({k: v for k, v in after.items() if k != "updated"},
+                         dict({k: v for k, v in plan.items() if k != "updated"}, strategy="snowball"))
+        html = self.get(self.alex, "/debt").data.decode()
+        self.assertIn("Snowball is now your plan. Debt-free by", html)
+        self.assertIn("Use Promo-first", html)
+        self.post(self.alex, "/debt/choose", strategy="nonsense")
+        self.assertEqual(self.app_rows("SELECT strategy FROM debt_plan"), [{"strategy": "snowball"}])
         promo_id = self.app_rows("SELECT id FROM debt_promo")[0]["id"]
         self.post(self.alex, f"/debt/promo/{promo_id}/remove")
         self.assertEqual(self.app_rows("SELECT * FROM debt_promo"), [])

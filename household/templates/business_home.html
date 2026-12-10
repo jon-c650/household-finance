@@ -1,0 +1,75 @@
+{% extends "base.html" %}
+{% from "forms.html" import csrf %}
+{% from "icons.html" import icon %}
+{% from "business_parts.html" import head, test_note, invoice_row with context %}
+{% block title %}{{ b.name }}{% endblock %}
+{% macro hidden() %}{{ csrf() }}<input type="hidden" name="business" value="{{ b.id }}"><input type="hidden" name="year" value="{{ year }}">{% endmacro %}
+{% block content %}
+{% call head(b, businesses, 'business_home', 'Business') %}
+  {% if years|length > 1 %}<nav class="segmented" aria-label="Year">{% for y in years %}<a href="{{ url_for('business_home', b=b.id, year=y) }}" {% if y == year %}aria-current="true"{% endif %}>{{ y }}</a>{% endfor %}</nav>{% endif %}
+  {% if has_client %}<a class="button-link" href="{{ url_for('new_invoice_page', b=b.id) }}">{{ icon('plus') }} New invoice</a>{% endif %}
+{% endcall %}
+{{ test_note(b) }}
+{% if b.stripe_status %}<p class="notice error">{{ icon('alert') }}<span>{{ b.stripe_status }}</span></p>{% endif %}
+<div class="metrics four">
+  <section class="tile featured"><h2>Earned in {{ year }}</h2><p class="figure">{{ income|money }}</p><small>Money received, before fees</small></section>
+  <section class="tile"><h2>Costs</h2><p class="figure">{{ spent|money }}</p><small>{% if fees %}Includes {{ fees|money }} in payment fees{% else %}Purchases marked Business under Taxes{% endif %}</small></section>
+  <section class="tile"><h2><a href="{{ url_for('business_profit', b=b.id, year=year) }}">Left after costs</a></h2><p class="figure">{{ (income - spent)|money }}</p><small>Before taxes, mileage and home office</small></section>
+  <section class="tile"><h2>Waiting to be paid</h2><p class="figure">{{ owed|money }}</p><small>{{ waiting|length }} invoice{{ 's' if waiting|length != 1 }}</small></section>
+</div>
+
+{% if not has_client or not designed or not mail_ready or not b.stripe_mode %}
+<section class="panel">
+  <h2>Finish setting up</h2>
+  {% if not has_client %}<div class="list-row"><div><strong>Add a client</strong><small>Who you invoice, and any retainer they pay</small></div><a class="button-link" href="{{ url_for('business_clients', b=b.id) }}">Add client</a></div>{% endif %}
+  {% if not designed %}<div class="list-row"><div><strong>Add your logo</strong><small>Choose the logo, color and layout of your invoices</small></div><a class="button-link" href="{{ url_for('business_design', b=b.id) }}">Add logo</a></div>{% endif %}
+  {% if not mail_ready %}<div class="list-row"><div><strong>Set up email</strong><small>Invoices go out through your mail server, under Admin → Email</small></div>{% if g.user.role == 'admin' %}<a class="button-link" href="{{ url_for('admin_email') }}">Set up</a>{% endif %}</div>{% endif %}
+  {% if not b.stripe_mode %}<div class="list-row"><div><strong>Take payments online</strong><small>Connect Stripe to put a Pay button on invoices. Without it, clients pay you the way your payment note says</small></div>{% if g.user.role == 'admin' %}<a class="button-link" href="{{ url_for('admin_business_payments', b=b.id) }}">Connect</a>{% endif %}</div>{% endif %}
+</section>
+{% endif %}
+
+<section class="panel">
+  <h2>Keeping up</h2>
+  <div class="list-row"><div><strong>Tax set-aside</strong><small>{% if glance.tax.rate is none %}Choose a percent to put aside from each payment{% elif glance.tax.left %}{{ glance.tax.left|money }} more to put aside for {{ today[:4] }}{% else %}All caught up for {{ today[:4] }}{% endif %}{% if glance.tax.rate and glance.tax_next %} · next payment date {{ glance.tax_next.due }}{% endif %}</small></div><a class="button-link" href="{{ url_for('business_tax', b=b.id) }}">{{ 'Set up' if glance.tax.rate is none else 'Open' }}</a></div>
+  <div class="list-row"><div><strong>To bill</strong><small>{% if glance.extras %}{{ glance.extras_total|money }} waiting for the next invoice{% else %}Log extra hours and purchases, and they go on the next invoice{% endif %}</small></div><a class="button-link" href="{{ url_for('business_extras', b=b.id) }}">{{ 'Open' if glance.extras else 'Add' }}</a></div>
+  <div class="list-row"><div><strong>Renewals</strong><small>{% if glance.renewals %}{{ glance.renewals|length }} in the next 60 days, first {{ glance.renewals[0].name }} on {{ glance.renewals[0].expires }}{% else %}None in the next 60 days{% endif %}</small></div><a class="button-link" href="{{ url_for('business_renewals', b=b.id) }}">Open</a></div>
+</section>
+
+<section class="panel">
+  <div class="section-head"><h2>Invoices</h2><span class="inline">{% if b.stripe_mode %}<form method="post" action="{{ url_for('business_check') }}">{{ hidden() }}<button class="quiet">Check for payments</button></form>{% endif %}<a href="{{ url_for('business_invoices', b=b.id) }}">See all →</a></span></div>
+  {% for i in recent %}{{ invoice_row(i) }}{% else %}<p class="muted empty">No invoices yet.</p>{% endfor %}
+</section>
+
+{% if schedules %}
+<section class="panel">
+  <div class="section-head"><h2>Retainers</h2><a href="{{ url_for('business_clients', b=b.id) }}#retainers">Manage →</a></div>
+  {% for s in schedules if s.active and s.client_active %}<div class="list-row"><div><strong>{{ s.client_name }}</strong><small>{{ s.description }} · {{ s.cadence }} · next {{ s.next_date }}{{ ', sent automatically' if s.auto else ', as a draft to check' }}</small></div><strong class="amount">{{ s.amount|money }}</strong></div>
+  {% else %}<p class="muted empty">None running.</p>{% endfor %}
+</section>
+{% endif %}
+
+<section class="panel" id="income">
+  <h2>Income without an invoice here</h2>
+  <p class="muted">Count deposits that came in another way, such as earlier payments through QuickBooks. Invoice payments are counted already, so don't add those.</p>
+  <form class="tax-search" method="get" action="{{ url_for('business_home') }}#income"><input type="hidden" name="b" value="{{ b.id }}"><input type="hidden" name="year" value="{{ year }}">
+    <label class="sr-only" for="income-q">Search deposits</label><input id="income-q" name="q" value="{{ query }}" maxlength="80" placeholder="Intuit, Venmo, client name…"><button class="primary">Search {{ year }}</button></form>
+  {% if query %}
+  {% if found %}<form method="post" action="{{ url_for('business_income') }}">{{ hidden() }}
+    {% for d in found %}<label class="list-row biz-pick"><span class="check"><input type="checkbox" name="entry" value="{{ d.id }}"><span>{{ d.memo }}<small>{{ d.posted }} · {{ d.account_name }}</small></span></span><strong class="amount">{{ d.amount|money }}</strong></label>{% endfor %}
+    <button class="primary">Count the ticked deposits</button></form>
+  {% else %}<p class="muted empty">No uncounted deposits in {{ year }} match “{{ query }}”.</p>{% endif %}
+  {% endif %}
+  {% if counted %}<details {% if not query %}open{% endif %}><summary>Counted ({{ counted|length }})</summary>
+    {% for d in counted %}<div class="list-row"><div><strong>{{ d.memo }}</strong><small>{{ d.posted }} · {{ d.account_name }}</small></div><div class="inline"><strong class="amount">{{ d.amount|money }}</strong><form method="post" action="{{ url_for('business_income') }}">{{ hidden() }}<button class="quiet" name="remove" value="{{ d.id }}">Remove</button></form></div></div>{% endfor %}</details>{% endif %}
+</section>
+
+<section class="panel" id="costs">
+  <div class="section-head"><h2>Costs in {{ year }}</h2><a href="{{ url_for('taxes', year=year) }}#find">Mark purchases →</a></div>
+  {% for merchant, total in costs %}<div class="list-row"><span>{{ merchant }}</span><div class="inline"><strong class="amount">{{ total|money }}</strong>{% if several %}<form method="post" action="{{ url_for('business_costs') }}">{{ hidden() }}<input type="hidden" name="merchant" value="{{ merchant }}"><button class="quiet" name="remove" value="1">Not this business</button></form>{% endif %}</div></div>
+  {% else %}<p class="muted empty">Purchases you mark as Business on the Taxes page show up here.</p>{% endfor %}
+  {% if fees %}<div class="list-row"><span>Payment processing fees</span><strong class="amount">{{ fees|money }}</strong></div>{% endif %}
+  {% if loose %}<h3>Which business are these for?</h3>
+  {% for merchant, total in loose %}<div class="list-row"><span>{{ merchant }}</span><div class="inline"><strong class="amount">{{ total|money }}</strong><form method="post" action="{{ url_for('business_costs') }}">{{ hidden() }}<input type="hidden" name="merchant" value="{{ merchant }}"><button>{{ b.name }}</button></form></div></div>{% endfor %}{% endif %}
+</section>
+<p class="muted"><a href="{{ url_for('business_home', new=1) }}">Add another business</a></p>
+{% endblock %}

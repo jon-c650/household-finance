@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% from "forms.html" import csrf %}
+{% from "business_parts.html" import head, business_fields with context %}
+{% block title %}Business settings{% endblock %}
+{% block content %}
+{{ head(b, businesses, 'business_settings', 'Business settings') }}
+<section class="panel">
+  <h2>Details on invoices</h2>
+  <form class="form-grid" method="post" action="{{ url_for('business_settings') }}">{{ csrf() }}<input type="hidden" name="business" value="{{ b.id }}">{{ business_fields(b, owners) }}
+    <div class="wide"><button class="primary">Save</button></div></form>
+</section>
+<section class="panel">
+  <div class="list-row"><div><strong>Logo and invoice design</strong><small>Logo, color, layout and wording</small></div><a class="button-link" href="{{ url_for('business_design', b=b.id) }}">Open</a></div>
+  <div class="list-row"><div><strong>Online payments</strong><small>{% if b.stripe_mode == 'live' %}Stripe is connected{% elif b.stripe_mode == 'test' %}Stripe is connected in test mode{% else %}Not connected{% endif %}</small></div>{% if g.user.role == 'admin' %}<a class="button-link" href="{{ url_for('admin_business_payments', b=b.id) }}">{{ 'Manage' if b.stripe_mode else 'Connect Stripe' }}</a>{% endif %}</div>
+  <div class="list-row"><div><strong>{{ 'Close this business' if b.active else 'This business is closed' }}</strong><small>Closing stops retainers and reminders. Its records stay, and you can reopen it.</small></div><form method="post" action="{{ url_for('business_settings') }}">{{ csrf() }}<input type="hidden" name="business" value="{{ b.id }}"><button class="quiet" name="action" value="active">{{ 'Close' if b.active else 'Reopen' }}</button></form></div>
+</section>
+{% endblock %}

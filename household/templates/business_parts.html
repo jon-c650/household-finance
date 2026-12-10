@@ -1,0 +1,49 @@
+{% from "forms.html" import csrf, owner %}
+{% macro head(b, businesses, endpoint, title) %}
+<div class="page-head">
+  <div><p class="eyebrow">{{ b.name }}{% if not b.active %} · closed{% endif %}</p><h1>{{ title }}</h1></div>
+  <div class="inline wrap">
+    {% if businesses|length > 1 %}<nav class="segmented" aria-label="Business">{% for x in businesses %}<a href="{{ url_for(endpoint, b=x.id) }}" {% if x.id == b.id %}aria-current="true"{% endif %}>{{ x.name }}</a>{% endfor %}</nav>{% endif %}
+    {{ caller() if caller }}
+  </div>
+</div>
+{% endmacro %}
+{% macro test_note(b) %}{% if b.stripe_mode == 'test' %}<p class="notice warn"><span><strong>Stripe test mode.</strong> Invoices you send go to {{ b.email }}, not the client, and don't count as income. Automatic retainers and reminders wait until you connect a live key.</span></p>{% endif %}{% endmacro %}
+{% macro tag(i) %}<span class="tag {{ {'paid': 'ok', 'overdue': 'warn', 'processing': 'info', 'sent': 'info', 'partial': 'info', 'sending': 'warn'}.get(i.state, '') }}">{{ i.state_name }}</span>{% if i.test %} <span class="tag">Test</span>{% endif %}{% endmacro %}
+{% macro invoice_row(i) %}
+<div class="list-row"><div><a href="{{ url_for('invoice_page', invoice_id=i.id) }}"><strong>{{ i.client_name }}</strong></a><small>Invoice {{ i.number }} · {{ i.issued }} · due {{ i.due }}</small></div>
+  <div class="inline">{{ tag(i) }}<strong class="amount">{{ i.total|money }}</strong></div></div>
+{% endmacro %}
+{% macro business_fields(b, owners) %}
+  <label>Business name<input name="name" maxlength="120" required value="{{ b.name if b else '' }}"></label>
+  <label>Whose{{ owner(owners, b.owner if b else (g.user.slot or 0)) }}</label>
+  <label>Email for replies<input name="email" type="email" maxlength="254" required value="{{ b.email if b else '' }}"></label>
+  <label>Phone (optional)<input name="phone" maxlength="40" value="{{ b.phone if b else '' }}"></label>
+  <label class="wide">Address (optional)<textarea name="address" rows="3" maxlength="400">{{ b.address if b else '' }}</textarea></label>
+  <label>Next invoice number<input name="next_number" inputmode="numeric" maxlength="8" value="{{ b.next_number if b else 1001 }}"></label>
+  <label>Number prefix (optional)<input name="prefix" maxlength="12" placeholder="INV-" value="{{ b.prefix if b else '' }}"></label>
+  <label>Days to pay (0: due on receipt)<input name="terms_days" inputmode="numeric" maxlength="3" value="{{ b.terms_days if b else 15 }}"></label>
+  <label class="wide">Payment note on invoices (optional)<textarea name="pay_note" rows="2" maxlength="400" placeholder="Checks payable to…">{{ b.pay_note if b else '' }}</textarea></label>
+  <label class="check wide"><input type="checkbox" name="remind" value="1" {% if b and b.remind %}checked{% endif %}> Email clients a friendly reminder when an invoice is 3 days late, then weekly, up to 3 times</label>
+{% endmacro %}
+{% macro line(l) %}<div class="biz-line" data-line><input type="hidden" name="extra" value="{{ l.extra or '' if l else '' }}">
+  <label class="biz-what"><span>Service or product</span><input name="description" maxlength="200" value="{{ l.description if l else '' }}"></label>
+  <label class="biz-detail"><span>Details (optional)</span><input name="detail" maxlength="300" value="{{ l.detail if l else '' }}"></label>
+  <label><span>Type</span><select name="kind"><option value="service">Service</option><option value="product" {% if l and l.kind == 'product' %}selected{% endif %}>Product</option></select></label>
+  <label><span>Quantity</span><input name="quantity" inputmode="decimal" maxlength="9" value="{{ l.quantity if l else '1' }}"></label>
+  <label><span>Unit</span><input name="unit" maxlength="12" placeholder="hours" value="{{ l.unit if l else '' }}"></label>
+  <label><span>Rate ($)</span><input name="rate" inputmode="decimal" maxlength="16" value="{{ '%.2f'|format(l.rate / 100) if l else '' }}"></label>
+  <button type="button" class="quiet" data-remove-line aria-label="Remove this line">Remove</button>
+</div>{% endmacro %}
+{% macro line_editor(lines, blank, items) %}
+    <div data-lines>
+      {% for n in range(lines|length + blank) %}{{ line(lines[n] if n < lines|length else None) }}{% endfor %}
+      <template>{{ line(None) }}</template>
+      <div class="inline wrap biz-line-tools">
+        {% if items %}<label><span class="sr-only">Add a saved service or product</span><select data-add-item><option value="">Add from your list…</option>{% for kind, title in [('service', 'Services'), ('product', 'Products')] %}{% set members = items|selectattr('kind', 'equalto', kind)|list %}{% if members %}<optgroup label="{{ title }}">{% for i in members %}<option value="{{ i.id }}" data-kind="{{ i.kind }}" data-name="{{ i.name }}" data-unit="{{ i.unit }}" data-detail="{{ i.detail }}" data-price="{{ '%.2f'|format(i.price / 100) }}">{{ i.name }} · {{ i.price|money }}{% if i.unit %} / {{ i.unit }}{% endif %}</option>{% endfor %}</optgroup>{% endif %}{% endfor %}</select></label>{% endif %}
+        <button type="button" data-add-line>Add a line</button>
+        <strong class="biz-total">Total <span class="amount" data-lines-total aria-live="polite"></span></strong>
+      </div>
+    </div>
+{% endmacro %}
+{% macro year_tabs(b, endpoint, years, year) %}{% if years|length > 1 %}<nav class="segmented" aria-label="Year">{% for y in years %}<a href="{{ url_for(endpoint, b=b.id, year=y) }}" {% if y == year %}aria-current="true"{% endif %}>{{ y }}</a>{% endfor %}</nav>{% endif %}{% endmacro %}

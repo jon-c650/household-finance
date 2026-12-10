@@ -4,8 +4,14 @@
 #   7 17 * * * /opt/stacks/household-finance/scripts/daily-sync.sh >> /opt/stacks/household-finance/backups/sync.log 2>&1
 # SimpleFIN is sometimes briefly unreachable, so a failed sync is tried again twice, 10 minutes apart.
 # Failures are also recorded on the connection, so they show up in the Inbox.
+# Afterwards, whether or not the sync worked, the Business section checks for invoice payments and sends
+# retainers and late reminders that are due.
 set -uo pipefail
 cd "$(dirname "$0")/.."
+invoices() {
+  docker compose exec -T web flask --app household invoices || echo "$(date -Is) invoices need a look (see above)" >&2
+}
+trap invoices EXIT
 attempts=3
 for attempt in $(seq 1 "$attempts"); do
   echo "$(date -Is) starting sync (attempt $attempt of $attempts)"

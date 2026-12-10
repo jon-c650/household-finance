@@ -178,15 +178,49 @@ def _excerpt(text, limit=PAGE_CHARS):
     return " … ".join(pieces) if pieces else text[:limit]
 
 
-def gather(base_url, queries, pages=3, auth=None):
+def address_words(address):
+    """The house number and street name that a page about this address must mention ("12 N Oak St" -> 12, oak)."""
+    words = re.findall(r"[a-z0-9]+", address.lower())
+    if not words or not words[0][0].isdigit():
+        return ()
+    skip = {"n", "s", "e", "w", "ne", "nw", "se", "sw", "north", "south", "east", "west"}
+    street = next((w for w in words[1:] if w not in skip), None)
+    return (words[0], street) if street else ()
+
+
+def zillow_link(address):
+    """Zillow's search page for an address, for a person to open. The app never reads Zillow itself."""
+    if not address_words(address):
+        return None
+    slug = "-".join(re.sub(r"[^\w\s,-]", " ", address).split())
+    return f"https://www.zillow.com/homes/{urllib.parse.quote(slug, safe=',')}_rb/"
+
+
+def _mentions(item, words):
+    found = set(re.findall(r"[a-z0-9]+", urllib.parse.unquote(f"{item['title']} {item['url']} {item['snippet']}").lower()))
+    return all(word in found for word in words)
+
+
+def gather(base_url, queries, pages=3, auth=None, must_mention=()):
     """Search, then read the top pages. Returns numbered sources [{n, title, url, text}]; a page
     that can't be fetched still contributes its search snippet. The total is capped at TOTAL_CHARS
-    so nothing gets silently cut off by the AI's context limit."""
-    results = []
+    so nothing gets silently cut off by the AI's context limit. Results that don't mention every word
+    in ``must_mention`` are ignored: a limited engine may answer with pages about something else."""
+    results, unrelated = [], 0
     for query in queries:
+        if len(results) >= pages * 2:  # enough already: extra searches get the server limited by its engines
+            break
         for item in search(base_url, query, auth=auth):
-            if item["url"] not in {r["url"] for r in results}:
+            if not _mentions(item, must_mention):
+                unrelated += 1
+            elif item["url"] not in {r["url"] for r in results}:
                 results.append(item)
+    if not results and unrelated:
+        raise SearchError("Your search server only found pages about other things, none about this address. "
+                          "Check the address, try again later, or enter the value by hand.")
+    if not results:
+        raise SearchError("Your search server answered, but with no results. The search engines it uses may be "
+                          "limiting it for now. Try again later, or enter the figure by hand.")
     sources = []
     for index, item in enumerate(results[:pages * 2]):
         text = fetch_text(item["url"]) if index < pages else ""

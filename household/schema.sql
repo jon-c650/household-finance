@@ -475,6 +475,15 @@ CREATE TABLE IF NOT EXISTS plan_trim (
     updated TEXT NOT NULL,
     PRIMARY KEY (who, category)
 );
+-- When each Ways to save cut-back was first chosen, and what was spent in that category a month before it
+-- (average of the six full months before), so the planner can show how the cut-back is going.
+CREATE TABLE IF NOT EXISTS plan_trim_start (
+    who INTEGER NOT NULL,
+    category TEXT NOT NULL,
+    started TEXT NOT NULL,
+    baseline BIGINT NOT NULL,
+    PRIMARY KEY (who, category)
+);
 CREATE TABLE IF NOT EXISTS backup_key (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     salt TEXT NOT NULL,
@@ -583,7 +592,33 @@ CREATE TABLE IF NOT EXISTS entry_original (
     updated TEXT NOT NULL,
     updated_by TEXT NOT NULL
 );
+-- The context window (num_ctx) sent to an Ollama server with every request. Ollama reloads a model whenever a
+-- request asks for a different context size than the one loaded, so this should match the server's own setting
+-- and other apps using it. No row: Ollama's default.
+CREATE TABLE IF NOT EXISTS ai_service_context (
+    service TEXT PRIMARY KEY,
+    tokens INTEGER NOT NULL
+);
 -- Household-wide settings, one row each. time_zone: the zone for "today" and every time shown.
+-- Subscriptions the household chose to manage: what to keep, what to cancel, trial and renewal dates.
+-- match_key links one to a recurring charge (finance.merchant_key, lower case) so cancellations can be checked.
+CREATE TABLE IF NOT EXISTS subscription (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    match_key TEXT,
+    amount BIGINT NOT NULL CHECK (amount >= 0),
+    cadence TEXT NOT NULL CHECK (cadence IN ('Weekly','Every 2 weeks','Monthly','Quarterly','Yearly')),
+    owner INTEGER NOT NULL CHECK (owner IN (0,1,2)),
+    status TEXT NOT NULL CHECK (status IN ('keep','review','cancel','cancelled')),
+    renews TEXT,
+    trial_ends TEXT,
+    cancel_url TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
+    cancelled_on TEXT,
+    reviewed TEXT NOT NULL,
+    created TEXT NOT NULL,
+    created_by TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS household_setting (
     name TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -615,4 +650,306 @@ CREATE TABLE IF NOT EXISTS retirement_plan (
 -- Investment accounts that count toward retirement. Retirement accounts always count.
 CREATE TABLE IF NOT EXISTS retirement_account (
     account TEXT PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE
+);
+-- Business: side gigs and self-employment, each with its own clients, invoices and (optional) Stripe account.
+-- stripe_secret is encrypted like bank and email secrets. stripe_mode is '', 'test' or 'live'.
+CREATE TABLE IF NOT EXISTS business (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    owner INTEGER NOT NULL CHECK (owner IN (0,1,2)),
+    email TEXT NOT NULL,
+    phone TEXT NOT NULL DEFAULT '',
+    address TEXT NOT NULL DEFAULT '',
+    prefix TEXT NOT NULL DEFAULT '',
+    next_number INTEGER NOT NULL DEFAULT 1001,
+    terms_days INTEGER NOT NULL DEFAULT 15,
+    pay_note TEXT NOT NULL DEFAULT '',
+    remind INTEGER NOT NULL DEFAULT 0,
+    stripe_secret TEXT,
+    stripe_mode TEXT NOT NULL DEFAULT '',
+    stripe_methods TEXT NOT NULL DEFAULT 'both' CHECK (stripe_methods IN ('both','bank','card')),
+    stripe_status TEXT NOT NULL DEFAULT '',
+    stripe_checked TEXT,
+    active INTEGER NOT NULL DEFAULT 1,
+    created TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS business_client (
+    id TEXT PRIMARY KEY,
+    business TEXT NOT NULL REFERENCES business(id),
+    name TEXT NOT NULL,
+    contact TEXT NOT NULL DEFAULT '',
+    email TEXT NOT NULL,
+    address TEXT NOT NULL DEFAULT '',
+    active INTEGER NOT NULL DEFAULT 1,
+    created TEXT NOT NULL
+);
+-- A retainer or other invoice that repeats. auto 1 emails it on the day, 0 leaves a draft to check first.
+CREATE TABLE IF NOT EXISTS invoice_schedule (
+    id TEXT PRIMARY KEY,
+    business TEXT NOT NULL REFERENCES business(id),
+    client TEXT NOT NULL REFERENCES business_client(id),
+    description TEXT NOT NULL,
+    amount BIGINT NOT NULL CHECK (amount > 0),
+    cadence TEXT NOT NULL CHECK (cadence IN ('Monthly','Quarterly','Yearly')),
+    next_date TEXT NOT NULL,
+    anchor INTEGER NOT NULL,
+    auto INTEGER NOT NULL DEFAULT 1,
+    active INTEGER NOT NULL DEFAULT 1,
+    created TEXT NOT NULL
+);
+-- bill_to is copied from the client when the invoice is made, so old invoices don't change. test 1 means it was sent
+-- with a Stripe test key: it goes to the business's own address and never counts as income.
+CREATE TABLE IF NOT EXISTS invoice (
+    id TEXT PRIMARY KEY,
+    business TEXT NOT NULL REFERENCES business(id),
+    client TEXT NOT NULL REFERENCES business_client(id),
+    number TEXT NOT NULL,
+    issued TEXT NOT NULL,
+    due TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('draft','sending','sent','void')),
+    bill_to TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    schedule TEXT,
+    schedule_date TEXT,
+    auto INTEGER NOT NULL DEFAULT 0,
+    test INTEGER NOT NULL DEFAULT 0,
+    send_error TEXT NOT NULL DEFAULT '',
+    sent_at TEXT,
+    created TEXT NOT NULL,
+    created_by TEXT NOT NULL,
+    UNIQUE (business, number),
+    UNIQUE (schedule, schedule_date)
+);
+-- quantity is in hundredths (1.5 hours is 150).
+CREATE TABLE IF NOT EXISTS invoice_line (
+    id TEXT PRIMARY KEY,
+    invoice TEXT NOT NULL REFERENCES invoice(id),
+    position INTEGER NOT NULL,
+    description TEXT NOT NULL,
+    quantity BIGINT NOT NULL,
+    rate BIGINT NOT NULL,
+    amount BIGINT NOT NULL
+);
+-- Stripe payment links made for an invoice. state is '', 'processing', 'failed', 'returned' or 'paid'.
+CREATE TABLE IF NOT EXISTS invoice_link (
+    id TEXT PRIMARY KEY,
+    invoice TEXT NOT NULL REFERENCES invoice(id),
+    url TEXT NOT NULL,
+    amount BIGINT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1,
+    state TEXT NOT NULL DEFAULT '',
+    created TEXT NOT NULL
+);
+-- reference is Stripe's payment id, or the row's own id for payments entered by hand. entry is the bank deposit.
+CREATE TABLE IF NOT EXISTS invoice_payment (
+    id TEXT PRIMARY KEY,
+    invoice TEXT NOT NULL REFERENCES invoice(id),
+    paid_on TEXT NOT NULL,
+    amount BIGINT NOT NULL CHECK (amount > 0),
+    fee BIGINT,
+    method TEXT NOT NULL,
+    reference TEXT NOT NULL UNIQUE,
+    entry TEXT,
+    created TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS invoice_email (
+    id TEXT PRIMARY KEY,
+    invoice TEXT NOT NULL REFERENCES invoice(id),
+    kind TEXT NOT NULL CHECK (kind IN ('invoice','reminder')),
+    sent_to TEXT NOT NULL,
+    sent TEXT NOT NULL
+);
+-- Bank deposits counted as business income without an invoice here, and which business a merchant's costs belong to.
+CREATE TABLE IF NOT EXISTS business_income (
+    entry TEXT PRIMARY KEY,
+    business TEXT NOT NULL REFERENCES business(id)
+);
+CREATE TABLE IF NOT EXISTS business_merchant (
+    merchant TEXT PRIMARY KEY,
+    business TEXT NOT NULL REFERENCES business(id)
+);
+-- How a business's invoices look. No row: the standard look. logo is a PNG the app made from the uploaded picture.
+CREATE TABLE IF NOT EXISTS business_design (
+    business TEXT PRIMARY KEY REFERENCES business(id),
+    style TEXT NOT NULL CHECK (style IN ('classic','band','simple')),
+    accent TEXT NOT NULL,
+    title TEXT NOT NULL,
+    message TEXT NOT NULL DEFAULT '',
+    footer TEXT NOT NULL DEFAULT '',
+    show_name INTEGER NOT NULL DEFAULT 1,
+    show_quantity INTEGER NOT NULL DEFAULT 1,
+    logo BYTEA,
+    updated TEXT NOT NULL
+);
+-- Services and products a business sells, to pick from when making an invoice. Invoices keep their own copy.
+CREATE TABLE IF NOT EXISTS business_item (
+    id TEXT PRIMARY KEY,
+    business TEXT NOT NULL REFERENCES business(id),
+    kind TEXT NOT NULL CHECK (kind IN ('service','product')),
+    name TEXT NOT NULL,
+    unit TEXT NOT NULL DEFAULT '',
+    price BIGINT NOT NULL CHECK (price > 0),
+    active INTEGER NOT NULL DEFAULT 1,
+    created TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS invoice_line_detail (
+    line TEXT PRIMARY KEY REFERENCES invoice_line(id),
+    kind TEXT NOT NULL CHECK (kind IN ('service','product')),
+    unit TEXT NOT NULL DEFAULT ''
+);
+-- More people at a client who get its invoices, besides the main address on business_client.
+CREATE TABLE IF NOT EXISTS business_contact (
+    id TEXT PRIMARY KEY,
+    client TEXT NOT NULL REFERENCES business_client(id),
+    position INTEGER NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    email TEXT NOT NULL
+);
+-- What a retainer bills each time. invoice_schedule keeps the total and a summary. No rows: one line from those.
+CREATE TABLE IF NOT EXISTS invoice_schedule_line (
+    id TEXT PRIMARY KEY,
+    schedule TEXT NOT NULL REFERENCES invoice_schedule(id),
+    position INTEGER NOT NULL,
+    description TEXT NOT NULL,
+    quantity BIGINT NOT NULL,
+    rate BIGINT NOT NULL,
+    kind TEXT NOT NULL,
+    unit TEXT NOT NULL DEFAULT '',
+    detail TEXT NOT NULL DEFAULT ''
+);
+-- The longer description under a saved item's or an invoice line's name.
+CREATE TABLE IF NOT EXISTS business_item_text (
+    item TEXT PRIMARY KEY REFERENCES business_item(id),
+    detail TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS invoice_line_text (
+    line TEXT PRIMARY KEY REFERENCES invoice_line(id),
+    detail TEXT NOT NULL
+);
+-- The chosen invoice layout. It overrides business_design.style, which only allows the first three.
+CREATE TABLE IF NOT EXISTS business_layout (
+    business TEXT PRIMARY KEY REFERENCES business(id),
+    style TEXT NOT NULL
+);
+-- The share of business income to put aside for taxes, in hundredths of a percent. A year without a row uses the one before.
+CREATE TABLE IF NOT EXISTS business_tax_rate (
+    business TEXT NOT NULL REFERENCES business(id),
+    year INTEGER NOT NULL,
+    rate INTEGER NOT NULL CHECK (rate BETWEEN 0 AND 6000),
+    PRIMARY KEY (business, year)
+);
+-- Money put aside for taxes ('saved') and estimated payments made ('paid', with the quarter it was for).
+-- A paid row of 0 means nothing was due that quarter.
+CREATE TABLE IF NOT EXISTS business_tax_move (
+    id TEXT PRIMARY KEY,
+    business TEXT NOT NULL REFERENCES business(id),
+    kind TEXT NOT NULL CHECK (kind IN ('saved','paid')),
+    year INTEGER NOT NULL,
+    quarter INTEGER,
+    payee TEXT NOT NULL DEFAULT '',
+    moved_on TEXT NOT NULL,
+    amount BIGINT NOT NULL CHECK (amount >= 0),
+    created TEXT NOT NULL
+);
+-- Which client a cost or an uninvoiced deposit belongs to. A cost with several clients is split evenly.
+-- client_cost is for one purchase and wins over client_cost_merchant, which is for every purchase from a merchant.
+CREATE TABLE IF NOT EXISTS client_cost (
+    entry TEXT NOT NULL,
+    client TEXT NOT NULL REFERENCES business_client(id),
+    PRIMARY KEY (entry, client)
+);
+CREATE TABLE IF NOT EXISTS client_cost_merchant (
+    merchant TEXT NOT NULL,
+    client TEXT NOT NULL REFERENCES business_client(id),
+    PRIMARY KEY (merchant, client)
+);
+CREATE TABLE IF NOT EXISTS client_income (
+    entry TEXT PRIMARY KEY,
+    client TEXT NOT NULL REFERENCES business_client(id)
+);
+-- Work and purchases to bill on a client's next invoice. invoice and line are set once they are on one.
+-- entry is the bank purchase it was for, when there is one.
+CREATE TABLE IF NOT EXISTS client_extra (
+    id TEXT PRIMARY KEY,
+    client TEXT NOT NULL REFERENCES business_client(id),
+    done_on TEXT NOT NULL,
+    description TEXT NOT NULL,
+    quantity BIGINT NOT NULL,
+    rate BIGINT NOT NULL,
+    kind TEXT NOT NULL,
+    unit TEXT NOT NULL DEFAULT '',
+    detail TEXT NOT NULL DEFAULT '',
+    entry TEXT,
+    invoice TEXT,
+    line TEXT,
+    created TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS client_extra_line ON client_extra(line);
+-- Domains, certificates, licenses and warranties with an end date. months is how long each renewal lasts, 0 for one time.
+CREATE TABLE IF NOT EXISTS business_renewal (
+    id TEXT PRIMARY KEY,
+    business TEXT NOT NULL REFERENCES business(id),
+    client TEXT REFERENCES business_client(id),
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '',
+    expires TEXT NOT NULL,
+    months INTEGER NOT NULL,
+    remind_days INTEGER NOT NULL,
+    renews_itself INTEGER NOT NULL DEFAULT 0,
+    price BIGINT NOT NULL DEFAULT 0,
+    active INTEGER NOT NULL DEFAULT 1,
+    created TEXT NOT NULL
+);
+-- Papers kept with a home or other asset. found holds the figures read from it (JSON), for a person to check.
+CREATE TABLE IF NOT EXISTS asset_document (
+    id TEXT PRIMARY KEY,
+    account TEXT NOT NULL REFERENCES account(id),
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    mime TEXT NOT NULL,
+    size BIGINT NOT NULL,
+    uploaded TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    found TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS asset_document_account ON asset_document(account);
+CREATE TABLE IF NOT EXISTS asset_document_file (
+    document TEXT PRIMARY KEY REFERENCES asset_document(id) ON DELETE CASCADE,
+    content BYTEA NOT NULL
+);
+-- A home purchase, checked by a person. It waits here until closing day, then is recorded in one step.
+CREATE TABLE IF NOT EXISTS asset_purchase (
+    account TEXT PRIMARY KEY REFERENCES account(id),
+    value BIGINT,
+    valued TEXT,
+    price BIGINT,
+    closing TEXT,
+    loan_amount BIGINT,
+    lender TEXT,
+    rate TEXT,
+    payment BIGINT,
+    first_payment TEXT,
+    status TEXT NOT NULL CHECK (status IN ('waiting','done')),
+    updated TEXT NOT NULL
+);
+-- Papers kept with a business, for one client or for the business itself (client NULL).
+CREATE TABLE IF NOT EXISTS business_document (
+    id TEXT PRIMARY KEY,
+    business TEXT NOT NULL REFERENCES business(id),
+    client TEXT REFERENCES business_client(id),
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    filename TEXT NOT NULL,
+    mime TEXT NOT NULL,
+    size BIGINT NOT NULL,
+    uploaded TEXT NOT NULL,
+    actor TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS business_document_business ON business_document(business);
+CREATE TABLE IF NOT EXISTS business_document_file (
+    document TEXT PRIMARY KEY REFERENCES business_document(id) ON DELETE CASCADE,
+    content BYTEA NOT NULL
 );

@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% from "forms.html" import csrf %}
+{% from "business_parts.html" import head with context %}
+{% block title %}Services & products{% endblock %}
+{% macro fields(i=None) %}
+  <label>Name on the invoice<input name="name" maxlength="200" required value="{{ i.name if i else '' }}"></label>
+  <label>Details (optional)<input name="detail" maxlength="300" value="{{ i.detail if i else '' }}"></label>
+  <label>Type<select name="kind"><option value="service">Service</option><option value="product" {% if i and i.kind == 'product' %}selected{% endif %}>Product</option></select></label>
+  <label>Price ($)<input name="price" inputmode="decimal" maxlength="16" required value="{{ '%.2f'|format(i.price / 100) if i else '' }}"></label>
+  <label>Unit (optional)<input name="unit" maxlength="12" placeholder="hours, each, month" value="{{ i.unit if i else '' }}"></label>
+{% endmacro %}
+{% block content %}
+{{ head(b, businesses, 'business_items', 'Services & products') }}
+<section class="panel">
+  <p class="muted">What you sell, with your usual price. Pick from this list when you make an invoice, and change the price there if you need to.</p>
+  {% for i in items %}
+  <div class="list-row biz-row biz-item"><div><strong>{{ i.name }}</strong>{% if not i.active %} <span class="tag">Archived</span>{% endif %}<small>{{ i.kind|capitalize }}{% if i.detail %} · {{ i.detail }}{% endif %}</small></div>
+    <strong class="amount">{{ i.price|money }}{% if i.unit %}<span class="muted"> / {{ i.unit }}</span>{% endif %}</strong>
+    <details class="sub-edit"><summary class="button-link">Edit</summary>
+      <form class="form-grid" method="post" action="{{ url_for('update_item', item_id=i.id) }}">{{ csrf() }}{{ fields(i) }}<div class="wide"><button class="primary">Save</button></div></form>
+      <form method="post" action="{{ url_for('update_item', item_id=i.id) }}">{{ csrf() }}<button class="quiet" name="action" value="active">{{ 'Archive' if i.active else 'Restore' }}</button></form></details></div>
+  {% else %}<p class="muted empty">Nothing here yet.</p>{% endfor %}
+  <details class="biz-add" {% if not items %}open{% endif %}><summary><strong>Add a service or product</strong></summary>
+    <form class="form-grid" method="post" action="{{ url_for('business_items') }}">{{ csrf() }}<input type="hidden" name="business" value="{{ b.id }}">{{ fields() }}<div class="wide"><button class="primary">Add</button></div></form></details>
+</section>
+{% endblock %}

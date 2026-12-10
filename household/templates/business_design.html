@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% from "forms.html" import csrf %}
+{% from "business_parts.html" import head with context %}
+{% block title %}Invoice design{% endblock %}
+{% block content %}
+<a class="back" href="{{ url_for('business_settings', b=b.id) }}">← Business settings</a>
+{{ head(b, businesses, 'business_design', 'Invoice design') }}
+<section class="panel">
+  <p class="muted">How the PDF and email look to your clients. Your name, address and payment note are under <a href="{{ url_for('business_settings', b=b.id) }}">Business settings</a>.</p>
+  <form class="form-grid" method="post" action="{{ url_for('business_design') }}" enctype="multipart/form-data">{{ csrf() }}<input type="hidden" name="business" value="{{ b.id }}">
+    <label>Style<select name="style">{% for k, t in styles.items() %}<option value="{{ k }}" {% if design.style == k %}selected{% endif %}>{{ t }}</option>{% endfor %}</select></label>
+    <label>Color<input name="accent" type="color" value="{{ design.accent }}"></label>
+    <label>Heading<input name="title" maxlength="24" required value="{{ design.title }}"></label>
+    <div class="wide">
+      {% if design.logo %}<img class="biz-logo" src="{{ url_for('business_logo', business_id=b.id, v=design.updated) }}" alt="Current logo">{% endif %}
+      <label>{{ 'Replace the logo' if design.logo else 'Logo (PNG or JPEG)' }}<input name="logo" type="file" accept="image/png,image/jpeg,image/webp"></label>
+      {% if design.logo %}<label class="check"><input type="checkbox" name="remove_logo" value="1"> Remove the logo</label>{% endif %}
+    </div>
+    <label class="check wide"><input type="checkbox" name="show_name" value="1" {% if design.show_name %}checked{% endif %}> Show the business name next to the logo. Untick if the logo already says it</label>
+    <label class="check wide"><input type="checkbox" name="show_quantity" value="1" {% if design.show_quantity %}checked{% endif %}> Show quantity and rate for each line. Untick to show only amounts</label>
+    <label class="wide">Thank-you message in the email<textarea name="message" rows="2" maxlength="300" placeholder="Thank you for your business.">{{ design.message }}</textarea></label>
+    <label class="wide">Terms or small print at the bottom of the PDF (optional)<textarea name="footer" rows="4" maxlength="1500">{{ design.footer }}</textarea></label>
+    <div class="wide inline wrap"><button class="primary">Save</button><button name="action" value="preview" formtarget="_blank">Preview PDF</button><small class="muted">The preview uses sample lines and doesn't save anything.</small></div>
+  </form>
+</section>
+{% endblock %}

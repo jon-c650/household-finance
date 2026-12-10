@@ -6,7 +6,9 @@
 {% macro actions(r) %}
   {% if r.state == 'tracked' %}<span class="tag ok">{{ icon('check') }} Tracked as bill</span>
   {% elif r.bill_cadence %}<form method="post" action="{{ url_for('recurring_action', action='track') }}">{{ csrf() }}<input type="hidden" name="key" value="{{ r.key }}"><button>Track as bill</button></form>{% endif %}
-  {% if r.state != 'tracked' %}<form method="post" action="{{ url_for('recurring_action', action='dismiss') }}">{{ csrf() }}<input type="hidden" name="key" value="{{ r.key }}"><button class="quiet">Hide</button></form>{% endif %}
+  {% if r.key in linked %}<a class="tag ok" href="{{ url_for('subscriptions') }}">{{ icon('check') }} Subscription</a>
+  {% elif r.active and r.category not in ('Housing', 'Taxes', 'Interest & fees') %}<form method="post" action="{{ url_for('subscriptions') }}">{{ csrf() }}<input type="hidden" name="key" value="{{ r.key }}"><input type="hidden" name="next" value="recurring"><button class="quiet">Add as subscription</button></form>{% endif %}
+  {% if r.state != 'tracked' and r.key not in linked %}<form method="post" action="{{ url_for('recurring_action', action='dismiss') }}">{{ csrf() }}<input type="hidden" name="key" value="{{ r.key }}"><button class="quiet">Hide</button></form>{% endif %}
 {% endmacro %}
 {% block content %}
 <div class="page-head">

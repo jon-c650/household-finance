@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% from "forms.html" import csrf, choices %}
+{% from "business_parts.html" import head with context %}
+{% block title %}Renewals{% endblock %}
+{% macro fields(r=None) %}
+  <label>Name<input name="name" maxlength="120" required placeholder="example.com" value="{{ r.name if r else '' }}"></label>
+  <label>Kind{{ choices('kind', kinds, r.kind if r else 'Domain') }}</label>
+  <label>Client<select name="client"><option value="">My business</option>{% for c in clients if c.active or (r and r.client == c.id) %}<option value="{{ c.id }}" {% if r and r.client == c.id %}selected{% endif %}>{{ c.name }}</option>{% endfor %}</select></label>
+  <label>Ends on<input name="expires" type="date" required value="{{ r.expires if r else '' }}"></label>
+  <label>Renews<select name="months">{% for k, t in terms.items() %}<option value="{{ k }}" {% if k == (r.months if r else 12) %}selected{% endif %}>{{ t }}</option>{% endfor %}</select></label>
+  <label>Remind me, days before<input name="remind_days" inputmode="numeric" maxlength="3" value="{{ r.remind_days if r else 30 }}"></label>
+  <label>Price to bill the client ($, optional)<input name="price" inputmode="decimal" maxlength="16" value="{{ '%.2f'|format(r.price / 100) if r and r.price else '' }}"></label>
+  <label class="wide">Details (optional, but no passwords or license keys)<input name="detail" maxlength="300" placeholder="Where it's registered" value="{{ r.detail if r else '' }}"></label>
+  <label class="check wide"><input type="checkbox" name="renews_itself" value="1" {% if r and r.renews_itself %}checked{% endif %}> It renews by itself. Remind me to check that it went through</label>
+{% endmacro %}
+{% block content %}
+{{ head(b, businesses, 'business_renewals', 'Renewals') }}
+<section class="panel">
+  <p class="muted">Domains, certificates, licenses and warranties, soonest first. Each one shows in the Inbox before it ends.</p>
+  {% for r in renewals %}
+  <div class="list-row biz-row"><div><strong>{{ r.name }}</strong> {% if r.days < 0 %}<span class="tag warn">{{ 'Check it renewed' if r.renews_itself else 'Ended' }}</span>{% elif r.soon %}<span class="tag info">{{ 'Today' if not r.days else r.days ~ ' day' ~ ('s' if r.days != 1 else '') }}</span>{% endif %}<small>{{ r.kind }} · {{ r.client_name or 'My business' }} · {{ 'ended' if r.days < 0 else 'ends' }} {{ r.expires }}{% if r.renews_itself %} · renews itself{% endif %}{% if r.price %} · {{ r.price|money }}{% endif %}{% if r.detail %} · {{ r.detail }}{% endif %}</small></div>
+    <details class="sub-edit"><summary class="button-link">Renewed</summary>
+      <form class="form-grid" method="post" action="{{ url_for('update_renewal', renewal_id=r.id) }}">{{ csrf() }}<input type="hidden" name="action" value="renewed"><input type="hidden" name="was" value="{{ r.expires }}">
+        <label>Now ends on<input name="until" type="date" required value="{{ r.next }}"></label>
+        {% if r.client and r.price %}<label class="check wide"><input type="checkbox" name="bill" value="1" checked> Add {{ r.price|money }} to {{ r.client_name }}'s next invoice</label>{% endif %}
+        <div class="wide"><button class="primary">Save</button></div></form></details>
+    <details class="sub-edit"><summary class="button-link">Edit</summary>
+      <form class="form-grid" method="post" action="{{ url_for('update_renewal', renewal_id=r.id) }}">{{ csrf() }}{{ fields(r) }}<div class="wide"><button class="primary">Save</button></div></form>
+      <form method="post" action="{{ url_for('update_renewal', renewal_id=r.id) }}" data-confirm="Stop tracking {{ r.name }}?">{{ csrf() }}<input type="hidden" name="action" value="stop"><button class="quiet">Stop tracking</button></form></details></div>
+  {% else %}<p class="muted empty">Nothing tracked yet.</p>{% endfor %}
+  <details class="biz-add" {% if not renewals %}open{% endif %}><summary><strong>Add a renewal</strong></summary>
+    <form class="form-grid" method="post" action="{{ url_for('business_renewals') }}">{{ csrf() }}<input type="hidden" name="business" value="{{ b.id }}">{{ fields() }}<div class="wide"><button class="primary">Add</button></div></form></details>
+</section>
+{% endblock %}
