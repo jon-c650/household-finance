@@ -24,7 +24,7 @@
   {% if not has_client %}<div class="list-row"><div><strong>Add a client</strong><small>Who you invoice, and any retainer they pay</small></div><a class="button-link" href="{{ url_for('business_clients', b=b.id) }}">Add client</a></div>{% endif %}
   {% if not designed %}<div class="list-row"><div><strong>Add your logo</strong><small>Choose the logo, color and layout of your invoices</small></div><a class="button-link" href="{{ url_for('business_design', b=b.id) }}">Add logo</a></div>{% endif %}
   {% if not mail_ready %}<div class="list-row"><div><strong>Set up email</strong><small>Invoices go out through your mail server, under Admin → Email</small></div>{% if g.user.role == 'admin' %}<a class="button-link" href="{{ url_for('admin_email') }}">Set up</a>{% endif %}</div>{% endif %}
-  {% if not b.stripe_mode %}<div class="list-row"><div><strong>Take payments online</strong><small>Connect Stripe to put a Pay button on invoices. Without it, clients pay you the way your payment note says</small></div>{% if g.user.role == 'admin' %}<a class="button-link" href="{{ url_for('admin_business_payments', b=b.id) }}">Connect</a>{% endif %}</div>{% endif %}
+  {% if not b.stripe_mode %}<div class="list-row"><div><strong>Choose how you get paid</strong><small>Connect PayPal or Stripe for a Pay button, and add Zelle or Venmo. Without these, clients pay you the way your payment note says</small></div>{% if g.user.role == 'admin' %}<a class="button-link" href="{{ url_for('admin_business_payments', b=b.id) }}">Set up</a>{% endif %}</div>{% endif %}
 </section>
 {% endif %}
 

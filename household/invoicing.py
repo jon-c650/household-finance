@@ -136,7 +136,8 @@ def groups(lines):
     return [(KINDS[k], [l for l in lines if l["kind"] == k], sum(l["amount"] for l in lines if l["kind"] == k)) for k in kinds]
 
 
-def pdf(business, invoice, lines, pay_url=None, design=None):
+def pdf(business, invoice, lines, pay_url=None, design=None, ways=()):
+    """``ways`` are other ways to pay, as (name, where, link or None)."""
     design = design or DESIGN
     doc = FPDF(format="Letter", unit="pt")
     doc.set_margins(54, 54, 54)
@@ -271,6 +272,12 @@ def pdf(business, invoice, lines, pay_url=None, design=None):
         doc.set_font("Helvetica", "BU", 11)
         doc.set_text_color(*accent)
         doc.cell(0, 16, "Pay this invoice online", link=pay_url, new_x="LMARGIN", new_y="NEXT")
+        doc.ln(6)
+    for name, where, link in ways:
+        doc.set_font("Helvetica", "U" if link else "", 10)
+        doc.set_text_color(*(accent if link else ink))
+        doc.cell(0, 15, _plain(f"Pay with {name}: {where}"), link=link or "", new_x="LMARGIN", new_y="NEXT")
+    if ways:
         doc.ln(6)
     for note in (invoice["note"], business["pay_note"]):
         if note:

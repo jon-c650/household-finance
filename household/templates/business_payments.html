@@ -1,29 +1,57 @@
 {% extends "base.html" %}
 {% from "forms.html" import csrf %}
 {% from "business_parts.html" import head, test_note with context %}
-{% block title %}Online payments{% endblock %}
+{% macro start() %}{{ csrf() }}<input type="hidden" name="business" value="{{ b.id }}">{% endmacro %}
+{% macro state(name) %}{% if b.service == name %}<span class="tag {{ 'ok' if b.stripe_mode == 'live' else 'warn' }}">{{ 'Connected' if b.stripe_mode == 'live' else 'Test mode' }}</span>{% endif %}{% endmacro %}
+{% macro disconnect(name) %}{% if b.service == name %}<form method="post" action="{{ url_for('admin_business_payments') }}" data-confirm="Disconnect {{ name }} from {{ b.name }}?">{{ start() }}<button class="quiet" name="action" value="remove">Disconnect {{ name }}</button></form>{% endif %}{% endmacro %}
+{% block title %}Getting paid{% endblock %}
 {% block content %}
 <a class="back" href="{{ url_for('business_settings', b=b.id) }}">← Business settings</a>
-{{ head(b, businesses, 'admin_business_payments', 'Online payments') }}
+{{ head(b, businesses, 'admin_business_payments', 'Getting paid') }}
 {{ test_note(b) }}
-<section class="panel">
-  <div class="section-head"><h2>Stripe</h2><span class="tag {{ 'ok' if b.stripe_mode == 'live' else 'warn' if b.stripe_mode else '' }}">{{ {'live': 'Connected', 'test': 'Test mode'}.get(b.stripe_mode, 'Not connected') }}</span></div>
-  <p class="muted">Each invoice gets a Pay button that opens Stripe's own page. Card and bank numbers never reach this app. Stripe takes its fee from each payment and deposits the rest in your bank.</p>
-  {% if b.stripe_status %}<p class="notice error"><span>{{ b.stripe_status }}</span></p>{% elif b.stripe_checked %}<p class="muted small-note">Last checked {{ b.stripe_checked|when }}.</p>{% endif %}
-  <form class="form-grid" method="post" action="{{ url_for('admin_business_payments') }}" autocomplete="off">{{ csrf() }}<input type="hidden" name="business" value="{{ b.id }}">
-    <label>Clients can pay by<select name="methods">{% for k, t in [('both', 'Bank transfer or card'), ('bank', 'Bank transfer only (lowest fee)'), ('card', 'Card only')] %}<option value="{{ k }}" {% if b.stripe_methods == k %}selected{% endif %}>{{ t }}</option>{% endfor %}</select></label>
-    <label>{{ 'Replace the key' if b.stripe_mode else 'Restricted key' }}<input name="key" type="password" maxlength="300" autocomplete="new-password" placeholder="{{ 'Leave blank to keep the current key' if b.stripe_mode else 'rk_test_… or rk_live_…' }}"></label>
-    <div class="wide"><button class="primary">Save</button></div></form>
-  {% if b.stripe_mode %}<form method="post" action="{{ url_for('admin_business_payments') }}" data-confirm="Disconnect Stripe from {{ b.name }}?">{{ csrf() }}<input type="hidden" name="business" value="{{ b.id }}"><button class="quiet" name="action" value="remove">Disconnect Stripe</button></form>{% endif %}
+<section class="panel" id="direct">
+  <h2>Zelle and Venmo</h2>
+  <p class="muted">Shown on every invoice. The money goes straight to you, so the app can't see it arrive. When a Zelle or Venmo deposit for the same amount reaches a synced account, the invoice asks you to confirm it.</p>
+  <form class="form-grid" method="post" action="{{ url_for('admin_business_payments') }}" autocomplete="off">{{ start() }}
+    <label>Zelle email or mobile number<input name="zelle" maxlength="254" value="{{ to.zelle }}"></label>
+    <label>Name clients see in Zelle (optional)<input name="zelle_name" maxlength="80" value="{{ to.zelle_name }}"></label>
+    <label>Venmo username<input name="venmo" maxlength="31" placeholder="@your-business" value="{{ '@' ~ to.venmo if to.venmo else '' }}"></label>
+    <div class="wide"><button class="primary" name="action" value="direct">Save</button></div></form>
+  <p class="muted small-note">Use a Venmo business profile for business payments, and check that your bank allows Zelle for business. Clear a box to take it off invoices.</p>
 </section>
-<section class="panel">
-  <h2>How to connect</h2>
-  <ol>
-    <li>Create an account at stripe.com and finish its business and bank details.</li>
-    <li>In Stripe, turn on ACH Direct Debit under payment methods if you want bank transfers.</li>
-    <li>Under Developers → API keys, create a <strong>restricted key</strong>. Give it <strong>Write</strong> for Products, Prices and Payment Links, and <strong>Read</strong> for Checkout Sessions, PaymentIntents, Charges and Balance transactions. Leave everything else at None.</li>
-    <li>Start with a <strong>test</strong> key, send yourself an invoice and pay it with one of Stripe's test cards. Then replace it with a live key.</li>
-  </ol>
-  <p class="muted">The key is stored encrypted and is never shown again.</p>
+<section class="panel" id="online">
+  <h2>Pay button</h2>
+  <p class="muted">Connect one service to put a Pay button on invoices. Clients pay on its own page, so card and bank numbers never reach this app, and payments and fees are recorded for you. Only one can be connected at a time, so an invoice never has two Pay pages. If a client pays another way, record it on the invoice and its Pay button is turned off.</p>
+  {% if b.stripe_status %}<p class="notice error"><span>{{ b.stripe_status }}</span></p>{% elif b.service and b.stripe_checked %}<p class="muted small-note">{{ b.service }} last checked {{ b.stripe_checked|when }}.</p>{% endif %}
+  <details class="biz-add" {% if b.service == 'PayPal' %}open{% endif %}><summary><strong>PayPal</strong> {{ state('PayPal') }}</summary>
+    <p class="muted">PayPal's page can offer PayPal, Venmo, cards and bank payment. PayPal decides which ones each client sees. The money goes to your PayPal balance, and you move it to your bank.</p>
+    <form class="form-grid" method="post" action="{{ url_for('admin_business_payments') }}" autocomplete="off">{{ start() }}
+      <label>Mode<select name="mode"><option value="test">Practice (Sandbox)</option><option value="live" {% if b.service == 'PayPal' and b.stripe_mode == 'live' %}selected{% endif %}>Live</option></select></label>
+      <label>Client ID<input name="client_id" maxlength="200" required autocomplete="off"></label>
+      <label>Secret<input name="secret" type="password" maxlength="200" required autocomplete="new-password"></label>
+      <div class="wide"><button class="primary" name="action" value="paypal">{{ 'Replace PayPal details' if b.service == 'PayPal' else 'Connect PayPal' }}</button></div></form>
+    {{ disconnect('PayPal') }}
+    <h3>How to connect</h3>
+    <ol>
+      <li>Open a PayPal <strong>Business</strong> account, then sign in at developer.paypal.com with it.</li>
+      <li>Under Apps &amp; Credentials, choose <strong>Sandbox</strong> and create an app. Make sure Invoicing is on for it, and Transaction search too if it's offered, so fees can be looked up.</li>
+      <li>Paste its client ID and secret here with <strong>Practice</strong> chosen. Send yourself an invoice and pay it with the sandbox personal account PayPal gives you.</li>
+      <li>Then create an app under <strong>Live</strong> and connect that one here.</li>
+    </ol></details>
+  <details class="biz-add" {% if b.service == 'Stripe' %}open{% endif %}><summary><strong>Stripe</strong> {{ state('Stripe') }}</summary>
+    <p class="muted">Stripe's page takes cards and bank transfers. Stripe takes its fee from each payment and deposits the rest in your bank.</p>
+    <form class="form-grid" method="post" action="{{ url_for('admin_business_payments') }}" autocomplete="off">{{ start() }}
+      <label>Clients can pay by<select name="methods">{% for k, t in [('both', 'Bank transfer or card'), ('bank', 'Bank transfer only (lowest fee)'), ('card', 'Card only')] %}<option value="{{ k }}" {% if b.stripe_methods == k %}selected{% endif %}>{{ t }}</option>{% endfor %}</select></label>
+      <label>{{ 'Replace the key' if b.service == 'Stripe' else 'Restricted key' }}<input name="key" type="password" maxlength="300" autocomplete="new-password" {% if b.service != 'Stripe' %}required{% endif %} placeholder="{{ 'Leave blank to keep the current key' if b.service == 'Stripe' else 'rk_test_… or rk_live_…' }}"></label>
+      <div class="wide"><button class="primary">{{ 'Save' if b.service == 'Stripe' else 'Connect Stripe' }}</button></div></form>
+    {{ disconnect('Stripe') }}
+    <h3>How to connect</h3>
+    <ol>
+      <li>Create an account at stripe.com and finish its business and bank details.</li>
+      <li>In Stripe, turn on ACH Direct Debit under payment methods if you want bank transfers.</li>
+      <li>Under Developers → API keys, create a <strong>restricted key</strong>. Give it <strong>Write</strong> for Products, Prices and Payment Links, and <strong>Read</strong> for Checkout Sessions, PaymentIntents, Charges and Balance transactions. Leave everything else at None.</li>
+      <li>Start with a <strong>test</strong> key, send yourself an invoice and pay it with one of Stripe's test cards. Then replace it with a live key.</li>
+    </ol></details>
+  <p class="muted small-note">Keys are stored encrypted and never shown again.</p>
 </section>
 {% endblock %}

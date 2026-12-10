@@ -730,7 +730,7 @@ CREATE TABLE IF NOT EXISTS invoice_line (
     rate BIGINT NOT NULL,
     amount BIGINT NOT NULL
 );
--- Stripe payment links made for an invoice. state is '', 'processing', 'failed', 'returned' or 'paid'.
+-- Pages at Stripe (ids start plink_) or PayPal where an invoice can be paid. state is '', 'processing', 'failed', 'returned' or 'paid'.
 CREATE TABLE IF NOT EXISTS invoice_link (
     id TEXT PRIMARY KEY,
     invoice TEXT NOT NULL REFERENCES invoice(id),
@@ -740,7 +740,7 @@ CREATE TABLE IF NOT EXISTS invoice_link (
     state TEXT NOT NULL DEFAULT '',
     created TEXT NOT NULL
 );
--- reference is Stripe's payment id, or the row's own id for payments entered by hand. entry is the bank deposit.
+-- reference is Stripe's payment id, PayPal's invoice id, or the row's own id for payments entered by hand. entry is the bank deposit.
 CREATE TABLE IF NOT EXISTS invoice_payment (
     id TEXT PRIMARY KEY,
     invoice TEXT NOT NULL REFERENCES invoice(id),
@@ -952,4 +952,13 @@ CREATE INDEX IF NOT EXISTS business_document_business ON business_document(busin
 CREATE TABLE IF NOT EXISTS business_document_file (
     document TEXT PRIMARY KEY REFERENCES business_document(id) ON DELETE CASCADE,
     content BYTEA NOT NULL
+);
+-- Where clients can send money directly, shown on invoices. The business table's stripe_ columns are for whichever
+-- service makes the Pay button, so for PayPal stripe_secret holds its encrypted client ID and secret.
+CREATE TABLE IF NOT EXISTS business_pay_to (
+    business TEXT PRIMARY KEY REFERENCES business(id),
+    zelle TEXT NOT NULL DEFAULT '',
+    zelle_name TEXT NOT NULL DEFAULT '',
+    venmo TEXT NOT NULL DEFAULT '',
+    updated TEXT NOT NULL
 );

@@ -1,12 +1,13 @@
 """Business: side gigs with their own clients, invoices, retainers and payments.
 
 ``register`` adds the pages and the daily ``invoices`` command. Invoice arithmetic and the PDF are in
-invoicing.py, Stripe calls in stripepay.py. Nothing is emailed to a client unless someone presses Send,
+invoicing.py, Stripe calls in stripepay.py, PayPal calls in paypalpay.py. Nothing is emailed to a client unless someone presses Send,
 turns on a retainer's automatic sending, or turns on late reminders. Taxes, profit, billable extras and
 renewals are in bizbooks.py.
 """
 import re
 from itertools import zip_longest
+from urllib.parse import urlencode
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from uuid import uuid4
@@ -14,12 +15,13 @@ from uuid import uuid4
 import click
 from flask import abort, flash, g, has_request_context, redirect, render_template, request, session, url_for
 
-from . import bizbooks, bizdocs, invoicing, mailer, stripepay
+from . import bizbooks, bizdocs, invoicing, mailer, paypalpay, stripepay
 from .finance import cents, label, merchant_key, next_due
 from .invoicing import CADENCES, nice, usd
 
 REMIND_AFTER, REMIND_EVERY, REMIND_MAX = 3, 7, 3  # days past due, days between, most per invoice
 WATCH_DAYS = 120  # how long a payment link is checked after it was made, to notice returned payments
+PAY_ERRORS = (stripepay.StripeError, paypalpay.PayPalError)
 LINES = 3  # blank rows on a new invoice; "Add a line" adds more
 
 
@@ -138,7 +140,7 @@ def register(app, ctx):
                                  (SELECT COALESCE(SUM(amount), 0) FROM invoice_line WHERE invoice_line.invoice=invoice.id)))""",
                               today=today):
             who = f"Invoice {i['number']} · {i['client_name']}"
-            detail = None
+            detail, deposits = None, likely_deposits(i)
             if i["send_error"]:
                 detail = f"Not sent: {i['send_error']}" if i["status"] == "draft" else i["send_error"]
             elif i["state"] == "draft":
@@ -147,10 +149,12 @@ def register(app, ctx):
                 detail = "Sending was interrupted. Check whether the client got it, then send it again if not"
             elif i["state"] != "paid" and i["pay_state"] in ("failed", "returned"):
                 detail = f"The payment of {usd(i['balance'])} didn't go through. Send the invoice again for a new pay link"
+            elif deposits:
+                detail = f"A {deposits[0]['method']} deposit of {usd(i['balance'])} on {nice(deposits[0]['posted'])} may have paid this. Open it to confirm"
             elif i["state"] == "overdue":
                 detail = f"{usd(i['balance'])} was due {nice(i['due'])}"
             if detail:
-                out.append(dict(key=f"{i['id']}:{i['state']}:{i['pay_state']}", title=who, detail=detail,
+                out.append(dict(key=f"{i['id']}:{i['state']}:{i['pay_state']}" + (f":{deposits[0]['id'][:12]}" if deposits else ""), title=who, detail=detail,
                                 url=url("invoice_page", invoice_id=i["id"])))
         return out + books.attention(today)
 
@@ -159,8 +163,48 @@ def register(app, ctx):
         return url_for(endpoint, **values) if has_request_context() else None
 
     # ---------------------------------------------------------------- invoices
-    def stripe_key(b):
+    def pay_key(b):
         return ctx.cipher.decrypt(b["stripe_secret"].encode()).decode() if b["stripe_secret"] else None
+
+    def service(b):
+        """Who makes the Pay button: 'Stripe', 'PayPal' or None. A business has one at a time, so an invoice never
+        has two live pay pages. The stripe_ columns are for either one."""
+        key = pay_key(b)
+        return None if not key else "PayPal" if key.startswith("paypal:") else "Stripe"
+
+    def link_service(link_id):
+        return "Stripe" if link_id.startswith("plink_") else "PayPal"
+
+    def provider(name):
+        return paypalpay if name == "PayPal" else stripepay
+
+    def pay_to(business_id):
+        row = sql("SELECT * FROM business_pay_to WHERE business=?", (business_id,)).fetchone()
+        return dict(row) if row else dict(zelle="", zelle_name="", venmo="")
+
+    def direct_ways(invoice, business_id):
+        """How to pay without the Pay button, as (name, where, link or None). Test invoices get no working link."""
+        to, owed, out = pay_to(business_id), max(0, invoice["total"] - invoice["paid"]), []
+        if owed and to["zelle"]:
+            out.append(("Zelle", to["zelle"] + (f" ({to['zelle_name']})" if to["zelle_name"] else ""), None))
+        if owed and to["venmo"]:
+            out.append(("Venmo", "@" + to["venmo"], None if invoice["test"] else f"https://venmo.com/{to['venmo']}?" + urlencode(
+                dict(txn="pay", amount=f"{owed / 100:.2f}", note=f"Invoice {invoice['number']}"))))
+        return out
+
+    def likely_deposits(invoice):
+        """Zelle and Venmo deposits for exactly what an invoice is owed, not yet used for anything. The banks don't
+        say which invoice they're for, so a person confirms."""
+        if invoice["status"] != "sent" or invoice["test"] or not invoice["balance"]:
+            return []
+        rows = sql("""SELECT entry.id, entry.posted, entry.memo, entry.amount, account.name AS account_name FROM entry
+                      JOIN account ON account.id=entry.account LEFT JOIN excluded_entry ON excluded_entry.entry=entry.id
+                      WHERE excluded_entry.entry IS NULL AND entry.amount=? AND entry.posted>=?
+                      AND (LOWER(entry.memo) LIKE ? OR LOWER(entry.memo) LIKE ?)
+                      AND entry.id NOT IN (SELECT entry FROM invoice_payment WHERE entry IS NOT NULL)
+                      AND entry.id NOT IN (SELECT entry FROM business_income) ORDER BY entry.posted""",
+                   (invoice["balance"], invoice["issued"], "%zelle%", "%venmo%"))
+        return [dict(r, method="Zelle" if "zelle" in r["memo"].casefold() else "Venmo") for r in rows]
 
     def new_invoice(b, client, issued, lines, created_by, note="", schedule=None, due=None, auto=0):
         """Insert a draft and return its id, or None if this schedule date already has one."""
@@ -205,30 +249,33 @@ def register(app, ctx):
                 raise ValueError(f"{description} is already on another invoice.")
 
     def turn_off_links(invoice, b):
-        """Stop every open pay link, so an invoice can't be paid twice. Raises StripeError if one can't be."""
+        """Stop every open pay link, so an invoice can't be paid twice. Raises one of PAY_ERRORS if one can't be."""
         for link in list(sql("SELECT * FROM invoice_link WHERE invoice=? AND active=1", (invoice["id"],))):
-            key = stripe_key(b)
-            if not key or bool(invoice["test"]) != (b["stripe_mode"] == "test"):
-                raise ValueError("This invoice has a pay link from a Stripe key that isn't connected any more. "
-                                 "Turn the link off in Stripe, or connect that key again first.")
-            stripepay.turn_off(key, link["id"])
+            key, name = pay_key(b), link_service(link["id"])
+            if service(b) != name or bool(invoice["test"]) != (b["stripe_mode"] == "test"):
+                raise ValueError(f"This invoice has a pay link from a {name} connection that isn't there any more. "
+                                 f"Turn the link off in {name}, or connect it again first.")
+            provider(name).turn_off(key, link["id"])
             sql("UPDATE invoice_link SET active=0 WHERE id=?", (link["id"],))
-            db().commit()  # it is off at Stripe whatever happens next
+            db().commit()  # it is off there whatever happens next
 
     def pay_link(invoice, b):
-        """The invoice's pay link for what is still owed, made when needed. None without Stripe."""
-        key = stripe_key(b)
+        """The invoice's pay link for what is still owed, made when needed. None without Stripe or PayPal."""
+        key = pay_key(b)
         if not key:
             return None
         link = sql("SELECT * FROM invoice_link WHERE invoice=? AND active=1 AND state='' ORDER BY created DESC",
                    (invoice["id"],)).fetchone()
-        if link and link["amount"] == invoice["balance"]:
+        if link and link["amount"] == invoice["balance"] and link_service(link["id"]) == service(b):
             return link["url"]
         turn_off_links(invoice, b)
-        attempt = sql("SELECT COUNT(*) AS n FROM invoice_link WHERE invoice=?", (invoice["id"],)).fetchone()["n"]
-        link_id, link_url = stripepay.create_link(
-            key, invoice["id"], f"{b['name']} invoice {invoice['number']}", invoice["balance"], b["stripe_methods"],
-            f"{attempt}-{invoice['balance']}-{b['stripe_methods']}")
+        title = f"{b['name']} invoice {invoice['number']}"
+        if service(b) == "PayPal":
+            link_id, link_url = paypalpay.create_link(key, invoice["number"], title, invoice["balance"])
+        else:
+            attempt = sql("SELECT COUNT(*) AS n FROM invoice_link WHERE invoice=?", (invoice["id"],)).fetchone()["n"]
+            link_id, link_url = stripepay.create_link(key, invoice["id"], title, invoice["balance"], b["stripe_methods"],
+                                                      f"{attempt}-{invoice['balance']}-{b['stripe_methods']}")
         sql("INSERT INTO invoice_link (id, invoice, url, amount, created) VALUES (?, ?, ?, ?, ?)",
             (link_id, invoice["id"], link_url, invoice["balance"], stamp()))
         db().commit()
@@ -258,7 +305,7 @@ def register(app, ctx):
         try:
             link = pay_link(invoice, b)
             reminder = kind == "reminder"
-            lines, design = invoice_lines(invoice_id), get_design(b["id"])
+            lines, design, ways = invoice_lines(invoice_id), get_design(b["id"]), direct_ways(invoice, b["id"])
             subject = (f"{'[Test] ' if invoice['test'] else ''}{'Reminder: invoice' if reminder else 'Invoice'} "
                        f"{invoice['number']} from {b['name']}")
             opening = (f"A friendly reminder that invoice {invoice['number']} was due {nice(invoice['due'])}. If you've already "
@@ -267,16 +314,17 @@ def register(app, ctx):
                        + (design["message"] or "Thank you for your business."))
             body = "\n\n".join(p for p in (
                 opening, "\n".join(f"{l['description']}{' - ' + l['detail'] if l['detail'] else ''}: {usd(l['amount'])}" for l in lines),
-                f"Amount due: {usd(invoice['balance'])}", f"Pay online: {link}" if link else "", invoice["note"], b["pay_note"],
+                f"Amount due: {usd(invoice['balance'])}", f"Pay online: {link}" if link else "",
+                "\n".join(f"{name}: {where}{' ' + pay if pay else ''}" for name, where, pay in ways), invoice["note"], b["pay_note"],
                 "\n".join(p for p in (b["name"], b["phone"], b["email"]) if p)) if p) + "\n"
             refused = ctx.send_mail(", ".join(everyone), subject, body,
                           html=render_template("email/invoice.html", b=b, invoice=invoice, lines=lines, link=link,
-                                               opening=opening, title=subject, due=nice(invoice["due"]), design=design,
+                                               ways=ways, service=service(b), opening=opening, title=subject, due=nice(invoice["due"]), design=design,
                                                accent=invoicing.text_color(design), on_accent=invoicing.on_color(invoicing.text_color(design))),
                           attachments=[(re.sub(r"[^A-Za-z0-9._-]+", "-", f"Invoice-{invoice['number']}") + ".pdf",
-                                        invoicing.pdf(b, invoice, lines, link, design), "application/pdf")],
+                                        invoicing.pdf(b, invoice, lines, link, design, ways), "application/pdf")],
                           sender_name=b["name"], reply_to=b["email"], pictures=[("logo", design["logo"])] if design["logo"] else [])
-        except (stripepay.StripeError, mailer.MailError, ValueError) as exc:
+        except (mailer.MailError, ValueError) as exc:  # PAY_ERRORS are ValueErrors
             db().rollback()
             if first:
                 sql("UPDATE invoice SET status='draft', test=0, send_error=? WHERE id=?", (str(exc)[:300], invoice_id))
@@ -292,25 +340,25 @@ def register(app, ctx):
         return to
 
     def check_payments(actor=None, business=None, invoice=None):
-        """Ask Stripe about every open or recent pay link. Returns the invoice numbers newly paid."""
+        """Ask Stripe or PayPal about every open or recent pay link. Returns the invoice numbers newly paid."""
         paid_now, since = [], (datetime.now(timezone.utc) - timedelta(days=WATCH_DAYS)).isoformat()
         for b in businesses():
             if not b["stripe_secret"] or business not in (None, b["id"]):
                 continue
             problem = ""
             try:
-                key = stripe_key(b)
+                key, name = pay_key(b), service(b)
                 for link in list(sql("""SELECT invoice_link.*, invoice.number, invoice.status AS invoice_status FROM invoice_link
                                         JOIN invoice ON invoice.id=invoice_link.invoice
                                         WHERE invoice.business=? AND invoice.test=? AND invoice_link.state NOT IN ('failed','returned')
                                         AND (invoice_link.created>=? OR (invoice_link.active=1 AND invoice_link.state<>'paid'))""",
                                      (b["id"], int(b["stripe_mode"] == "test"), since))):
-                    if invoice not in (None, link["invoice"]):
+                    if invoice not in (None, link["invoice"]) or link_service(link["id"]) != name:
                         continue
-                    result = stripepay.outcome(key, link["id"])
+                    result = provider(name).outcome(key, link["id"])
                     state = result["state"]
                     if state == "paid":
-                        paid_on = datetime.fromtimestamp(result["created"]).date().isoformat()
+                        paid_on = result.get("paid_on") or datetime.fromtimestamp(result["created"]).date().isoformat()
                         sql("""INSERT INTO invoice_payment (id, invoice, paid_on, amount, fee, method, reference, created)
                                VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (reference)
                                DO UPDATE SET amount=excluded.amount, fee=COALESCE(excluded.fee, invoice_payment.fee)""",
@@ -324,11 +372,13 @@ def register(app, ctx):
                     elif state == "returned":
                         sql("DELETE FROM invoice_payment WHERE reference=?", (result["reference"],))
                         audit("Invoice payment returned", link["number"], actor=actor)
-                    if state != link["state"]:
+                    if state == "canceled":  # turned off at PayPal; sending the invoice again makes a new one
+                        sql("UPDATE invoice_link SET active=0 WHERE id=?", (link["id"],))
+                    elif state != link["state"]:
                         # A link works once, so anything but an unused one is finished.
                         sql("UPDATE invoice_link SET state=?, active=? WHERE id=?", (state, 0 if state else link["active"], link["id"]))
                     db().commit()
-            except stripepay.StripeError as exc:
+            except PAY_ERRORS as exc:
                 db().rollback()
                 problem = str(exc)[:300]
             sql("UPDATE business SET stripe_status=?, stripe_checked=? WHERE id=?", (problem, stamp(), b["id"]))
@@ -337,23 +387,26 @@ def register(app, ctx):
         return paid_now
 
     def match_deposits(actor=None):
-        """Tie payments to the bank deposits they arrived as. Stripe deposits what is left after its fee. Only a
-        single clear match counts, and one deposit is never used twice."""
+        """Tie payments to the bank deposits they arrived as. Stripe and PayPal pass on what is left after
+        their fee. Only a single clear match counts, and one deposit is never used twice."""
         for p in list(sql("""SELECT invoice_payment.*, invoice.number FROM invoice_payment
                              JOIN invoice ON invoice.id=invoice_payment.invoice LEFT JOIN entry ON entry.id=invoice_payment.entry
                              WHERE invoice.test=0 AND entry.id IS NULL ORDER BY invoice_payment.paid_on""")):
-            stripe = p["method"].endswith("(Stripe)")
-            if stripe and p["fee"] is None:
+            online = None if p["reference"] == p["id"] else "stripe" if p["method"].endswith("(Stripe)") else "paypal"
+            if p["fee"] is None:
                 continue
             paid = date.fromisoformat(p["paid_on"])
-            found = list(sql("""SELECT entry.id, entry.category, entry.account, entry.memo FROM entry
+            found = list(sql("""SELECT entry.id, entry.category, entry.account, entry.memo, account.kind FROM entry
+                                JOIN account ON account.id=entry.account
                                 LEFT JOIN excluded_entry ON excluded_entry.entry=entry.id
                                 WHERE excluded_entry.entry IS NULL AND entry.amount=? AND entry.posted BETWEEN ? AND ?
                                 AND entry.id NOT IN (SELECT entry FROM invoice_payment WHERE entry IS NOT NULL)""",
-                             (p["amount"] - (p["fee"] or 0), (paid - timedelta(days=0 if stripe else 5)).isoformat(),
+                             (p["amount"] - (p["fee"] or 0), (paid - timedelta(days=0 if online else 5)).isoformat(),
                               (paid + timedelta(days=14)).isoformat())))
-            if stripe:
-                found = [e for e in found if "stripe" in e["memo"].casefold()]
+            if online:
+                # A PayPal account kept in the app gets the money first; its transfer to the bank is a second entry.
+                found = [e for e in found if online == "paypal" and e["kind"] == "PayPal"] or \
+                        [e for e in found if online in e["memo"].casefold()]
             if len(found) != 1:
                 continue
             entry = found[0]
@@ -364,7 +417,7 @@ def register(app, ctx):
         db().commit()
 
     def run_schedules(today, actor):
-        """Make every repeating invoice that has come due, and email the automatic ones. A business in Stripe
+        """Make every repeating invoice that has come due, and email the automatic ones. A business in
         test mode is skipped, so a real client is never billed with a test link. Returns (sent, problems)."""
         sent, problems = [], []
         for s in list(sql("""SELECT invoice_schedule.* FROM invoice_schedule JOIN business ON business.id=invoice_schedule.business
@@ -391,8 +444,8 @@ def register(app, ctx):
         for i in invoice_rows("invoice.status='sent' AND invoice.test=0 AND business.remind=1 AND business.active=1 "
                               "AND business.stripe_mode<>'test' AND invoice.due<=?",
                               ((today - timedelta(days=REMIND_AFTER)).isoformat(),), today):
-            # A client whose payment failed needs a person to look first.
-            if i["state"] != "overdue" or i["pay_state"] in ("failed", "returned"):
+            # A failed payment needs a person to look first, and so does a deposit that may have paid it.
+            if i["state"] != "overdue" or i["pay_state"] in ("failed", "returned") or likely_deposits(i):
                 continue
             past = [r["sent"] for r in sql("SELECT sent FROM invoice_email WHERE invoice=? ORDER BY sent", (i["id"],))]
             count = sql("SELECT COUNT(*) AS n FROM invoice_email WHERE invoice=? AND kind='reminder'", (i["id"],)).fetchone()["n"]
@@ -417,7 +470,7 @@ def register(app, ctx):
         late, more = ([], []) if blocked else run_reminders(today, actor)  # never chase someone who may have paid
         for number, to in sent + late:
             click.echo(f"{number}: emailed to {to}")
-        for problem in problems + more + [f"{name}: couldn't check Stripe for payments" for name in blocked]:
+        for problem in problems + more + [f"{name}: couldn't check for online payments" for name in blocked]:
             click.echo(problem, err=True)
         if problems or more or blocked:
             raise SystemExit(1)
@@ -505,7 +558,7 @@ def register(app, ctx):
 
     # ---------------------------------------------------------------- pages
     def page(template, b, **values):
-        return show(template, b=b, businesses=businesses(), mail_ready=bool(ctx.mail_config()), **values)
+        return show(template, b=dict(b, service=service(b)) if b else b, businesses=businesses(), mail_ready=bool(ctx.mail_config()), **values)
 
     @app.route("/business", methods=["GET", "POST"])
     def business_home():
@@ -543,8 +596,8 @@ def register(app, ctx):
                AND entry.posted BETWEEN ? AND ?
                AND entry.id NOT IN (SELECT entry FROM invoice_payment WHERE entry IS NOT NULL) ORDER BY entry.posted DESC""",
             (f"{year}-01-01", f"{year}-12-31"))]
-        if b["stripe_secret"]:  # Stripe deposits are already counted through the invoices they paid
-            deposits = [d for d in deposits if d["counted"] or "stripe" not in d["memo"].casefold()]
+        if b["stripe_secret"]:  # its deposits are already counted through the invoices they paid
+            deposits = [d for d in deposits if d["counted"] or service(b).casefold() not in d["memo"].casefold()]
         return page("business_home.html", b, glance=books.glance(b, today), year=year, years=years[:4], income=money_in["income"], fees=money_in["fees"],
                     costs=sorted(costs.items(), key=lambda c: -c[1]), loose=sorted(loose.items(), key=lambda c: -c[1]),
                     spent=spent, waiting=waiting, owed=sum(i["balance"] for i in waiting), recent=invoices[:6], several=several,
@@ -639,7 +692,7 @@ def register(app, ctx):
                 sample = dict(number=f"{b['prefix']}{b['next_number']}", test=0, bill_to="Sample Client\n123 Main Street\nAnytown", paid=0,
                               issued=today.isoformat(), due=(today + timedelta(days=b["terms_days"])).isoformat(),
                               total=sum(l["amount"] for l in lines), note="A note to the client goes here.")
-                return app.response_class(invoicing.pdf(b, sample, lines, None, design), mimetype="application/pdf")
+                return app.response_class(invoicing.pdf(b, sample, lines, None, design, direct_ways(sample, b["id"])), mimetype="application/pdf")
 
             def save():
                 design = design_fields(request.form, saved)
@@ -714,34 +767,65 @@ def register(app, ctx):
                 open_links = sql("""SELECT COUNT(*) AS n FROM invoice_link JOIN invoice ON invoice.id=invoice_link.invoice
                                     WHERE invoice.business=? AND invoice.test=0 AND invoice.status='sent'
                                     AND (invoice_link.active=1 OR invoice_link.state='processing')""", (b["id"],)).fetchone()["n"]
-                key, methods = (request.form.get("key") or "").strip(), request.form.get("methods")
-                if request.form.get("action") == "remove":
+                form, was = request.form, service(b)
+                action = form.get("action")
+                if action == "direct":
+                    save_direct(b, form)
+                    return
+                if action == "remove":
                     if open_links:
                         raise ValueError("Some invoices still have a working pay link. Wait until they're paid, or void them first.")
                     sql("UPDATE business SET stripe_secret=NULL, stripe_mode='', stripe_status='' WHERE id=?", (b["id"],))
                     if b["stripe_mode"] == "test":
                         roll_forward(b["id"])
-                    audit("Stripe disconnected", b["name"])
-                    flash("Stripe is disconnected. Also delete the key in Stripe.", "success")
+                    audit(f"{was or 'Online payments'} disconnected", b["name"])
+                    flash(f"{was} is disconnected. Also delete its key there.", "success")
                     return
-                if methods not in stripepay.METHODS:
-                    raise ValueError("Choose how clients can pay.")
-                sql("UPDATE business SET stripe_methods=? WHERE id=?", (methods, b["id"]))
-                if key:
+                if action == "paypal":
+                    name, mode = "PayPal", form.get("mode")
+                    if mode not in paypalpay.HOSTS:
+                        raise ValueError("Choose Practice or Live.")
+                    key = paypalpay.pack(mode, (form.get("client_id") or "").strip(), (form.get("secret") or "").strip())
+                    if not key:
+                        raise ValueError("Paste both the client ID and the secret from PayPal's developer dashboard.")
+                else:
+                    name, key, methods = "Stripe", (form.get("key") or "").strip(), form.get("methods")
+                    if methods not in stripepay.METHODS:
+                        raise ValueError("Choose how clients can pay.")
+                    sql("UPDATE business SET stripe_methods=? WHERE id=?", (methods, b["id"]))
                     mode = stripepay.key_mode(key)
-                    if not mode:
+                    if key and not mode:
                         raise ValueError("That isn't a Stripe secret or restricted key. It starts with rk_ or sk_.")
-                    if mode == "test" and open_links:
-                        raise ValueError("Some invoices still have a working pay link, so test mode has to wait until they're paid.")
-                    stripepay.check(key)
+                if key:
+                    if open_links and (mode == "test" or was not in (None, name)):
+                        raise ValueError(f"Some invoices still have a working pay link, so {'test mode' if mode == 'test' else 'changing to ' + name} "
+                                         "has to wait until they're paid or voided.")
+                    provider(name).check(key)
                     if b["stripe_mode"] == "test" and mode == "live":
                         roll_forward(b["id"])
                     sql("UPDATE business SET stripe_secret=?, stripe_mode=?, stripe_status='', stripe_checked=? WHERE id=?",
                         (ctx.cipher.encrypt(key.encode()).decode(), mode, stamp(), b["id"]))
-                    audit("Stripe connected", f"{b['name']} · {mode} mode")
+                    audit(f"{name} connected", f"{b['name']} · {mode} mode")
                 flash("Payment settings saved.", "success")
             return mutation(save, "admin_business_payments", b=b["id"])
-        return page("business_payments.html", b)
+        return page("business_payments.html", b, to=pay_to(b["id"]))
+
+    def save_direct(b, form):
+        """Save where Zelle and Venmo payments go. Blank takes one off invoices."""
+        zelle, venmo = " ".join((form.get("zelle") or "").split()), (form.get("venmo") or "").strip().lstrip("@")
+        if zelle and not mailer.valid_address(zelle):
+            digits = re.sub(r"[\s().+-]", "", zelle)
+            digits = digits[1:] if len(digits) == 11 and digits[0] == "1" else digits
+            if not re.fullmatch(r"[0-9]{10}", digits):
+                raise ValueError("Enter the email address or US mobile number you use with Zelle.")
+            zelle = f"({digits[:3]}) {digits[3:6]}-{digits[6:]}"
+        if venmo and not re.fullmatch(r"[A-Za-z0-9_-]{5,30}", venmo):
+            raise ValueError("Enter your Venmo username, like @your-business.")
+        sql("""INSERT INTO business_pay_to VALUES (?, ?, ?, ?, ?) ON CONFLICT (business) DO UPDATE SET zelle=excluded.zelle,
+               zelle_name=excluded.zelle_name, venmo=excluded.venmo, updated=excluded.updated""",
+            (b["id"], zelle, " ".join((form.get("zelle_name") or "").split())[:80], venmo, stamp()))
+        audit("Zelle and Venmo details saved", b["name"])
+        flash("Saved. Invoices you send from now on show these.", "success")
 
     @app.route("/business/clients", methods=["GET", "POST"])
     def business_clients():
@@ -882,7 +966,7 @@ def register(app, ctx):
                FROM invoice_payment LEFT JOIN entry ON entry.id=invoice_payment.entry LEFT JOIN account ON account.id=entry.account
                WHERE invoice_payment.invoice=? ORDER BY paid_on""", (invoice_id,))]
         return page("invoice.html", b, invoice=invoice, groups=invoicing.groups(invoice_lines(invoice_id)), payments=payments,
-                    quantity=invoicing.quantity_text, to=recipients(invoice),
+                    quantity=invoicing.quantity_text, to=recipients(invoice), likely=likely_deposits(invoice),
                     waiting=extra_lines(invoice["client"]) if invoice["status"] == "draft" else [],
                     emails=list(sql("SELECT * FROM invoice_email WHERE invoice=? ORDER BY sent DESC", (invoice_id,))))
 
@@ -913,7 +997,8 @@ def register(app, ctx):
     def invoice_pdf(invoice_id):
         invoice = get_invoice(invoice_id)
         response = app.response_class(invoicing.pdf(get_row("business", invoice["business"]), invoice, invoice_lines(invoice_id),
-                                                    invoice["pay_url"], get_design(invoice["business"])), mimetype="application/pdf")
+                                                    invoice["pay_url"], get_design(invoice["business"]),
+                                                    direct_ways(invoice, invoice["business"])), mimetype="application/pdf")
         name = re.sub(r"[^A-Za-z0-9._-]+", "-", invoice["number"])
         response.headers["Content-Disposition"] = f'inline; filename="Invoice-{name}.pdf"'
         return response
@@ -923,7 +1008,7 @@ def register(app, ctx):
         if sql("SELECT 1 FROM invoice_link WHERE invoice=? AND (active=1 OR state='processing')", (invoice["id"],)).fetchone():
             check_payments(g.user["username"], b["id"], invoice["id"])
             if get_row("business", b["id"])["stripe_status"]:
-                raise ValueError("Couldn't check Stripe for a payment first, so nothing was changed. Try again in a few minutes.")
+                raise ValueError("Couldn't check for an online payment first, so nothing was changed. Try again in a few minutes.")
             invoice = get_invoice(invoice["id"])
             if invoice["state"] in ("paid", "processing"):
                 raise ValueError(f"The client already paid online, so nothing was changed ({invoice['state_name'].lower()}).")
@@ -961,19 +1046,34 @@ def register(app, ctx):
                     raise ValueError("Choose how it was paid.")
                 if amount > invoice["balance"]:
                     raise ValueError(f"That's more than the {usd(invoice['balance'])} still owed.")
+                fee = cents(request.form.get("fee") or "0")
+                if not 0 <= fee < amount:
+                    raise ValueError("Enter the fee as an amount less than the payment, or leave it blank.")
+                deposit = request.form.get("deposit") or None
+                if deposit and deposit not in [d["id"] for d in likely_deposits(invoice)]:
+                    raise ValueError("That deposit was already used. Nothing was changed.")
                 invoice = settle_first(invoice, b)
                 payment = uuid4().hex
-                sql("""INSERT INTO invoice_payment (id, invoice, paid_on, amount, fee, method, reference, created)
-                       VALUES (?, ?, ?, ?, 0, ?, ?, ?)""", (payment, invoice_id, paid_on, amount, method, payment, stamp()))
+                sql("""INSERT INTO invoice_payment (id, invoice, paid_on, amount, fee, method, reference, entry, created)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""", (payment, invoice_id, paid_on, amount, fee, method, payment, deposit, stamp()))
+                if deposit:
+                    sql("UPDATE entry SET category='Income' WHERE id=? AND category='Uncategorized'", (deposit,))
                 sql("UPDATE invoice SET status='sent', auto=0, send_error='' WHERE id=?", (invoice_id,))
                 audit("Invoice payment recorded", f"{invoice['number']} · {usd(amount)} · {method}")
                 match_deposits()
                 flash("Payment recorded." + (" The old pay link is off; send the invoice again for one with the new balance."
                                              if b["stripe_secret"] and amount < invoice["balance"] else ""), "success")
+            elif action == "fee":
+                fee = cents(request.form.get("fee") or "")
+                if not sql("UPDATE invoice_payment SET fee=? WHERE id=? AND invoice=? AND fee IS NULL AND amount>? AND ?>=0",
+                           (fee, request.form.get("payment", ""), invoice_id, fee, fee)).rowcount:
+                    raise ValueError("Enter the fee as an amount less than the payment.")
+                audit("Invoice payment fee entered", f"{invoice['number']} · {usd(fee)}")
+                match_deposits()
             elif action == "unpay":
                 if not sql("DELETE FROM invoice_payment WHERE id=? AND invoice=? AND reference=id",
                            (request.form.get("payment", ""), invoice_id)).rowcount:
-                    raise ValueError("Online payments can only be refunded in Stripe.")
+                    raise ValueError("Online payments can only be refunded where they were made.")
                 audit("Invoice payment removed", invoice["number"])
             elif action == "void":
                 if invoice["paid"] or invoice["status"] not in ("sent", "sending"):

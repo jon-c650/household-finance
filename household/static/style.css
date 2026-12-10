@@ -1046,6 +1046,7 @@ a.plan-card:hover { border-color: var(--brand); }
 .biz-row .sub-edit { flex: 0 0 auto; }
 .biz-row .sub-edit[open] { flex: 1 0 100%; }
 .biz-add { margin-top: 1rem; }
+input.biz-fee:not([type=hidden]):not([type=checkbox]):not([type=radio]) { width: 6.5rem; }
 .biz-billto { white-space: pre-line; overflow-wrap: anywhere; }
 .biz-pick { cursor: pointer; }
 .biz-pick small { display: block; }
