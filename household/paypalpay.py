@@ -25,7 +25,8 @@ GONE = ("CANCELLED", "AUTO_CANCELLED")
 REFUNDED = ("REFUNDED", "MARKED_AS_REFUNDED", "REFUNDED_EXTERNAL")
 PAID = ("PAID", "PARTIALLY_PAID", "MARKED_AS_PAID", "PAID_EXTERNAL", "PARTIALLY_REFUNDED")
 METHODS = {"BANK_TRANSFER": "Bank transfer (PayPal)", "CREDIT_CARD": "Card (PayPal)", "DEBIT_CARD": "Card (PayPal)"}
-_tokens = {}
+INVOICING = "https://uri.paypal.com/services/invoicing"
+_tokens = {}  # key: (token, when to stop using it, what PayPal lets it do, seconds PayPal said it had left)
 
 
 class PayPalError(ValueError):
@@ -48,21 +49,22 @@ def _send(url, method, headers, data=None):
     except urllib.error.HTTPError as exc:
         try:
             body = json.loads(exc.read(100_000))
+            name = str(body.get("name") or "")[:60]
             details = [d.get("description") or d.get("issue") for d in body.get("details") or []]
             message = next((d for d in details if d), None) or body.get("message") or body.get("error_description")
         except (ValueError, AttributeError, TypeError):
-            message = None
+            message, name = None, ""
         if exc.code == 401:
             message = "the client ID and secret were rejected. Check them, and that Practice or Live matches, under Business → Payments"
         elif exc.code == 403:
-            message = "this app isn't allowed to do that. Turn on Invoicing for it in PayPal's developer dashboard"
+            message = f"that isn't allowed ({': '.join(p for p in (name, str(message or '')[:200]) if p) or 'no reason given'})"
         raise PayPalError(f"PayPal said: {str(message or f'HTTP {exc.code}')[:300]}", exc.code) from exc
     except (OSError, ValueError) as exc:
         raise PayPalError("Couldn't reach PayPal. Try again in a few minutes.") from exc
 
 
 def _token(key):
-    token, until = _tokens.get(key, (None, 0))
+    token, until, *_ = _tokens.get(key, (None, 0))
     if time.time() < until:
         return token
     _, mode, client, secret = key.split(":")
@@ -71,7 +73,8 @@ def _token(key):
         "Content-Type": "application/x-www-form-urlencoded"}, b"grant_type=client_credentials")
     if not answer.get("access_token"):
         raise PayPalError("PayPal didn't accept the sign-in. Try again in a few minutes.")
-    _tokens[key] = answer["access_token"], time.time() + int(answer.get("expires_in") or 0) - 120
+    left = int(answer.get("expires_in") or 0)
+    _tokens[key] = answer["access_token"], time.time() + left - 120, str(answer.get("scope") or "").split(), left
     return answer["access_token"]
 
 
@@ -88,7 +91,21 @@ def call(key, method, path, body=None):
 def check(key):
     """Raise PayPalError unless the credentials work and can use invoices."""
     _tokens.pop(key, None)
-    call(key, "GET", "v2/invoicing/invoices?page=1&page_size=1")
+    try:
+        call(key, "GET", "v2/invoicing/invoices?page=1&page_size=1")
+    except PayPalError as exc:
+        if exc.code != 403 or key not in _tokens:  # refused before or while signing in
+            raise
+        _, _, allowed, left = _tokens.pop(key)
+        place = "Live" if key.split(":")[1] == "live" else "Sandbox"
+        if allowed and INVOICING not in allowed:
+            # PayPal can hand back an earlier sign-in, with what the app was allowed to do at that time.
+            hours = max(1, -(-left // 3600))
+            raise PayPalError(f"The ID and secret work, but PayPal hasn't given this app Invoicing yet. Check that Invoicing is on and saved for "
+                              f"this app under {place}. If it is, PayPal may still be using the app's earlier permissions: try again in about "
+                              f"{hours} hour{'s' if hours != 1 else ''}, or create a new {place} app with Invoicing on and use its ID and secret.", 403) from exc
+        raise PayPalError((f"The ID and secret work and the app has Invoicing, but {exc}. " if allowed else f"The ID and secret work, but {exc}. ")
+                          + "Check that it's a PayPal Business account with its email confirmed and nothing waiting for you in PayPal.", 403) from exc
 
 
 def _cents(money):

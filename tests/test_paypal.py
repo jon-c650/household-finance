@@ -16,7 +16,7 @@ class FakePayPal:
     """Stands in for PayPal's servers: keeps invoices and answers the way its published specification says."""
     def __init__(self):
         self.pages, self.calls, self.down, self.fee, self.extra = {}, [], False, "10.96", 0
-        self.reject, self.host = False, "www.paypal.com"
+        self.reject, self.host, self.refuse, self.scope = False, "www.paypal.com", False, ""
 
     def send(self, url, method, headers, data=None):
         host, path = url.split("/", 3)[2:]
@@ -26,7 +26,7 @@ class FakePayPal:
         if path == "v1/oauth2/token":
             if self.reject:
                 raise paypalpay.PayPalError("PayPal said: rejected", 401)
-            return dict(access_token="token", expires_in=3000)
+            return dict(access_token="token", expires_in=3000, scope=self.scope)
         assert headers["Authorization"] == "Bearer token"
         if path.startswith("v2/payments/captures/"):
             if self.fee is None:
@@ -36,6 +36,8 @@ class FakePayPal:
             raise paypalpay.PayPalError("PayPal said: not allowed", 403)
         parts = path.split("?")[0].split("/")[3:]
         if not parts:
+            if self.refuse:
+                raise paypalpay.PayPalError("PayPal said: that isn't allowed (NOT_AUTHORIZED)", 403)
             return dict(items=[])
         page = self.pages[parts[0]]
         if parts[1:] == ["send"]:
@@ -73,7 +75,8 @@ class PayPalErrorTest(unittest.TestCase):
         key = paypalpay.pack("test", CLIENT, SECRET)
         paypalpay._tokens.clear()
         for code, body, expected in ((401, b"{}", "rejected"), (422, b'{"details":[{"issue":"X","description":"Too long"}]}', "Too long"),
-                                     (500, b"<html>", "HTTP 500")):
+                                     (500, b"<html>", "HTTP 500"), (403, b'{"name":"NOT_AUTHORIZED","message":"No."}', r"^PayPal said: that isn't allowed \(NOT_AUTHORIZED: No\.\)"),
+                                     (403, b"", "no reason given")):
             error = urllib.error.HTTPError("u", code, "Bad", {}, BytesIO(body))
             with mock.patch("urllib.request.urlopen", side_effect=error), self.assertRaisesRegex(paypalpay.PayPalError, expected) as caught:
                 paypalpay.check(key)
@@ -253,6 +256,20 @@ class PayPalTest(Base):
         self.assertIn("paypal.com", self.mail.call_args.args[4])
         self.post(self.alex, "/business/payments", business=self.biz, action="remove")
         self.assertTrue(self.rows("business")[0]["stripe_secret"])  # an open page blocks it
+
+    def test_why_paypal_refuses_is_explained(self):
+        self.paypal.refuse = True
+        for scope, expected in (("openid https://uri.paypal.com/services/payments/refund", "given this app Invoicing yet"),
+                                (f"openid {paypalpay.INVOICING}", "the app has Invoicing, but"), ("", "(NOT_AUTHORIZED)")):
+            self.paypal.scope = scope
+            with self.assertRaises(paypalpay.PayPalError) as caught:
+                paypalpay.check(f"paypal:live:{CLIENT}:{SECRET}")
+            self.assertIn(expected, str(caught.exception))
+            self.assertNotIn(SECRET, str(caught.exception))
+        self.paypal.scope = "openid"
+        self.join()
+        self.assertIn("about 1 hour, or create a new Live app", self.text("/business/payments"))
+        self.assertNotIn("PayPal connected", [a["action"] for a in self.rows("audit")])
 
     def test_practice_mode(self):
         self.join("test")
