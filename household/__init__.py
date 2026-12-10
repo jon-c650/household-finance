@@ -46,7 +46,7 @@ from .finance import (retirement_projection, columns as column_layout, ASSET_KIN
                       merchant_aliases, merchant_key, paired_columns, rule_pattern, import_rows, keyed_rows, label, next_due, parse_ofx,
                       plan_values, preset_range, scenario, FORECAST_EVERY, FORECAST_KINDS, forecast, forecast_settled,
                       month_from_index, month_index, BUSINESS_TYPES, TAX_EXTRA_KINDS, TAX_GUESS, TAX_KINDS,
-                      home_office, tax_deductible, trim_progress, SUB_CADENCES, cancel_check, sub_step, sub_upcoming)
+                      home_office, pay_ahead_date, PAY_AHEAD_DAYS, tax_deductible, trim_progress, SUB_CADENCES, cancel_check, sub_step, sub_upcoming)
 
 
 # The household's time zone sets "today", month boundaries and every time shown. Admin can change it.
@@ -1527,6 +1527,7 @@ def create_app(config=None):
         sql("UPDATE asset_detail SET loan=NULL WHERE loan=?", (account_id,))
         sql("UPDATE project SET asset=NULL WHERE asset=?", (account_id,))
         sql("UPDATE audit SET account=NULL WHERE account=?", (account_id,))  # keep the history, drop the link
+        sql("DELETE FROM pay_ahead WHERE account=?", (account_id,))
         sql("DELETE FROM retirement_account WHERE account=?", (account_id,))
         sql("DELETE FROM account WHERE id=?", (account_id,))
         audit("Account deleted", f"{account['name']} ({account['kind']}, empty)")
@@ -2456,6 +2457,28 @@ def create_app(config=None):
         rules = transfer_rules()
         return {i for i, merchant in unmatched_transfers(start, end).items() if rules.get(merchant, True)}
 
+    def month_rows(start, end, owner=None):
+        """activity_rows for adding up months. A paycheck chosen on the Cash flow page that arrives in a month's last
+        days counts on the 1st of the next, the month it pays for; ``paid_on`` is then the day it really arrived."""
+        chosen = {(r["account"], r["source"]) for r in sql("SELECT account, source FROM pay_ahead")}
+        if not chosen:
+            return activity_rows(start, end, owner=owner)
+        rows = []
+        for row in activity_rows((date.fromisoformat(start) - timedelta(days=PAY_AHEAD_DAYS)).isoformat(), end, owner=owner):
+            if row["category"] == "Income" and (row["account"], merchant_key(row["memo"])) in chosen:
+                counts = pay_ahead_date(row["posted"])
+                if counts:
+                    row = dict(row, posted=counts, paid_on=row["posted"])
+            if start <= row["posted"] <= end:
+                rows.append(row)
+        return rows
+
+    def paid_ahead(rows):
+        """The paychecks counted from the month before, for a note beside the total: amount and dates, or None."""
+        early = [r for r in rows if r.get("paid_on")]
+        days = [date.fromisoformat(d) for d in sorted({r["paid_on"] for r in early})]
+        return dict(amount=sum(r["amount"] for r in early), days=" and ".join(f"{d:%B} {d.day}" for d in days)) if early else None
+
     def activity_rows(start, end, owner=None, account=None, include_funds=False):
         """Ledger entries plus confirmed receipts that have not been matched to a ledger
         entry yet, so a photographed purchase counts right away and is not double counted
@@ -3086,7 +3109,7 @@ def create_app(config=None):
             if cut_day:
                 last = min(last, first.replace(day=min(cut_day, month_range(key)[1].day)))
                 partial = True
-            rows = activity_rows(first.isoformat(), last.isoformat(), owner=owner)
+            rows = month_rows(first.isoformat(), last.isoformat(), owner=owner)
             spend = [r for r in rows if is_spending(r)]
             cats, shops = {}, {}
             for r in spend:
@@ -3097,7 +3120,7 @@ def create_app(config=None):
                         label=first.strftime("%B %Y"), short=first.strftime("%b"),
                         through=f"{first:%b} {first.day}–{last.day}" if partial else None,
                         spent=-sum(r["amount"] for r in spend), count=len(spend),
-                        income=sum(r["amount"] for r in rows if r["category"] == "Income"),
+                        income=sum(r["amount"] for r in rows if r["category"] == "Income"), ahead=paid_ahead(rows),
                         categories=cats, merchants=shops)
 
         a = month(a_key)
@@ -3939,7 +3962,7 @@ def create_app(config=None):
                                                   unsorted=0, unsorted_count=0)
             cursor = (cursor + timedelta(days=32)).replace(day=1)
         sources, categories = {}, {}
-        for row in activity_rows(start, end, owner=owner):
+        for row in month_rows(start, end, owner=owner):
             bucket = months.get(row["posted"][:7])
             if bucket is None:
                 continue
@@ -3958,9 +3981,11 @@ def create_app(config=None):
         while len(rows) > 1 and not (rows[0]["income"] or rows[0]["spending"] or rows[0]["unsorted"]):
             rows.pop(0)
         # The month the history starts in only counts if it starts at the beginning: bank feeds often
-        # begin mid-month (90 days back), and a few days of data would pull every average down.
+        # begin mid-month (90 days back), and a few days of data would pull every average down. It's also short a
+        # paycheck when pay from the month before should count in it.
         first_seen = sql("SELECT MIN(posted) AS d FROM entry").fetchone()["d"]
-        if len(rows) > 1 and first_seen and first_seen[:7] == rows[0]["month"] and int(first_seen[8:10]) > 3:
+        if len(rows) > 1 and first_seen and first_seen[:7] == rows[0]["month"] and (
+                int(first_seen[8:10]) > 3 or sql("SELECT 1 FROM pay_ahead").fetchone()):
             rows.pop(0)
         for row in rows:
             row["net"] = row["income"] - row["spending"]
@@ -3985,7 +4010,34 @@ def create_app(config=None):
         label = (lambda r: r["short"]) if len(rows) <= 12 and start[:4] == end[:4] else (lambda r: r["short"] + " " + r["month"][2:4])
         return show("cashflow.html", rows=rows, totals=totals, funds_paid=funds_paid(start, end, params[0] if params else None), sources=sources[:8], categories=categories[:8],
                     chart=paired_columns([(label(r), r["income"], r["spending"]) for r in rows]),
-                    best=best, worst=worst, start=start, end=end, preset=preset)
+                    best=best, worst=worst, start=start, end=end, preset=preset, paychecks=month_end_pay(), pay_days=PAY_AHEAD_DAYS)
+
+    def month_end_pay():
+        """Income of $100 or more that arrived in a month's last days during the past year, and whatever is already chosen."""
+        chosen = {(r["account"], r["source"]) for r in sql("SELECT account, source FROM pay_ahead")}
+        names = {r["id"]: r["name"] for r in sql("SELECT id, name FROM account")}
+        found, today = {key: dict(last="", amount=0) for key in chosen}, date.today()
+        for r in activity_rows((today - timedelta(days=365)).isoformat(), today.isoformat()):
+            key = (r["account"], merchant_key(r["memo"]))
+            if r["category"] == "Income" and r["account"] and pay_ahead_date(r["posted"]) and (r["amount"] >= 10000 or key in chosen) \
+                    and r["posted"] > found.get(key, {"last": ""})["last"]:
+                found[key] = dict(last=r["posted"], amount=r["amount"])
+        return sorted((dict(v, value=f"{account}|{source}", account=account, source=source, account_name=names[account],
+                            chosen=(account, source) in chosen) for (account, source), v in found.items()),
+                      key=lambda p: (-p["amount"], p["source"]))
+
+    @app.post("/cashflow/paychecks")
+    def save_pay_ahead():
+        picked, offered = set(request.form.getlist("pay")), month_end_pay()
+        sql("DELETE FROM pay_ahead")
+        keep = [p for p in offered if p["value"] in picked]
+        for p in keep:
+            sql("INSERT INTO pay_ahead VALUES (?, ?)", (p["account"], p["source"]))
+        audit("Month-end pay", ", ".join(p["source"] for p in keep) or "counted in the month it arrives")
+        db().commit()
+        flash("Saved. Month-end pay from " + ", ".join(p["source"] for p in keep) + " now counts toward the next month." if keep
+              else "Saved. All pay counts in the month it arrives.", "success")
+        return redirect(url_for("cashflow", preset=request.form.get("preset") or None, _anchor="paychecks"))
 
     # ------------------------------------------------------------------ savings
     def savings_accounts(owner=None):
@@ -5859,8 +5911,8 @@ def create_app(config=None):
         first = today.replace(day=1)
         prev_first = (first - timedelta(days=1)).replace(day=1)
         prev_end = min(prev_first + timedelta(days=today.day - 1), first - timedelta(days=1))
-        now_rows = activity_rows(first.isoformat(), today.isoformat(), owner=owner)
-        prev_rows = activity_rows(prev_first.isoformat(), prev_end.isoformat(), owner=owner)
+        now_rows = month_rows(first.isoformat(), today.isoformat(), owner=owner)
+        prev_rows = month_rows(prev_first.isoformat(), prev_end.isoformat(), owner=owner)
 
         def totals(rows):
             spent, income, by_cat = 0, 0, {}
@@ -5875,7 +5927,8 @@ def create_app(config=None):
         spent, income, by_cat = totals(now_rows)
         prev_spent, prev_income, prev_cat = totals(prev_rows)
         period, prev_period = short_range(first.isoformat(), today.isoformat()), short_range(prev_first.isoformat(), prev_end.isoformat())
-        f = dict(month=f"{first:%B}", period=period, spent=spent, income=income, prev_period=prev_period,
+        ahead = paid_ahead(now_rows)
+        f = dict(month=f"{first:%B}", period=period, ahead=ahead, spent=spent, income=income, prev_period=prev_period,
                  prev_spent=prev_spent, change=pct_change(spent, prev_spent), count=sum(1 for r in now_rows if is_spending(r)))
         lines = []
         if not now_rows:
@@ -5886,7 +5939,8 @@ def create_app(config=None):
         if income:
             rate = round(100 * (income - spent) / income)
             f["rate"] = rate
-            lines.append(f"Income {period}: {money(income)}; " + (f"{rate}% of it left after spending" if rate >= 0
+            lines.append(f"Income {period}: {money(income)}" + (
+                f" (including {money(ahead['amount'])} paid {ahead['days']}, which counts toward {first:%B})" if ahead else "") + "; " + (f"{rate}% of it left after spending" if rate >= 0
                                                                    else f"spending was {abs(rate)}% more than income"))
         top = sorted(by_cat.items(), key=lambda kv: -kv[1])[:3]
         f["top"] = top
@@ -7189,7 +7243,7 @@ def create_app(config=None):
                 groups.append(dict(title=title, total=sum(a["balance"] for a in members), accounts=members))
         cards, card_summary, _ = card_rows()
         first, last = month_range()
-        rows = activity_rows(first.isoformat(), today.isoformat())
+        rows = month_rows(first.isoformat(), today.isoformat())
         spent = -sum(r["amount"] for r in rows if is_spending(r))
         income = sum(r["amount"] for r in rows if r["category"] == "Income")
         budgets_now, _, _ = budget_rows(first, last)
@@ -7204,7 +7258,7 @@ def create_app(config=None):
             net_worth=sum(a["balance"] for a in accounts),
             assets=sum(a["balance"] for a in accounts if a["balance"] > 0),
             owed=-sum(a["balance"] for a in accounts if a["balance"] < 0),
-            groups=groups, cards=cards, card_summary=card_summary, income=income, spent=spent,
+            groups=groups, cards=cards, card_summary=card_summary, income=income, spent=spent, ahead=paid_ahead(rows),
             kept=(income - spent) if income else None, budgets=budgets_now, bills=bills, debt=debt_status(),
             cheer=month_cheer(None, month_facts(None)[0], today),
             inbox=attention_count(inbox_items(full=False)))
@@ -7229,7 +7283,8 @@ def create_app(config=None):
         if d["cards"] and summary["limit"]:
             out += [f"Card credit: {money(summary['available'])} available of {money(summary['limit'])} in limits"
                     f" ({summary['used_pct']}% used)", ""]
-        out += [f"{d['month_name']} so far: {money(d['income'])} in, {money(d['spent'])} spent", ""]
+        out += [f"{d['month_name']} so far: {money(d['income'])} in, {money(d['spent'])} spent",
+                *([f"Money in includes {money(d['ahead']['amount'])} paid {d['ahead']['days']}."] if d["ahead"] else []), ""]
         if d["budgets"]:
             out.append("Budgets:")
             for b in d["budgets"]:

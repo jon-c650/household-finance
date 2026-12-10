@@ -22,7 +22,7 @@
 {% if attention_count %}<p class="notice calm">{{ icon('inbox') }}<span><a href="{{ url_for('inbox') }}">{{ attention_count }} quick thing{{ 's' if attention_count != 1 }} to sort</a> in the Inbox: categories, receipts, bills or budgets. Most take one tap.</span></p>{% endif %}
 {% if scope != 'all' %}<p class="muted">This view shows individually owned accounts. Joint accounts appear in Combined.</p>{% endif %}
 <div class="metrics four">
-  <section class="tile featured"><h2>Kept so far</h2><p class="figure">{{ cheer.kept|money }}</p><small>{{ facts.income|money }} in · {{ facts.spent|money }} spent this month</small></section>
+  <section class="tile featured"><h2>Kept so far</h2><p class="figure">{{ cheer.kept|money }}</p><small>{{ facts.income|money }} in · {{ facts.spent|money }} spent this month{% if facts.ahead %}. Includes {{ facts.ahead.amount|money }} paid {{ facts.ahead.days }}{% endif %}</small></section>
   <section class="tile"><h2>Spent this month</h2><p class="figure">{{ facts.spent|money }}</p>
     <small>{% if facts.prev_spent and facts.prev_spent > facts.spent %}<span class="inflow-text">{{ (facts.prev_spent - facts.spent)|money }} less</span> than the same days last month{% elif facts.prev_spent %}Same days last month: {{ facts.prev_spent|money }}{% else %}Excludes transfers between accounts{% endif %}</small></section>
   <section class="tile"><h2>In savings</h2><p class="figure">{{ savings_total|money }}</p>
@@ -30,7 +30,7 @@
   {% if debts %}
   <section class="tile"><h2>Paid down this month</h2><p class="figure">{{ cheer.paid|money }}</p><small>Toward cards and loans · <a href="{{ url_for('debt_plan') }}">Plan →</a></small></section>
   {% else %}
-  <section class="tile"><h2>Income this month</h2><p class="figure">{{ facts.income|money }}</p><small>Everything categorized Income</small></section>
+  <section class="tile"><h2>Income this month</h2><p class="figure">{{ facts.income|money }}</p><small>{% if facts.ahead %}Includes {{ facts.ahead.amount|money }} paid {{ facts.ahead.days }}{% else %}Everything categorized Income{% endif %}</small></section>
   {% endif %}
 </div>
 <section class="summary-card">

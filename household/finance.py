@@ -724,6 +724,17 @@ def goal_speedup(goal, extra):
     return dict(months=months, before=before, sooner=(before - months) if before else None)
 
 
+PAY_AHEAD_DAYS = 5  # a payday on the last day comes earlier around weekends and holidays
+
+
+def pay_ahead_date(posted):
+    """The first of the next month for a date in a month's last days, otherwise None."""
+    d = date.fromisoformat(posted)
+    if calendar.monthrange(d.year, d.month)[1] - d.day >= PAY_AHEAD_DAYS:
+        return None
+    return add_months(d.replace(day=1), 1).isoformat()
+
+
 def add_months(start, n):
     """The same day ``n`` months later, or the month's last day when it is shorter."""
     index = start.year * 12 + start.month - 1 + n

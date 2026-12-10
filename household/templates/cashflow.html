@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "forms.html" import scope_picker %}
+{% from "forms.html" import scope_picker, csrf %}
 {% from "icons.html" import icon %}
 {% from "charts.html" import catlink %}
 {% macro flow_tag(r) %}
@@ -102,4 +102,14 @@
     {% else %}<p class="muted empty">No spending in this period.</p>{% endfor %}
   </section>
 </div>
+{% if paychecks %}
+<section class="panel" id="paychecks">
+  <h2>Pay that arrives at the end of the month</h2>
+  <p class="muted">Paid on the last day? That paycheck really pays for the month ahead. Tick it, and when it arrives in a month's last {{ pay_days }} days it counts toward the next month here, on the Overview, in Compare months and in the weekly email. Transactions, balances, reports and taxes keep the real date.</p>
+  <form method="post" action="{{ url_for('save_pay_ahead') }}">{{ csrf() }}<input type="hidden" name="preset" value="{{ preset }}">
+    {% for p in paychecks %}<label class="check"><input type="checkbox" name="pay" value="{{ p.value }}" {% if p.chosen %}checked{% endif %}> <span>{{ p.source }} · {{ p.account_name }}{% if p.last %}<small class="muted">Last one {{ p.amount|money }} on {{ p.last }}</small>{% endif %}</span></label>{% endfor %}
+    <p><button class="primary">Save</button></p>
+  </form>
+</section>
+{% endif %}
 {% endblock %}

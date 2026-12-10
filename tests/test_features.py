@@ -21,7 +21,7 @@ from household import simplefin
 from household import mailer
 from household import websearch
 from household.statements import read_statement
-from household.finance import (retirement_projection, merchant_key, add_months, goal_speedup, allocate, budget_status, detect_recurring, flow_ratio, goal_progress,
+from household.finance import (retirement_projection, merchant_key, add_months, pay_ahead_date, goal_speedup, allocate, budget_status, detect_recurring, flow_ratio, goal_progress,
                                guess_category, parse_ofx, savings_plan,
                                parse_receipt_text, preset_range, forecast, forecast_settled, home_office,
                                tax_deductible, cancel_check, sub_upcoming, trim_progress)
@@ -1162,6 +1162,37 @@ class CashFlowTest(PlanningBase):
         self.assertIn(b"1 deposit ($250.00) is uncategorized", page)
         self.assertIn(b"Healthy", page)
         self.assertIn(b"Money in vs money out", self.get(self.alex, "/").data)
+
+    def test_month_end_pay_counts_toward_the_next_month(self):
+        self.assertEqual([pay_ahead_date(d) for d in ("2026-11-30", "2026-11-26", "2026-11-25", "2026-12-31", "2027-02-24", "2026-12-15")],
+                         ["2026-12-01", "2026-12-01", None, "2027-01-01", "2027-03-01", None])
+        first = TODAY.replace(day=1)
+        last = first - timedelta(days=1)  # the last day of last month
+        older = last.replace(day=1) - timedelta(days=1)
+        self.importing([((older - timedelta(days=40)).isoformat(), "SAFEWAY 0", "-10.00"),
+                        (older.isoformat(), "ACME CORP PAYROLL", "2100.00"), (last.replace(day=14).isoformat(), "ACME CORP PAYROLL", "2200.00"),
+                        (last.isoformat(), "ACME CORP PAYROLL", "2400.00"), (last.isoformat(), "ZENITH LABS PAYROLL", "900.00"),
+                        (first.isoformat(), "SAFEWAY 1", "-500.00")])
+        read = lambda path: self.get(self.alex, path).data.decode()
+        self.assertIn("$5,500.00", read("/cashflow?preset=last-month"))  # both, plus Zenith
+        self.assertIn("$0.00 in · $500.00 spent", read("/"))
+        page = read("/cashflow")
+        offered = re.findall(r'name="pay" value="([^"]+)"', page)
+        self.assertEqual(len(offered), 2)
+        acme = next(v for v in offered if "zenith" not in v.casefold())
+        self.post(self.alex, "/cashflow/paychecks", pay=[acme, "made-up|Nobody"])
+        self.assertEqual(len(self.app_rows("SELECT * FROM pay_ahead")), 1)
+        self.assertIn("$5,200.00", read("/cashflow?preset=last-month"))  # 2,100 + 2,200 + Zenith's 900
+        home = read("/")
+        self.assertIn("$2,400.00 in · $500.00 spent", home)
+        self.assertIn(f"Includes $2,400.00 paid {last:%B} {last.day}", home)
+        self.assertIn("$1,900.00", home)  # kept so far
+        self.assertIn("$2,400.00", read(f"/reports/compare?a={first:%Y-%m}&b={last:%Y-%m}"))
+        # The transaction and anything by date stay as they were.
+        self.assertIn(last.isoformat(), {r["posted"] for r in self.app_rows("SELECT posted FROM entry WHERE amount=240000")})
+        self.assertIn("$5,500.00", read(f"/reports?start={last.replace(day=1)}&end={last}"))
+        self.post(self.alex, "/cashflow/paychecks")
+        self.assertIn("$0.00 in · $500.00 spent", read("/"))
 
 
 class SavingsMathTest(unittest.TestCase):

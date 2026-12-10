@@ -31,7 +31,7 @@
   <section class="tile"><h2>Spent in {{ b.short }}</h2><p class="figure">{{ b.spent|money }}</p><small>{{ b.count }} purchase{{ 's' if b.count != 1 }}{% if b.through %} · {{ b.through }}{% endif %}</small></section>
   <section class="tile"><h2>Difference</h2><p class="figure">{{ delta(change) }}</p>
     <small>{% if change > 0 %}{{ a.short }} cost more{% elif change < 0 %}{{ a.short }} cost less{% else %}No change{% endif %}{% if b.spent and change %}, {{ '%.0f'|format((change|abs) * 100 / b.spent) }}% {{ 'more' if change > 0 else 'less' }}{% endif %}</small></section>
-  <section class="tile"><h2>Income</h2><p class="figure">{{ a.income|money }}</p><small>{{ b.income|money }} in {{ b.short }}</small></section>
+  <section class="tile"><h2>Income</h2><p class="figure">{{ a.income|money }}</p><small>{{ b.income|money }} in {{ b.short }}{% if a.ahead or b.ahead %}. Counts <a href="{{ url_for('cashflow') }}#paychecks">month-end pay</a> toward the next month{% endif %}</small></section>
 </div>
 
 <section class="panel">

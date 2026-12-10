@@ -962,3 +962,10 @@ CREATE TABLE IF NOT EXISTS business_pay_to (
     venmo TEXT NOT NULL DEFAULT '',
     updated TEXT NOT NULL
 );
+-- Paychecks (by account and merchant name) that count toward the next month when they arrive in a month's last days.
+-- Only month totals use this. The transactions keep their dates.
+CREATE TABLE IF NOT EXISTS pay_ahead (
+    account TEXT NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+    source TEXT NOT NULL,
+    PRIMARY KEY (account, source)
+);
