@@ -1,12 +1,12 @@
 {% extends "base.html" %}
 {% from "forms.html" import csrf, choices %}
 {% from "icons.html" import icon %}
-{% from "business_parts.html" import tag, test_note with context %}
+{% from "business_parts.html" import tag, test_note, check_button with context %}
 {% block title %}Invoice {{ invoice.number }}{% endblock %}
 {% macro act(action, text, cls='quiet', confirm=None) %}<form method="post" action="{{ url_for('invoice_action', invoice_id=invoice.id, action=action) }}" {% if confirm %}data-confirm="{{ confirm }}"{% endif %}>{{ csrf() }}<button class="{{ cls }}">{{ text }}</button></form>{% endmacro %}
 {% block content %}
 <a class="back" href="{{ url_for('business_invoices', b=b.id) }}">← Invoices</a>
-<div class="page-head"><div><p class="eyebrow">{{ b.name }} · {{ invoice.client_name }}</p><h1>Invoice {{ invoice.number }}</h1></div><div class="inline">{{ tag(invoice) }}</div></div>
+<div class="page-head"><div><p class="eyebrow">{{ b.name }} · {{ invoice.client_name }}</p><h1>Invoice {{ invoice.number }}</h1></div><div class="inline wrap">{% if invoice.state in ('sent', 'partial', 'overdue', 'processing') %}{{ check_button(b, invoice=invoice.id) }}{% endif %}{{ tag(invoice) }}</div></div>
 {{ test_note(b) }}
 {% if invoice.send_error %}<p class="notice error">{{ icon('alert') }}<span>{{ 'Not sent: ' if invoice.status == 'draft' }}{{ invoice.send_error }}</span></p>{% endif %}
 {% if invoice.state == 'sending' %}<p class="notice warn">{{ icon('alert') }}<span>Sending was interrupted. Check your sent mail before sending it again.</span></p>{% endif %}

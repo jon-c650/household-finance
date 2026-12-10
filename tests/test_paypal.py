@@ -152,6 +152,32 @@ class PayPalTest(Base):
         self.run_daily()
         self.assertEqual(self.rows("invoice_payment"), [])
 
+    def test_open_pages_check_for_payments(self):
+        self.join()
+        page, auto = self.sent(), dict(business=self.biz, auto="1")
+        self.write("UPDATE business SET stripe_checked=NULL")
+        for path in ("/business", "/business/invoices", page):
+            text = self.text(path)
+            self.assertIn("Check for payments", text)
+            self.assertIn("data-auto-check", text)
+        self.assertEqual(self.post(self.alex, "/business/check", **auto).json, dict(changed=False))
+        self.assertNotIn("data-auto-check", self.text(page))  # asked just now
+        self.paypal.settle("INV2-0001")
+        asked = len(self.paypal.calls)
+        self.assertEqual(self.post(self.alex, "/business/check", **auto).json, dict(changed=False))
+        self.assertEqual(len(self.paypal.calls), asked)
+        self.write("UPDATE business SET stripe_checked='2020-01-01T00:00:00+00:00'")
+        self.assertEqual(self.post(self.alex, "/business/check", **auto).json, dict(changed=True))
+        self.assertEqual(len(self.rows("invoice_payment")), 1)
+        text = self.text(page)
+        self.assertIn("Paid: invoice G-2001", text)
+        self.assertNotIn("Check for payments", text)
+        self.write("UPDATE business SET stripe_checked=NULL")
+        self.assertNotIn("data-auto-check", self.text("/business/invoices"))  # nothing is unpaid
+        # The button goes back to the page it was pressed on.
+        for fields, place in ((dict(back="invoices"), "/business/invoices?"), (dict(invoice=page.rsplit("/", 1)[-1]), page), ({}, "/business?")):
+            self.assertIn(place, self.post(self.alex, "/business/check", business=self.biz, **fields).location)
+
     def test_fee_entered_by_hand_when_paypal_wont_say(self):
         self.join()
         page = self.sent()

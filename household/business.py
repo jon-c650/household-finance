@@ -13,13 +13,14 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import click
-from flask import abort, flash, g, has_request_context, redirect, render_template, request, session, url_for
+from flask import abort, flash, g, has_request_context, jsonify, redirect, render_template, request, session, url_for
 
 from . import bizbooks, bizdocs, invoicing, mailer, paypalpay, stripepay
 from .finance import cents, label, merchant_key, next_due
 from .invoicing import CADENCES, nice, usd
 
 REMIND_AFTER, REMIND_EVERY, REMIND_MAX = 3, 7, 3  # days past due, days between, most per invoice
+CHECK_EVERY = timedelta(minutes=3)  # the most often an open page asks about payments by itself
 WATCH_DAYS = 120  # how long a payment link is checked after it was made, to notice returned payments
 PAY_ERRORS = (stripepay.StripeError, paypalpay.PayPalError)
 LINES = 3  # blank rows on a new invoice; "Add a line" adds more
@@ -562,8 +563,16 @@ def register(app, ctx):
         return lines or _fail("Add at least one line with a description and an amount.")
 
     # ---------------------------------------------------------------- pages
+    def check_due(b):
+        """Whether an open page should ask about payments: something sent is unpaid, and nobody asked just now."""
+        before = (datetime.now(timezone.utc) - CHECK_EVERY).isoformat()
+        return bool(b["stripe_secret"] and g.user["role"] != "viewer" and (b["stripe_checked"] or "") < before and sql(
+            """SELECT 1 FROM invoice_link JOIN invoice ON invoice.id=invoice_link.invoice WHERE invoice.business=? AND invoice.test=?
+               AND (invoice_link.active=1 OR invoice_link.state='processing')""",
+            (b["id"], int(b["stripe_mode"] == "test"))).fetchone())
+
     def page(template, b, **values):
-        return show(template, b=dict(b, service=service(b)) if b else b, businesses=businesses(), mail_ready=bool(ctx.mail_config()), **values)
+        return show(template, b=dict(b, service=service(b), check_due=check_due(b)) if b else b, businesses=businesses(), mail_ready=bool(ctx.mail_config()), **values)
 
     @app.route("/business", methods=["GET", "POST"])
     def business_home():
@@ -1106,13 +1115,31 @@ def register(app, ctx):
     @app.post("/business/check")
     def business_check():
         b = get_row("business", request.form.get("business", ""))
+        if request.form.get("auto"):  # sent by an open page, which reloads if anything changed
+            def seen():
+                return [[dict(r) for r in sql(query, (b["id"],))] for query in (
+                    """SELECT invoice_link.id, invoice_link.state, invoice_link.active FROM invoice_link
+                       JOIN invoice ON invoice.id=invoice_link.invoice WHERE invoice.business=? ORDER BY invoice_link.id""",
+                    """SELECT invoice_payment.id, invoice_payment.amount, invoice_payment.entry FROM invoice_payment
+                       JOIN invoice ON invoice.id=invoice_payment.invoice WHERE invoice.business=? ORDER BY invoice_payment.id""")]
+            # Claimed first, so two open tabs don't both ask.
+            if not check_due(b) or sql("UPDATE business SET stripe_checked=? WHERE id=? AND COALESCE(stripe_checked, '')=?",
+                                       (stamp(), b["id"], b["stripe_checked"] or "")).rowcount != 1:
+                return jsonify(changed=False)
+            db().commit()
+            before, paid = seen(), check_payments(g.user["username"], b["id"])
+            if paid:
+                flash(f"Paid: invoice {', '.join(paid)}. Nice work.", "success")
+            return jsonify(changed=seen() != before)
         paid = check_payments(g.user["username"], b["id"])
         problem = get_row("business", b["id"])["stripe_status"]
         if problem:
             flash(problem, "error")
         else:
             flash(f"Paid: invoice {', '.join(paid)}. Nice work." if paid else "No new payments yet.", "success")
-        return redirect(url_for("business_home", b=b["id"]))
+        if request.form.get("invoice"):
+            return redirect(url_for("invoice_page", invoice_id=get_row("invoice", request.form["invoice"])["id"]))
+        return redirect(url_for("business_invoices" if request.form.get("back") == "invoices" else "business_home", b=b["id"]))
 
     @app.post("/business/income")
     def business_income():

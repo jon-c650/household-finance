@@ -224,6 +224,22 @@
     tab.parentNode.scrollLeft = tab.offsetLeft - (tab.parentNode.clientWidth - tab.offsetWidth) / 2;
   });
 
+  // Invoices: ask about payments once in the background, and reload only if something changed and nothing is being filled in.
+  document.querySelectorAll("form[data-auto-check]").forEach(function (form) {
+    var status = form.querySelector("[role=status]"), data = new FormData(form), busy = false;
+    data.append("auto", "1");
+    document.addEventListener("input", function () { busy = true; });
+    document.addEventListener("submit", function () { busy = true; });
+    status.textContent = "Checking for payments…";
+    fetch(form.action, { method: "POST", body: data, credentials: "same-origin" })
+      .then(function (response) { if (!response.ok) throw new Error(response.status); return response.json(); })
+      .then(function (body) {
+        status.textContent = body.changed ? "Payments updated. Refresh to see them." : "";
+        if (body.changed && !busy) window.location.reload();
+      })
+      .catch(function () { status.textContent = ""; });  // the button still works, and shows what went wrong
+  });
+
   // Invoices: add and remove lines, fill one in from the saved services and products, and keep a running total.
   document.querySelectorAll("[data-lines]").forEach(function (box) {
     var template = box.querySelector("template");

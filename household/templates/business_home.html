@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% from "forms.html" import csrf %}
 {% from "icons.html" import icon %}
-{% from "business_parts.html" import head, test_note, invoice_row with context %}
+{% from "business_parts.html" import head, test_note, invoice_row, check_button with context %}
 {% block title %}{{ b.name }}{% endblock %}
 {% macro hidden() %}{{ csrf() }}<input type="hidden" name="business" value="{{ b.id }}"><input type="hidden" name="year" value="{{ year }}">{% endmacro %}
 {% block content %}
@@ -36,7 +36,7 @@
 </section>
 
 <section class="panel">
-  <div class="section-head"><h2>Invoices</h2><span class="inline">{% if b.stripe_mode %}<form method="post" action="{{ url_for('business_check') }}">{{ hidden() }}<button class="quiet">Check for payments</button></form>{% endif %}<a href="{{ url_for('business_invoices', b=b.id) }}">See all →</a></span></div>
+  <div class="section-head"><h2>Invoices</h2><span class="inline">{{ check_button(b) }}<a href="{{ url_for('business_invoices', b=b.id) }}">See all →</a></span></div>
   {% for i in recent %}{{ invoice_row(i) }}{% else %}<p class="muted empty">No invoices yet.</p>{% endfor %}
 </section>
 

@@ -1,9 +1,9 @@
 {% extends "base.html" %}
 {% from "icons.html" import icon %}
-{% from "business_parts.html" import head, test_note, invoice_row with context %}
+{% from "business_parts.html" import head, test_note, invoice_row, check_button with context %}
 {% block title %}Invoices{% endblock %}
 {% block content %}
-{% call head(b, businesses, 'business_invoices', 'Invoices') %}<a class="button-link" href="{{ url_for('new_invoice_page', b=b.id) }}">{{ icon('plus') }} New invoice</a>{% endcall %}
+{% call head(b, businesses, 'business_invoices', 'Invoices') %}{% if invoices %}{{ check_button(b, back='invoices') }}{% endif %}<a class="button-link" href="{{ url_for('new_invoice_page', b=b.id) }}">{{ icon('plus') }} New invoice</a>{% endcall %}
 {{ test_note(b) }}
 <section class="panel">{% for i in invoices %}{{ invoice_row(i) }}{% else %}<p class="muted empty">No invoices yet.</p>{% endfor %}</section>
 {% endblock %}
