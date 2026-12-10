@@ -10,7 +10,7 @@
 {% endmacro %}
 {#- Asks Stripe or PayPal what was paid. An open page also asks by itself when data-auto-check is there. -#}
 {% macro check_button(b, back='', invoice='') %}{% if b.stripe_mode %}<form class="inline" method="post" action="{{ url_for('business_check') }}" {% if b.check_due %}data-auto-check{% endif %}>{{ csrf() }}<input type="hidden" name="business" value="{{ b.id }}"><input type="hidden" name="back" value="{{ back }}"><input type="hidden" name="invoice" value="{{ invoice }}"><small class="muted" role="status"></small><button class="quiet">Check for payments</button></form>{% endif %}{% endmacro %}
-{% macro test_note(b) %}{% if b.stripe_mode == 'test' %}<p class="notice warn"><span><strong>{{ b.service }} test mode.</strong> Invoices you send go to {{ b.email }}, not the client, and don't count as income. Automatic retainers and reminders wait until you connect it live.</span></p>{% endif %}{% endmacro %}
+{% macro test_note(b) %}{% if b.stripe_mode == 'test' %}<p class="notice warn"><span><strong>{{ b.service }} test mode.</strong> Invoices you send go to {{ b.email }}, not the client, and don't count as income. Recurring invoices and reminders wait until you connect it live.</span></p>{% endif %}{% endmacro %}
 {% macro tag(i) %}<span class="tag {{ {'paid': 'ok', 'overdue': 'warn', 'processing': 'info', 'sent': 'info', 'partial': 'info', 'sending': 'warn'}.get(i.state, '') }}">{{ i.state_name }}</span>{% if i.test %} <span class="tag">Test</span>{% endif %}{% endmacro %}
 {% macro invoice_row(i) %}
 <div class="list-row"><div><a href="{{ url_for('invoice_page', invoice_id=i.id) }}"><strong>{{ i.client_name }}</strong></a><small>Invoice {{ i.number }} · {{ i.issued }} · due {{ i.due }}</small></div>

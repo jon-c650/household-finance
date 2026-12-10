@@ -1,22 +1,22 @@
 {% extends "base.html" %}
 {% from "forms.html" import csrf %}
 {% from "icons.html" import icon %}
-{% from "business_parts.html" import head with context %}
+{% from "business_parts.html" import head, tag with context %}
 {% block title %}Business documents{% endblock %}
 {% macro client_options(chosen) %}<option value="">My business</option>{% for c in clients if c.active or c.id == chosen %}<option value="{{ c.id }}" {% if c.id == chosen %}selected{% endif %}>{{ c.name }}</option>{% endfor %}{% endmacro %}
-{% macro kind_options(chosen) %}{% for k, name in kinds.items() %}<option value="{{ k }}" {% if k == chosen %}selected{% endif %}>{{ name }}</option>{% endfor %}{% endmacro %}
+{% macro kind_options(chosen, upload=False) %}{% for k, name in kinds.items() %}<option value="{{ k }}" {% if k == (chosen or 'contract' if upload else chosen) %}selected{% endif %}>{{ name }}</option>{% endfor %}{% endmacro %}
 {% block content %}
 {{ head(b, businesses, 'business_documents', 'Documents') }}
 <section class="panel">
   <h2>Add documents</h2>
   <form class="form-grid" method="post" enctype="multipart/form-data" action="{{ url_for('business_documents_upload') }}">{{ csrf() }}<input type="hidden" name="business" value="{{ b.id }}"><input type="hidden" name="view" value="{{ client }}">
     <label>Files<input type="file" name="files" multiple required accept="application/pdf,image/*,{{ office|join(',') }}"><small>Up to {{ max_files }} files, {{ max_mb }} MB together</small></label>
-    <label>Kind<select name="kind">{{ kind_options(kind) }}</select></label>
+    <label>Kind<select name="kind">{{ kind_options(kind, upload=True) }}</select></label>
     <label>For<select name="client">{{ client_options(client) }}</select></label>
     <label>Note (optional)<input name="note" maxlength="300" placeholder="Signed copy, 2-year term"></label>
     <div><button class="primary" data-busy="Saving…">{{ icon('upload') }} Save</button></div>
   </form>
-  <p class="muted small-note">PDFs, photos and Office files. Documents are never sent to clients. Everyone who can sign in to this app can open them. Does it end or renew? Add the date under <a href="{{ url_for('business_renewals', b=b.id) }}">Renewals</a> to be reminded.</p>
+  <p class="muted small-note">PDFs, photos and Office files. Invoices you make here are added to the client's documents for you. Documents are never sent to clients. Everyone who can sign in to this app can open them. Does it end or renew? Add the date under <a href="{{ url_for('business_renewals', b=b.id) }}">Renewals</a> to be reminded.</p>
 </section>
 <section class="panel" id="documents">
   <h2>Saved documents</h2>
@@ -28,7 +28,11 @@
     <div class="inline"><button>Show</button>{% if q or client or kind %}<a href="{{ url_for('business_documents', b=b.id) }}">Clear</a>{% endif %}</div>
   </form>
   {% endif %}
-  {% for d in documents %}
+  {% for d in documents %}{% if d.invoice %}
+  <div class="list-row biz-row"><div><a class="strong" href="{{ url_for('invoice_pdf', invoice_id=d.invoice.id) }}" target="_blank" rel="noopener">{{ d.title }}</a> {{ tag(d.invoice) }}<small>{{ d.kind_name }} · {{ d.client_name }} · {{ d.invoice.total|money }} · added {{ d.uploaded|day }}</small></div>
+    <a class="button-link" href="{{ url_for('invoice_pdf', invoice_id=d.invoice.id, download=1) }}">Download</a>
+    <a class="button-link" href="{{ url_for('invoice_page', invoice_id=d.invoice.id) }}">Open invoice</a></div>
+  {% else %}
   <div class="list-row biz-row"><div><a class="strong" href="{{ url_for('business_document_file', document_id=d.id) }}" target="_blank" rel="noopener">{{ d.title }}</a><small>{{ d.kind_name }} · {{ d.client_name or 'My business' }} · added {{ d.uploaded|day }} · {{ '%.1f MB'|format(d.size / 1000000) if d.size >= 100000 else '%d KB'|format((d.size / 1000)|round(0, 'ceil')) }}{% if d.note %} · {{ d.note }}{% endif %}</small></div>
     <a class="button-link" href="{{ url_for('business_document_file', document_id=d.id, download=1) }}">Download</a>
     <details class="sub-edit"><summary class="button-link">Edit</summary>
@@ -39,6 +43,6 @@
         <label>Note<input name="note" maxlength="300" value="{{ d.note }}"></label>
         <div class="wide"><button class="primary">Save</button></div></form>
       <form method="post" action="{{ url_for('update_business_document', document_id=d.id) }}" data-confirm="Delete {{ d.title }}? This can't be undone.">{{ csrf() }}<input type="hidden" name="view" value="{{ client }}"><input type="hidden" name="action" value="delete"><button class="quiet">Delete</button></form></details></div>
-  {% else %}<p class="muted empty">{% if total %}No documents match.{% else %}Nothing saved yet. Good ones to keep: signed contracts, your W-9, insurance certificates and business registration.{% endif %}</p>{% endfor %}
+  {% endif %}{% else %}<p class="muted empty">{% if total %}No documents match.{% else %}Nothing saved yet. Good ones to keep: signed contracts, your W-9, insurance certificates and business registration.{% endif %}</p>{% endfor %}
 </section>
 {% endblock %}

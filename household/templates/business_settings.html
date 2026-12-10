@@ -12,6 +12,6 @@
 <section class="panel">
   <div class="list-row"><div><strong>Logo and invoice design</strong><small>Logo, color, layout and wording</small></div><a class="button-link" href="{{ url_for('business_design', b=b.id) }}">Open</a></div>
   <div class="list-row"><div><strong>Getting paid</strong><small>{% if b.service %}{{ b.service }} is connected{{ ' in test mode' if b.stripe_mode == 'test' }}. {% endif %}PayPal, Stripe, Venmo and Zelle</small></div>{% if g.user.role == 'admin' %}<a class="button-link" href="{{ url_for('admin_business_payments', b=b.id) }}">Open</a>{% endif %}</div>
-  <div class="list-row"><div><strong>{{ 'Close this business' if b.active else 'This business is closed' }}</strong><small>Closing stops retainers and reminders. Its records stay, and you can reopen it.</small></div><form method="post" action="{{ url_for('business_settings') }}">{{ csrf() }}<input type="hidden" name="business" value="{{ b.id }}"><button class="quiet" name="action" value="active">{{ 'Close' if b.active else 'Reopen' }}</button></form></div>
+  <div class="list-row"><div><strong>{{ 'Close this business' if b.active else 'This business is closed' }}</strong><small>Closing stops recurring invoices and reminders. Its records stay, and you can reopen it.</small></div><form method="post" action="{{ url_for('business_settings') }}">{{ csrf() }}<input type="hidden" name="business" value="{{ b.id }}"><button class="quiet" name="action" value="active">{{ 'Close' if b.active else 'Reopen' }}</button></form></div>
 </section>
 {% endblock %}

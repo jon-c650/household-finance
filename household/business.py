@@ -700,7 +700,7 @@ def register(app, ctx):
                     return redirect(url_for("business_design", b=b["id"]))
                 today = date.today()
                 lines = [dict(description=d, quantity=q, rate=r, amount=invoicing.line_amount(q, r), kind=k, unit=u, detail=t) for d, q, r, k, u, t in (
-                    ("Monthly retainer", 100, 50000, "service", "", today.strftime("%B %Y")),
+                    ("Monthly services", 100, 50000, "service", "", today.strftime("%B %Y")),
                     ("On-site support", 250, 9000, "service", "hours", "Setting up new computers"),
                     ("Network switch", 200, 4500, "product", "each", ""))]
                 sample = dict(number=f"{b['prefix']}{b['next_number']}", test=0, bill_to="Sample Client\n123 Main Street\nAnytown", paid=0,
@@ -910,9 +910,9 @@ def register(app, ctx):
             sql("""INSERT INTO invoice_schedule (id, business, client, description, amount, cadence, next_date, anchor, auto, created)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", (schedule_id, b["id"], client["id"], *fields, stamp()))
             save_schedule_lines(schedule_id, lines)
-            audit("Retainer added", f"{client['name']} · {usd(fields[1])} {fields[2].lower()}")
+            audit("Recurring invoice added", f"{client['name']} · {usd(fields[1])} {fields[2].lower()}")
             flash(f"{client['name']} will be invoiced {usd(fields[1])} {fields[2].lower()}, starting {nice(fields[3])}.", "success")
-        return mutation(save, "business_clients", b=b["id"], _anchor="retainers")
+        return mutation(save, "business_clients", b=b["id"], _anchor="recurring")
 
     @app.post("/business/retainers/<schedule_id>")
     def update_schedule(schedule_id):
@@ -924,7 +924,12 @@ def register(app, ctx):
                 sql("UPDATE invoice_schedule SET active=?, next_date=? WHERE id=?",
                     (0 if s["active"] else 1, invoicing.upcoming(s["next_date"], s["anchor"], s["cadence"], date.today())
                      if not s["active"] else s["next_date"], schedule_id))
-                audit("Retainer " + ("paused" if s["active"] else "resumed"), s["description"])
+                audit("Recurring invoice " + ("paused" if s["active"] else "resumed"), s["description"])
+            elif action == "delete":  # invoices made from it keep their own lines
+                sql("DELETE FROM invoice_schedule_line WHERE schedule=?", (schedule_id,))
+                sql("DELETE FROM invoice_schedule WHERE id=?", (schedule_id,))
+                audit("Recurring invoice deleted", f"{s['description']} · {usd(s['amount'])}")
+                flash("Recurring invoice deleted. Invoices already made from it stay.", "success")
             elif action == "now":
                 b = get_row("business", s["business"])
                 made.append(new_invoice(b, pick_client(b, s["client"]), date.today().isoformat(),
@@ -937,9 +942,9 @@ def register(app, ctx):
                 sql("""UPDATE invoice_schedule SET description=?, amount=?, cadence=?, next_date=?, anchor=?, auto=? WHERE id=?""",
                     (*fields[:4], anchor, fields[5], schedule_id))
                 save_schedule_lines(schedule_id, lines)
-                audit("Retainer updated", f"{fields[0]} · {usd(fields[1])}")
+                audit("Recurring invoice updated", f"{fields[0]} · {usd(fields[1])}")
                 flash("Saved.", "success")
-        response = mutation(save, "business_clients", b=s["business"], _anchor="retainers")
+        response = mutation(save, "business_clients", b=s["business"], _anchor="recurring")
         return redirect(url_for("invoice_page", invoice_id=made[0])) if made else response
 
     @app.get("/business/invoices")
@@ -1014,7 +1019,7 @@ def register(app, ctx):
                                                     invoice["pay_url"], get_design(invoice["business"]),
                                                     direct_ways(invoice, invoice["business"])), mimetype="application/pdf")
         name = re.sub(r"[^A-Za-z0-9._-]+", "-", invoice["number"])
-        response.headers["Content-Disposition"] = f'inline; filename="Invoice-{name}.pdf"'
+        response.headers["Content-Disposition"] = f'{"attachment" if request.args.get("download") else "inline"}; filename="Invoice-{name}.pdf"'
         return response
 
     def settle_first(invoice, b):
@@ -1178,5 +1183,5 @@ def register(app, ctx):
         get_row=get_row, page=page, stamp=stamp, url=url, current=current, clients=clients, schedules=schedules, items=items,
         cost_lines=cost_lines, positive=positive, a_date=a_date, whole=whole, fail=_fail, pick_client=pick_client, form_lines=form_lines,
         extra_lines=extra_lines, new_invoice=new_invoice))
-    bizdocs.register(app, ctx, SimpleNamespace(get_row=get_row, page=page, stamp=stamp, current=current, clients=clients))
+    bizdocs.register(app, ctx, SimpleNamespace(invoice_rows=invoice_rows, get_row=get_row, page=page, stamp=stamp, current=current, clients=clients))
     return SimpleNamespace(received=received, attention=attention)

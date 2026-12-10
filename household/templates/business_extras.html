@@ -7,7 +7,7 @@
 {% for c in waiting %}
 <section class="panel">
   <div class="section-head"><h2>{{ c.name }}</h2><strong class="amount">{{ c.total|money }}</strong></div>
-  <p class="muted">{% set s = next_dates.get(c.id) %}{% if s %}Goes on the retainer invoice on {{ s.next_date }}{{ ', which is emailed automatically' if s.auto }}.{% else %}No retainer is running, so make an invoice when you're ready.{% endif %}</p>
+  <p class="muted">{% set s = next_dates.get(c.id) %}{% if s %}Goes on the recurring invoice on {{ s.next_date }}{{ ', which is emailed automatically' if s.auto }}.{% else %}No recurring invoice is set up, so make an invoice when you're ready.{% endif %}</p>
   {% for x in c.lines %}<div class="list-row"><div><strong>{{ x.description }}</strong><small>{{ x.done_on }} · {{ quantity(x.quantity) }}{% if x.unit %} {{ x.unit }}{% endif %} × {{ x.rate|money }}{% if x.detail %} · {{ x.detail }}{% endif %}{% if x.purchase %} · cost you {{ (-x.cost)|money }}{% endif %}{% if x.receipt %} · <a href="{{ url_for('receipt_page', receipt_id=x.receipt) }}">Receipt</a>{% endif %}</small></div>
     <div class="inline"><strong class="amount">{{ x.amount|money }}</strong><form method="post" action="{{ url_for('delete_extra', extra_id=x.id) }}" data-confirm="Remove this?">{{ csrf() }}<button class="quiet">Remove</button></form></div></div>{% endfor %}
   <form class="biz-actions" method="post" action="{{ url_for('invoice_extras', client_id=c.id) }}">{{ csrf() }}<button>Draft an invoice now</button></form>

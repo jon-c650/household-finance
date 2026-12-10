@@ -21,7 +21,7 @@
 {% if not has_client or not designed or not mail_ready or not b.stripe_mode %}
 <section class="panel">
   <h2>Finish setting up</h2>
-  {% if not has_client %}<div class="list-row"><div><strong>Add a client</strong><small>Who you invoice, and any retainer they pay</small></div><a class="button-link" href="{{ url_for('business_clients', b=b.id) }}">Add client</a></div>{% endif %}
+  {% if not has_client %}<div class="list-row"><div><strong>Add a client</strong><small>Who you invoice, and anything you bill them regularly</small></div><a class="button-link" href="{{ url_for('business_clients', b=b.id) }}">Add client</a></div>{% endif %}
   {% if not designed %}<div class="list-row"><div><strong>Add your logo</strong><small>Choose the logo, color and layout of your invoices</small></div><a class="button-link" href="{{ url_for('business_design', b=b.id) }}">Add logo</a></div>{% endif %}
   {% if not mail_ready %}<div class="list-row"><div><strong>Set up email</strong><small>Invoices go out through your mail server, under Admin → Email</small></div>{% if g.user.role == 'admin' %}<a class="button-link" href="{{ url_for('admin_email') }}">Set up</a>{% endif %}</div>{% endif %}
   {% if not b.stripe_mode %}<div class="list-row"><div><strong>Choose how you get paid</strong><small>Connect PayPal or Stripe for a Pay button, and add Zelle or Venmo. Without these, clients pay you the way your payment note says</small></div>{% if g.user.role == 'admin' %}<a class="button-link" href="{{ url_for('admin_business_payments', b=b.id) }}">Set up</a>{% endif %}</div>{% endif %}
@@ -42,7 +42,7 @@
 
 {% if schedules %}
 <section class="panel">
-  <div class="section-head"><h2>Retainers</h2><a href="{{ url_for('business_clients', b=b.id) }}#retainers">Manage →</a></div>
+  <div class="section-head"><h2>Recurring invoices</h2><a href="{{ url_for('business_clients', b=b.id) }}#recurring">Manage →</a></div>
   {% for s in schedules if s.active and s.client_active %}<div class="list-row"><div><strong>{{ s.client_name }}</strong><small>{{ s.description }} · {{ s.cadence }} · next {{ s.next_date }}{{ ', sent automatically' if s.auto else ', as a draft to check' }}</small></div><strong class="amount">{{ s.amount|money }}</strong></div>
   {% else %}<p class="muted empty">None running.</p>{% endfor %}
 </section>

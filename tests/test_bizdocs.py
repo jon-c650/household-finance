@@ -43,6 +43,21 @@ class BusinessDocumentsTest(test_business.BusinessTest):
         self.assertEqual(len(self.docs()), 2)
         self.assertEqual(len(self.app_rows("SELECT document FROM business_document_file")), 2)
 
+    def test_invoices_are_in_the_clients_documents(self):
+        page = self.draft("300")
+        theirs = self.page(f"&client={self.client_id}")
+        for expected in (">Invoice G-2001<", "Draft", "$300.00", f'href="{page}/pdf"'):
+            self.assertIn(expected, theirs)
+        self.assertNotIn(">Invoice G-2001<", self.page("&client=own"))
+        self.assertIn(">Invoice G-2001<", self.page("&kind=invoice&q=g-2001"))
+        self.assertNotIn(">Invoice G-2001<", self.page("&kind=tax"))
+        for query, how in (("", "inline"), ("?download=1", "attachment")):
+            self.assertTrue(self.get(self.alex, page + "/pdf" + query).headers["Content-Disposition"].startswith(how))
+        self.save(("Old invoice.pdf", pdf("QB")), kind="invoice")  # ones made elsewhere can be filed with them
+        self.assertIn(">Old invoice<", self.page("&kind=invoice"))
+        self.post(self.alex, page + "/delete")
+        self.assertNotIn(">Invoice G-2001<", self.page())
+
     def test_wrong_files_and_other_businesses_are_refused(self):
         self.save(("good.pdf", pdf("ok")), ("page.html", b"<script>alert(1)</script>"))  # all or nothing
         self.save(("empty.txt", b""))

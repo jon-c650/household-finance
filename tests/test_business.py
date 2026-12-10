@@ -396,6 +396,17 @@ class BusinessTest(HouseholdCase):
         self.post(self.alex, path, **edit)
         self.assertEqual(self.rows("business_contact"), [])
 
+    def test_delete_a_recurring_invoice(self):
+        self.retainer(auto="")
+        self.run_daily()
+        schedule, page = self.rows("invoice_schedule")[0]["id"], "/business/invoices/" + self.rows("invoice")[0]["id"]
+        self.assertNotIn("etainer<", self.text("/business/clients").replace(">Retainer<", ""))
+        self.post(self.alex, f"/business/retainers/{schedule}", action="delete")
+        self.assertEqual((self.rows("invoice_schedule"), self.rows("invoice_schedule_line")), ([], []))
+        self.assertIn("$750.00", self.text(page))  # what it already made stays
+        self.run_daily()
+        self.assertEqual(len(self.rows("invoice")), 1)
+
     def test_retainer_with_several_lines(self):
         self.write("UPDATE business SET terms_days=0")
         self.retainer(description=["Monitoring", "Hosting"], detail=["", "Virtual servers"], quantity=["1", "2"], rate=["100", "100"])

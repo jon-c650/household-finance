@@ -1,6 +1,7 @@
 """Business documents: contracts, tax forms, insurance and other papers, for a client or the business itself.
 
 Files are only kept and handed back. They are never read, and never sent to clients or any other service.
+Invoices made here are listed too, straight from the invoice, so the list is never out of step with it.
 """
 import io
 from uuid import uuid4
@@ -10,7 +11,7 @@ from flask import abort, flash, g, redirect, request, send_file, url_for
 from . import papers
 from .finance import label
 
-KINDS = {"contract": "Contracts & agreements", "quote": "Proposals & quotes", "tax": "Tax forms (W-9, 1099)", "insurance": "Insurance",
+KINDS = {"invoice": "Invoices", "contract": "Contracts & agreements", "quote": "Proposals & quotes", "tax": "Tax forms (W-9, 1099)", "insurance": "Insurance",
          "license": "Licenses & registration", "project": "Project & technical", "vendor": "Vendors & purchases", "other": "Other"}
 # Office files are kept as they are and only ever downloaded, never opened in the browser.
 OFFICE = (".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".odt", ".ods", ".csv", ".txt")
@@ -40,6 +41,9 @@ def register(app, ctx, core):
             """SELECT business_document.*, business_client.name AS client_name FROM business_document
                LEFT JOIN business_client ON business_client.id=business_document.client
                WHERE business_document.business=? ORDER BY uploaded DESC, title""", (b["id"],))]
+        rows += [dict(invoice=i, client=i["client"], client_name=i["client_name"], kind="invoice", kind_name="Invoices", title=f"Invoice {i['number']}",
+                      note=i["note"], filename="", uploaded=i["created"]) for i in core.invoice_rows("invoice.business=?", (b["id"],))]
+        rows.sort(key=lambda r: r["uploaded"], reverse=True)
         total, people = len(rows), core.clients(b)
         client, kind, q = request.args.get("client", ""), request.args.get("kind", ""), request.args.get("q", "").strip()[:60]
         if client:
