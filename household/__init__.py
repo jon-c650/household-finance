@@ -1524,6 +1524,7 @@ def create_app(config=None):
         sql("DELETE FROM asset_estimate WHERE account=?", (account_id,))
         sql("DELETE FROM asset_detail WHERE account=?", (account_id,))
         sql("DELETE FROM asset_purchase WHERE account=?", (account_id,))
+        sql("DELETE FROM asset_payment WHERE account=?", (account_id,))
         sql("UPDATE asset_detail SET loan=NULL WHERE loan=?", (account_id,))
         sql("UPDATE project SET asset=NULL WHERE asset=?", (account_id,))
         sql("UPDATE audit SET account=NULL WHERE account=?", (account_id,))  # keep the history, drop the link

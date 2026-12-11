@@ -934,6 +934,15 @@ CREATE TABLE IF NOT EXISTS asset_purchase (
     status TEXT NOT NULL CHECK (status IN ('waiting','done')),
     updated TEXT NOT NULL
 );
+-- The rest of a home's monthly payment (property taxes, insurance and mortgage insurance, usually paid through escrow) and the total.
+CREATE TABLE IF NOT EXISTS asset_payment (
+    account TEXT PRIMARY KEY REFERENCES account(id),
+    tax BIGINT,
+    insurance BIGINT,
+    mortgage_insurance BIGINT,
+    total BIGINT,
+    updated TEXT NOT NULL
+);
 -- Papers kept with a business, for one client or for the business itself (client NULL).
 CREATE TABLE IF NOT EXISTS business_document (
     id TEXT PRIMARY KEY,

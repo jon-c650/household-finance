@@ -37,6 +37,15 @@ Appraisal Fee $405.00
 Annual Percentage Rate (APR) 6.274%
 First Payment Date {US(closing + 40)}"""
 
+LETTER = """PRELIMINARY PAYMENT LETTER
+Monthly Principal and Interest $ 1,822.83
+Monthly Property Tax Reserve*** $ 312.50 *
+Monthly Hazard Insurance Reserve $95 *
+Monthly Flood Insurance Reserve $ *
+Monthly Mortgage Insurance Reserve $ 135.62 *
+Monthly City Property Taxes $ *
+Total Preliminary Monthly Payment**** $2,365.95 Escrows Required"""
+
 
 def pdf(text):
     doc = FPDF()
@@ -146,9 +155,9 @@ class PapersTest(AdminBase):
         for r in self.app_rows("SELECT id FROM asset_document"):
             self.post(self.alex, f"/documents/{r['id']}/delete")
         self.assertEqual(self.app_rows("SELECT document FROM asset_document_file"), [])
-        self.figures()
+        self.figures(total="2400")
         self.post(self.alex, f"/accounts/{self.home}/remove")
-        self.assertEqual(self.app_rows("SELECT account FROM asset_purchase"), [])
+        self.assertEqual(self.app_rows("SELECT account FROM asset_purchase UNION ALL SELECT account FROM asset_payment"), [])
 
     def test_large_upload_is_allowed_here_only(self):
         big = pdf(APPRAISAL) + b"\n%" + b"x" * 16_000_000
@@ -191,6 +200,24 @@ class PapersTest(AdminBase):
         self.figures(closing=D(-900), action="record", loan_amount="280000")
         self.assertEqual(self.app_rows("SELECT opened, opening FROM account WHERE kind='Mortgage'"), [{"opened": D(0), "opening": -28000000}])
         self.assertEqual(self.app_rows("SELECT purchase_date FROM asset_detail")[0]["purchase_date"], D(-900))
+
+    def test_escrow_and_total_payment(self):
+        self.assertEqual(papers.find_figures("mortgage", LETTER), dict(
+            payment=182283, tax=31250, insurance=9500, mortgage_insurance=13562, total=236595))
+        checklist = "Estimated Taxes, Insurance & Assessments $407.50 x Property Taxes YES x Homeowner's Insurance YES"
+        self.assertEqual(papers.find_figures("mortgage", checklist), {})
+        self.save(("letter.pdf", pdf(LETTER)), kind="mortgage")
+        page = self.page()
+        for text in ('value="312.50"', 'value="95.00"', 'value="135.62"', 'value="2365.95"', "Total monthly payment"):
+            self.assertIn(text, page)
+        self.assertNotIn("The total includes", page)  # the parts add up
+        self.figures(action="save", total="2400", tax="312.50", insurance="95", mortgage_insurance="135.62")
+        self.assertEqual(self.app_rows("SELECT tax, insurance, mortgage_insurance, total FROM asset_payment"),
+                         [dict(tax=31250, insurance=9500, mortgage_insurance=13562, total=240000)])
+        self.assertIn("The total includes $34.05 more", self.page())
+        self.figures(closing=D(0), action="record", total="2400", tax="312.50", insurance="95", mortgage_insurance="135.62")
+        loan = self.app_rows("SELECT loan FROM asset_detail")[0]["loan"]
+        self.assertEqual(self.app_rows("SELECT minimum FROM debt_terms WHERE account=?", (loan,))[0]["minimum"], 182283)  # only P&I pays down the loan
 
     def test_wrong_entries_change_nothing(self):
         for bad in (dict(value="-5"), dict(rate="lots"), dict(closing=""), dict(value="", loan_amount="")):
