@@ -1568,6 +1568,16 @@ class EmailTest(AdminBase):
             self.assertEqual(self.cli_output("notify", "--no-weekly"), "Nothing new to send.")
             self.assertEqual(send.call_count, 1)
 
+            # A bill due tomorrow shows its amount and when it's due.
+            self.post(self.alex, "/bills", account=account, name="Electric", amount="142.35",
+                      due=(TODAY + timedelta(days=1)).isoformat(), cadence="Monthly")
+            self.assertEqual(self.cli_output("notify", "--no-weekly"), "alex@example.com: 1 reminder(s)")
+            html = send.call_args.kwargs["html"]
+            for text in ("Bill due", "Electric", "$142.35", "Tomorrow", "Open the Inbox"):
+                self.assertIn(text, html)
+            self.assertIn("Electric: $142.35 due", send.call_args[0][4])
+            send.reset_mock()
+
             # The weekly status goes to everyone who wants it, once a week.
             self.post(self.alex, "/accounts", name="Mom & Dad <joint>", institution="Other", kind="Cash", owner="0",
                       opening="0", opened=D(5))

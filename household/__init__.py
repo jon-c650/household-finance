@@ -7155,16 +7155,19 @@ def create_app(config=None):
         today = date.today()
         lines = []
 
-        def add(key, kind, title, detail, text=None):
-            lines.append(dict(key=key, kind=kind, title=title, detail=detail, text=text or f"{title}: {detail}"))
+        def add(key, kind, title, detail, text=None, amount=None, badge=None):
+            lines.append(dict(key=key, kind=kind, title=title, detail=detail, text=text or f"{title}: {detail}",
+                              amount=amount, badge=badge))
 
         nice = lambda iso: date.fromisoformat(iso).strftime("%a, %b %-d")
         for bill in items["bills"]:
             if bill["due"] <= (today + timedelta(days=3)).isoformat():
                 when = "overdue since" if bill["due"] < today.isoformat() else "due"
+                days = (date.fromisoformat(bill["due"]) - today).days
                 add(f"bill:{bill['id']}:{bill['due']}", "overdue" if when.startswith("overdue") else "bill", bill["name"],
-                    f"{money(bill['amount'])} {when} {nice(bill['due'])} · {bill['account_name']}",
-                    f"{bill['name']}: {money(bill['amount'])} {when} {bill['due']} ({bill['account_name']})")
+                    f"{when[:1].upper()}{when[1:]} {nice(bill['due'])} · {bill['account_name']}",
+                    f"{bill['name']}: {money(bill['amount'])} {when} {bill['due']} ({bill['account_name']})",
+                    amount=bill["amount"], badge="Overdue" if days < 0 else "Today" if days == 0 else "Tomorrow" if days == 1 else nice(bill["due"]))
         for conn in items["connections"]:
             status = conn["last_status"] or ""
             problem = (status if not status[:1].isdigit() else
@@ -7337,7 +7340,7 @@ def create_app(config=None):
             send_mail(person["email"], f"Household Finance: {heading}",
                       "\n".join("• " + item["text"] for item in new) + footer,
                       html=render_template("email/reminders.html", items=new, heading=heading, name=person["name"],
-                                           link=app_link))
+                                           link=app_link, today=date.today()))
             now = datetime.now(timezone.utc).isoformat()
             for key in [item["key"] for item in new]:
                 sql("INSERT INTO mail_log VALUES (?, ?, ?) ON CONFLICT (user_id, item) DO NOTHING",

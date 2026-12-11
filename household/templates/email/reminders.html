@@ -1,23 +1,43 @@
 {% extends "email/base.html" %}
 {% set title = heading[:1]|upper ~ heading[1:] %}
+{#- kind: (tint, color, label, symbol). Symbols are plain characters every mail app can show. -#}
 {% set styles = {
-  'overdue': ('#fde8e8', '#b42318', 'Overdue bill'), 'bill': ('#e8f0fd', '#1d4ed8', 'Bill due'),
-  'budget': ('#fdf1e3', '#8f4a0b', 'Budget check-in'), 'sync': ('#fdf3dc', '#8a5a00', 'Bank sync'),
-  'stale': ('#fdf3dc', '#8a5a00', 'Bank data out of date'),
-  'card': ('#fdf3dc', '#8a5a00', 'Credit card'), 'fsa': ('#eaf6ee', '#1f6b3a', 'FSA / HRA'),
-  'promo': ('#fdf3dc', '#8a5a00', 'Promo ending') } %}
+  'overdue': ('#fde8e8', '#b42318', 'Overdue bill', '!'), 'bill': ('#e8f0fd', '#1d4ed8', 'Bill due', '$'),
+  'budget': ('#fdf1e3', '#8f4a0b', 'Budget check-in', '%'), 'sync': ('#fdf3dc', '#8a5a00', 'Bank sync', '&#8635;'),
+  'stale': ('#fdf3dc', '#8a5a00', 'Bank data out of date', '&#8635;'),
+  'card': ('#fdf3dc', '#8a5a00', 'Credit card', '%'), 'fsa': ('#eaf6ee', '#1f6b3a', 'FSA / HRA', '+'),
+  'promo': ('#fdf3dc', '#8a5a00', 'Promo ending', '%'), 'closing': ('#eaf6ee', '#1f6b3a', 'Home closing', '&#8962;'),
+  'business': ('#eef0fd', '#3b3fb6', 'Business', '$') } %}
+{% set bills = items|selectattr('amount')|list %}
 {% block preview %}{{ items|map(attribute='text')|join(' · ')|truncate(140) }}{% endblock %}
+{% block header_right %}<td align="right" style="vertical-align:middle;color:#9fb3cf;font-size:13px;white-space:nowrap;">{{ today.strftime('%a, %b %-d') }}</td>{% endblock %}
 {% block content %}
-  <p style="font-size:15px;line-height:1.5;color:#4a5a70;margin:18px 0 6px;">Hi {{ name }}, {{ 'this needs' if items|length == 1 else 'these need' }} a look:</p>
-  {% for item in items %}{% set st = styles.get(item.kind, ('#eef1f5', '#4a5a70', 'Reminder')) %}
-  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top:10px;border:1px solid #e3e8ef;border-left:5px solid {{ st[1] }};border-radius:10px;"><tr><td style="padding:12px 16px;">
-    <span style="background:{{ st[0] }};color:{{ st[1] }};font-size:11px;font-weight:800;letter-spacing:.04em;text-transform:uppercase;padding:2px 8px;border-radius:9px;">{{ st[2] }}</span>
-    <div style="font-size:16px;font-weight:700;margin-top:6px;">{{ item.title }}</div>
-    <div style="font-size:14px;color:#4a5a70;margin-top:2px;">{{ item.detail }}</div>
-  </td></tr></table>
+  <p style="font-size:16px;line-height:1.5;color:#1c2430;margin:20px 0 0;">Hi {{ name }},</p>
+  <p style="font-size:15px;line-height:1.5;color:#4a5a70;margin:4px 0 0;">{{ 'Here’s one thing' if items|length == 1 else 'Here are ' ~ items|length ~ ' things' }} worth a quick look today.</p>
+  {% if bills|length > 1 %}
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top:16px;background:#f4f7fb;border-radius:12px;"><tr>
+    <td style="padding:12px 16px;font-size:14px;color:#4a5a70;">{{ bills|length }} bills to pay</td>
+    <td align="right" style="padding:12px 16px;font-size:17px;font-weight:800;color:#1c2430;white-space:nowrap;">{{ (bills|sum(attribute='amount'))|money }}</td>
+  </tr></table>
+  {% endif %}
+  {% for item in items %}{% set st = styles.get(item.kind, ('#eef1f5', '#4a5a70', 'Reminder', '&#8226;')) %}
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top:12px;border:1px solid #e3e8ef;border-radius:12px;background:#ffffff;"><tr>
+    <td width="44" style="padding:14px 0 14px 14px;vertical-align:top;">
+      <div style="width:34px;height:34px;line-height:34px;border-radius:17px;background:{{ st[0] }};color:{{ st[1] }};font-size:17px;font-weight:800;text-align:center;">{{ st[3]|safe }}</div>
+    </td>
+    <td style="padding:14px 12px;vertical-align:top;">
+      <div style="color:{{ st[1] }};font-size:11px;font-weight:800;letter-spacing:.05em;text-transform:uppercase;">{{ st[2] }}</div>
+      <div style="font-size:16px;font-weight:700;color:#1c2430;margin-top:3px;">{{ item.title }}</div>
+      <div style="font-size:14px;line-height:1.45;color:#4a5a70;margin-top:3px;">{{ item.detail }}</div>
+    </td>
+    {% if item.amount %}<td align="right" style="padding:14px 14px 14px 0;vertical-align:top;white-space:nowrap;">
+      <div style="font-size:17px;font-weight:800;color:#1c2430;">{{ item.amount|money }}</div>
+      <div style="display:inline-block;margin-top:5px;background:{{ st[0] }};color:{{ st[1] }};font-size:12px;font-weight:700;padding:2px 9px;border-radius:9px;">{{ item.badge }}</div>
+    </td>{% endif %}
+  </tr></table>
   {% endfor %}
-  <p style="font-size:13px;color:#6b7686;margin:14px 0 0;">Each reminder is sent once.</p>
+  <p style="font-size:13px;line-height:1.5;color:#6b7686;margin:16px 0 0;">You'll get each reminder once. Everything is also waiting in your Inbox.</p>
 {% endblock %}
-{% block button %}<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin-top:22px;"><tr>
+{% block button %}<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin-top:20px;"><tr>
   <td style="background:#2f6fd6;border-radius:9px;"><a href="{{ link('/inbox') }}" style="display:inline-block;padding:12px 22px;color:#ffffff;font-weight:700;font-size:15px;text-decoration:none;">Open the Inbox</a></td>
 </tr></table>{% endblock %}
