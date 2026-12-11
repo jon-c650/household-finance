@@ -67,6 +67,10 @@ class ReadingTest(unittest.TestCase):
             lender="Example Home Loans"))
         self.assertEqual(papers.find_figures("appraisal", "The market value is $352,000, as of then.")["value"], 35200000)
         self.assertEqual(papers.find_figures("mortgage", "Annual Interest Rate information to follow"), {})
+        # The blank form's own wording isn't the appraisal's date, and dates can be written with dashes.
+        form = "This form is for reports with an effective date on or after April 1, 2009. "
+        self.assertNotIn("valued", papers.find_figures("appraisal", form))
+        self.assertEqual(papers.find_figures("appraisal", form + "Effective Date of Appraisal: 12-8-2026")["valued"], "2026-12-08")
         self.assertEqual(papers.find_figures("other", APPRAISAL), {})
 
     def test_ai_sees_no_long_numbers_and_cannot_invent_figures(self):

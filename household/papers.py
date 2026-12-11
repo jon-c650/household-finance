@@ -33,7 +33,7 @@ NAMES = dict(value="Appraised value", valued="Appraisal date", price="Purchase p
              first_payment="First payment")
 
 _USD = r"\$\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(\.[0-9]{2})?(?![0-9]|,[0-9])"
-_WHEN = f"(?P<v>{_DATE})"
+_WHEN = f"(?P<v>{_DATE}|[0-9]{{1,2}}-[0-9]{{1,2}}-[0-9]{{4}})"  # also 12-8-2026
 _RATE = r"([0-9]{1,2}(?:\.[0-9]{1,4})?)\s*%"
 PATTERNS = {
     "appraisal": {
@@ -41,7 +41,7 @@ PATTERNS = {
                   r"subject of this report is[^$0-9]{0,40}" + _USD,
                   r"(?:final )?(?:opinion|estimate) of (?:the )?(?:market )?value[^$0-9]{0,80}" + _USD,
                   r"(?:appraised|market) value[^$0-9]{0,60}" + _USD],
-        "valued": [r"effective date(?: of (?:the |this )?appraisal)?[^0-9]{0,30}?" + _WHEN, r"\bas of[\s:,]{0,10}" + _WHEN],
+        "valued": [r"effective date(?: of (?:the |this )?appraisal)?[\s:.-]{0,12}" + _WHEN, r"\bas of[\s:,]{0,10}" + _WHEN],
         "price": [r"contract price[^$0-9]{0,20}" + _USD],
     },
     "mortgage": {
@@ -139,7 +139,7 @@ def find_figures(kind, text):
                 value = int(match.group(1).replace(",", "")) * 100 + int((match.group(2) or ".0")[1:])
                 value = value if value >= (1_000_00 if field != "payment" else 10_00) else None
             elif field in DATE_FIELDS:
-                value = _date(match.group("v"))
+                value = _date(match.group("v").replace("-", "/"))
             else:
                 value = match.group(1).strip(" ,.")
             if value:
