@@ -949,6 +949,141 @@ class PlanningBase(HouseholdCase):
         self.upload(self.alex, self.card + "/import", payload, reference="ID")
 
 
+
+class SplitTest(PlanningBase):
+    """One purchase split across categories counts each part in its own category everywhere."""
+
+    def entry(self, memo):
+        return self.app_rows("SELECT id FROM entry WHERE memo=?", (memo,))[0]["id"]
+
+    def test_split_counts_each_part_in_its_category(self):
+        today = TODAY.isoformat()
+        self.importing([(today, "COSTCO WHSE 123", "-160.00"), (today, "TRADER JOES 5", "-30.00")])
+        costco = self.entry("COSTCO WHSE 123")
+        self.post(self.alex, f"{self.card}/entry/{self.entry('TRADER JOES 5')}/category", category="Groceries")
+        page = self.get(self.alex, f"{self.card}/entry/{costco}").data.decode()
+        self.assertIn("Split this transaction", page)
+
+        # $120 groceries, and the blank line takes the $40 that's left.
+        self.post(self.alex, f"{self.card}/entry/{costco}/split", category0="Groceries", amount0="120",
+                  category1="Shopping", amount1="", note1="Paper towels", **{"from": "entry"})
+        parts = self.app_rows("SELECT category, amount, note FROM entry_split WHERE entry=? ORDER BY part", (costco,))
+        self.assertEqual([tuple(r.values()) for r in parts], [("Groceries", -12000, ""), ("Shopping", -4000, "Paper towels")])
+        self.assertEqual(self.app_rows("SELECT category FROM entry WHERE id=?", (costco,))[0]["category"], "Groceries")
+        page = self.get(self.alex, f"{self.card}/entry/{costco}").data.decode()
+        self.assertIn("split into 2 parts", page)
+        self.assertIn("Undo the split", page)
+
+        # Reports, CSV and budgets all see the parts.
+        report = self.get(self.alex, f"/reports?start={today}&end={today}&group=category").data.decode()
+        self.assertIn("Split · part 2 of 2 · Paper towels", report)
+        csv = self.get(self.alex, f"/reports?start={today}&end={today}&format=csv").data.decode()
+        self.assertIn("Shopping", csv)
+        self.assertIn("-40.00", csv)
+        self.post(self.alex, "/budgets", category="Groceries", amount="500")
+        self.post(self.alex, "/budgets", category="Shopping", amount="100")
+        budgets = self.get(self.alex, "/budgets").data.decode()
+        self.assertIn("$150.00", budgets)  # groceries: 120 + 30
+        self.assertIn("$40.00", budgets)   # shopping: the split part only
+        self.assertNotIn("$160.00", budgets)
+
+        # The single category menu won't quietly undo a split.
+        self.post(self.alex, f"{self.card}/entry/{costco}/category", category="Dining")
+        self.assertEqual(self.app_rows("SELECT category FROM entry WHERE id=?", (costco,))[0]["category"], "Groceries")
+
+        # Undo puts the whole amount back in one category.
+        self.post(self.alex, f"{self.card}/entry/{costco}/split", action="undo", **{"from": "entry"})
+        self.assertEqual(self.app_rows("SELECT COUNT(*) AS n FROM entry_split")[0]["n"], 0)
+        self.assertIn("Split this transaction", self.get(self.alex, f"{self.card}/entry/{costco}").data.decode())
+        actions = [r["action"] for r in self.app_rows("SELECT action FROM audit")]
+        self.assertIn("Split saved", actions)
+        self.assertIn("Split removed", actions)
+
+    def test_split_must_add_up(self):
+        self.importing([(TODAY.isoformat(), "TARGET 99", "-100.00"), (TODAY.isoformat(), "REFUND STORE", "25.00")])
+        target = self.entry("TARGET 99")
+        url = f"{self.card}/entry/{target}/split"
+
+        def refused(message, **fields):
+            response = self.post(self.alex, url, **{"from": "entry"}, **fields)
+            self.assertEqual(response.status_code, 302)
+            self.assertIn(message, self.get(self.alex, response.location).data.decode())
+            self.assertEqual(self.app_rows("SELECT COUNT(*) AS n FROM entry_split")[0]["n"], 0)
+
+        refused("$10.00 still needs a category", category0="Groceries", amount0="60", category1="Shopping", amount1="30")
+        refused("That&#39;s $5.00 too much", category0="Groceries", amount0="60", category1="Shopping", amount1="45")
+        refused("A split needs at least two parts", category0="Groceries", amount0="")
+        refused("Only one part can leave its amount blank", category0="Groceries", category1="Shopping", category2="Kids", amount2="5")
+        refused("nothing is left for the blank one", category0="Groceries", amount0="100", category1="Shopping")
+        refused("Choose a category for part 2", category0="Groceries", amount0="60", amount1="40")
+        refused("Choose a category for part 1", category0="Uncategorized", amount0="60", category1="Shopping", amount1="40")
+        # Three exact parts work, and a refund keeps its sign.
+        self.post(self.alex, url, category0="Groceries", amount0="$50.25", category1="Kids", amount1="40",
+                  category2="Pets", amount2="9.75", **{"from": "entry"})
+        self.assertEqual(sum(r["amount"] for r in self.app_rows("SELECT amount FROM entry_split")), -10000)
+        refund = self.entry("REFUND STORE")
+        self.post(self.alex, f"{self.card}/entry/{refund}/split", category0="Groceries", amount0="20",
+                  category1="Shopping", **{"from": "entry"})
+        self.assertEqual(sorted(r["amount"] for r in self.app_rows("SELECT amount FROM entry_split WHERE entry=?", (refund,))),
+                         [500, 2000])
+
+
+
+class RolloverTest(PlanningBase):
+    def write(self, query, params=()):
+        if self.app.config.get("DATABASE_URL"):
+            import psycopg
+            with psycopg.connect(self.app.config["DATABASE_URL"]) as conn:
+                conn.execute(query.replace("?", "%s"), params)
+            return
+        conn = sqlite3.connect(self.app.config["SQLITE_PATH"])
+        with conn:
+            conn.execute(query, params)
+        conn.close()
+
+    def test_leftover_and_overspending_carry_forward(self):
+        self.importing([(months_ago(2, 5), "BISTRO ONE", "-150.00"), (months_ago(1, 5), "BISTRO ONE", "-260.00"),
+                        (months_ago(3, 5), "BISTRO ONE", "-999.00"), (TODAY.replace(day=1).isoformat(), "BISTRO ONE", "-20.00")])
+        self.write("UPDATE entry SET category='Dining' WHERE memo='BISTRO ONE'")
+        self.post(self.alex, "/budgets", category="Dining", amount="200", rollover_shown="1", rollover="1")
+        self.assertEqual(self.app_rows("SELECT since FROM budget_rollover")[0]["since"], TODAY.isoformat()[:7])
+        page = self.get(self.alex, "/budgets").data.decode()
+        self.assertIn("Rolls over", page)  # turned on this month: nothing carried yet
+        self.assertIn("of $200.00", page)
+
+        # Counting from two months ago: +$50 left, then $60 past it, so $10 comes off this month.
+        self.write("UPDATE budget_rollover SET since=?", (months_ago(2, 1)[:7],))
+        page = self.get(self.alex, "/budgets").data.decode()
+        self.assertIn("less $10.00 that earlier months went past it", page)
+        self.assertIn("of $190.00", page)  # the month before rollover ($999) doesn't count
+
+        # Only the earlier month: $50 left carries in.
+        self.write("UPDATE budget_rollover SET since=?", (months_ago(1, 1)[:7],))
+        self.write("UPDATE entry SET amount=-18000 WHERE memo='BISTRO ONE' AND posted=?", (months_ago(1, 5),))
+        page = self.get(self.alex, "/budgets").data.decode()
+        self.assertIn("plus $20.00 left from earlier months", page)
+        self.assertIn("of $220.00", page)
+
+        # A suggested-budget card (no checkbox) leaves rollover alone; unticking turns it off.
+        self.post(self.alex, "/budgets", category="Dining", amount="200")
+        self.assertEqual(len(self.app_rows("SELECT * FROM budget_rollover")), 1)
+        self.post(self.alex, "/budgets", category="Dining", amount="200", rollover_shown="1")
+        self.assertEqual(self.app_rows("SELECT * FROM budget_rollover"), [])
+        self.assertIn("of $200.00", self.get(self.alex, "/budgets").data.decode())
+        self.post(self.alex, "/budgets", category="Dining", amount="200", rollover_shown="1", rollover="1")
+        self.post(self.alex, "/budgets/delete", category="Dining")
+        self.assertEqual(self.app_rows("SELECT * FROM budget_rollover"), [])
+
+    def test_deep_overspending_shows_past_budget(self):
+        self.importing([(months_ago(1, 5), "BISTRO ONE", "-700.00"), (TODAY.replace(day=1).isoformat(), "BISTRO ONE", "-20.00")])
+        self.write("UPDATE entry SET category='Dining' WHERE memo='BISTRO ONE'")
+        self.post(self.alex, "/budgets", category="Dining", amount="200", rollover_shown="1", rollover="1")
+        self.write("UPDATE budget_rollover SET since=?", (months_ago(1, 1)[:7],))
+        page = self.get(self.alex, "/budgets").data.decode()
+        self.assertIn("$320.00 past budget", page)  # 200 - 500 carried = -300 available, 20 spent
+        self.assertEqual(self.get(self.alex, "/").status_code, 200)
+
+
 class PlanningTest(PlanningBase):
     def test_inbox_categorizes_and_remembers(self):
         self.importing([(D(3), "BLUE HERON 881", "-30.00"), (D(2), "BLUE HERON 881", "-41.00"),

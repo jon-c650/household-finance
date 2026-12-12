@@ -37,11 +37,18 @@
       </span>
     </div>
     {{ bar(b.spent, b.amount, 's-' ~ b.status) }}
+    {% if b.rollover %}<p class="rollover-note">{{ icon('sync') }}
+      {% if b.carry > 0 %}{{ b.base|money }} budget plus {{ b.carry|money }} left from earlier months
+      {% elif b.carry < 0 %}{{ b.base|money }} budget, less {{ (-b.carry)|money }} that earlier months went past it
+      {% else %}Rolls over: what's left at the end of the month carries into the next{% endif %}</p>{% endif %}
     <details class="budget-edit"><summary>Edit</summary>
       <div class="inline wrap">
-        <form class="inline" method="post" action="{{ url_for('budgets', month=month) }}">{{ csrf() }}<input type="hidden" name="category" value="{{ b.category }}">
+        <form class="inline wrap" method="post" action="{{ url_for('budgets', month=month) }}">{{ csrf() }}<input type="hidden" name="category" value="{{ b.category }}">
           <label class="sr-only" for="b{{ loop.index }}">Monthly budget for {{ b.category }}</label>
-          <input id="b{{ loop.index }}" name="amount" inputmode="decimal" value="{{ '%.2f'|format(b.amount / 100) }}" required><button>Save</button></form>
+          <input id="b{{ loop.index }}" name="amount" inputmode="decimal" value="{{ '%.2f'|format(b.base / 100) }}" required>
+          <input type="hidden" name="rollover_shown" value="1">
+          <label class="check"><input type="checkbox" name="rollover" value="1" {% if b.rollover %}checked{% endif %}> Roll over what's left</label>
+          <button>Save</button></form>
         <form method="post" action="{{ url_for('delete_budget') }}">{{ csrf() }}<input type="hidden" name="category" value="{{ b.category }}"><button class="quiet">Remove</button></form>
       </div>
     </details>
@@ -71,7 +78,11 @@
   <form class="form-grid" method="post" action="{{ url_for('budgets', month=month) }}">{{ csrf() }}
     <label>Category<select name="category">{% for c, amount, now in candidates %}<option value="{{ c }}">{{ c }}{% if amount %} (avg {{ amount|money }}){% endif %}</option>{% endfor %}</select></label>
     <label>Monthly amount ($)<input name="amount" inputmode="decimal" required placeholder="500.00"></label>
+    <input type="hidden" name="rollover_shown" value="1">
+    <label class="check"><input type="checkbox" name="rollover" value="1"> Roll over what's left into next month</label>
     <div><button class="primary">Set budget</button></div>
   </form>
+  <p class="muted small-note">With rollover on, money a budget doesn't use carries into next month's, which helps with costs that come every few months, like clothes or car care. A month that goes past the budget takes that much off the next.</p>
+
 </section>
 {% endblock %}

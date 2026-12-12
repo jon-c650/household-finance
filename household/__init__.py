@@ -1576,6 +1576,7 @@ def create_app(config=None):
         work = claimed()[0].get(entry_id)
         fsa = benefit_claims()[0].get(entry_id)
         tagged = sql("SELECT project FROM project_item WHERE entry=?", (entry_id,)).fetchone()
+        entry["parts"] = split_map().get(entry_id) or []
         key = merchant_key(entry["memo"])
         names = merchant_names()
         name = names.get(entry["memo"]) or key or entry["memo"]
@@ -1614,7 +1615,7 @@ def create_app(config=None):
         return show(
             "entry.html", account=account, entry=entry, name=name, stats=stats, others=others,
             categories=CATEGORIES, fund=fund, work=work, fsa=fsa, tax=tax, tax_kinds=TAX_KINDS,
-            business_types=BUSINESS_TYPES, merchant=key or entry["memo"],
+            business_types=BUSINESS_TYPES, merchant=key or entry["memo"], split_rows=SPLIT_ROWS,
             tagged=tagged["project"] if tagged else None, project_list=project_choices(),
             original=original["memo"] if original else None, fund_list=fund_list,
             fund_id=fund_id["fund"] if fund_id else None,
@@ -1674,12 +1675,82 @@ def create_app(config=None):
             category = request.form.get("category")
             if category not in CATEGORIES:
                 raise ValueError("Choose a category.")
+            if sql("SELECT 1 FROM entry_split WHERE entry=?", (entry_id,)).fetchone():
+                raise ValueError("This transaction is split. Change the split, or undo it to use one category.")
             if not sql("UPDATE entry SET category=? WHERE id=? AND account=?",
                        (category, entry_id, account_id)).rowcount:
                 abort(404)
             audit("Category changed", category, account_id)
 
         return entry_mutation(save, account_id, entry_id)
+
+    SPLIT_ROWS = 6  # part lines offered on the transaction page
+
+    def read_split(form, total):
+        """The parts typed on the transaction page as (category, amount, note), with the amount signed like
+        ``total``. One line may leave its amount blank to take whatever is left."""
+        lines, blank = [], None
+        for i in range(SPLIT_ROWS):
+            category = form.get(f"category{i}", "")
+            raw = form.get(f"amount{i}", "").strip()
+            note = " ".join(form.get(f"note{i}", "").split())[:120]
+            if not category and not raw:
+                continue
+            if category not in CATEGORIES or category == "Uncategorized":
+                raise ValueError(f"Choose a category for part {len(lines) + 1}.")
+            if raw:
+                amount = abs(cents(raw))
+                if not amount:
+                    raise ValueError(f"Part {len(lines) + 1} needs an amount more than $0.")
+            elif blank is None:
+                blank, amount = len(lines), None
+            else:
+                raise ValueError("Only one part can leave its amount blank to take what's left.")
+            lines.append([category, amount, note])
+        whole = abs(total)
+        given = sum(line[1] for line in lines if line[1] is not None)
+        if blank is not None:
+            if given >= whole:
+                raise ValueError(f"The other parts already add up to {money(given)}, so nothing is left for the blank one.")
+            lines[blank][1] = whole - given
+        elif given != whole:
+            gap = whole - given
+            raise ValueError(f"The parts add up to {money(given)}, but the transaction is {money(whole)}. "
+                             + (f"{money(gap)} still needs a category." if gap > 0 else f"That's {money(-gap)} too much."))
+        if len(lines) < 2:
+            raise ValueError("A split needs at least two parts. To use one category, choose it under Category instead.")
+        sign = -1 if total < 0 else 1
+        return [(c, sign * a, n) for c, a, n in lines]
+
+    @app.post("/accounts/<account_id>/entry/<entry_id>/split")
+    def entry_split(account_id, entry_id):
+        def save():
+            row = sql("SELECT id, memo, amount FROM entry WHERE account=? AND id=?", (account_id, entry_id)).fetchone()
+            if not row:
+                abort(404)
+            if not row["amount"]:
+                raise ValueError("A $0 transaction can't be split.")
+            if request.form.get("action") == "undo":
+                parts = split_map().get(entry_id)
+                if parts:
+                    sql("DELETE FROM entry_split WHERE entry=?", (entry_id,))
+                    audit("Split removed", f"{row['memo'][:60]} · back to {parts_main(parts)}", account_id)
+                    flash(f"The split was undone. The whole amount is now {parts_main(parts)}.", "success")
+                return
+            parts = read_split(request.form, row["amount"])
+            sql("DELETE FROM entry_split WHERE entry=?", (entry_id,))
+            for i, (category, amount, note) in enumerate(parts):
+                sql("INSERT INTO entry_split VALUES (?, ?, ?, ?, ?)", (entry_id, i, category, amount, note))
+            main = parts_main([dict(category=c, amount=a) for c, a, _ in parts])
+            sql("UPDATE entry SET category=? WHERE id=?", (main, entry_id))
+            audit("Split saved", f"{row['memo'][:60]} · " + ", ".join(f"{c} {money(abs(a))}" for c, a, _ in parts), account_id)
+            flash(f"Split into {len(parts)} parts.", "success")
+
+        return entry_mutation(save, account_id, entry_id)
+
+    def parts_main(parts):
+        """The category of the biggest part (the first one on a tie), which the transaction shows in lists."""
+        return max(parts, key=lambda p: (abs(p["amount"]), -parts.index(p)))["category"]
 
     @app.post("/accounts/<account_id>/entry/<entry_id>/project")
     def entry_project(account_id, entry_id):
@@ -1817,6 +1888,7 @@ def create_app(config=None):
         for e in removed:
             sql("DELETE FROM excluded_entry WHERE entry=?", (e,))
             sql("DELETE FROM entry_original WHERE entry=?", (e,))
+            sql("DELETE FROM entry_split WHERE entry=?", (e,))
             sql("DELETE FROM entry WHERE id=?", (e,))
         sql("DELETE FROM entry_link WHERE source=?", (link["source"],))
         audit("Payment unapplied", f"{len(removed)} loan entr{'y' if len(removed) == 1 else 'ies'} removed", link["account"])
@@ -2536,8 +2608,46 @@ def create_app(config=None):
                 if row["amount"] == 0:
                     continue
             kept.append(row)
-        kept.sort(key=lambda r: (r["posted"], r["id"]), reverse=True)
+        kept = expand_splits(kept)
+        kept.sort(key=lambda r: (r["posted"], r["id"], r.get("part", 0)), reverse=True)
         return kept
+
+    def split_map():
+        """Entry id -> its parts (category, amount, note) in order, for every split transaction."""
+        parts = {}
+        for row in sql("SELECT entry, category, amount, note FROM entry_split ORDER BY entry, part"):
+            parts.setdefault(row["entry"], []).append(dict(category=row["category"], amount=row["amount"], note=row["note"]))
+        return parts
+
+    def scale_parts(amounts, total):
+        """``amounts`` shrunk or grown in proportion to add up to ``total`` exactly, in whole cents."""
+        whole = sum(amounts)
+        if not whole or whole == total:
+            return list(amounts)
+        out = [int(a * total / whole) for a in amounts]
+        out[-1] += total - sum(out)
+        return out
+
+    def expand_splits(rows):
+        """A split transaction becomes one row per part, each with its own category and amount, so every
+        total that adds up categories counts each part where it belongs. Each part keeps the transaction's
+        id; ``part`` numbers them and ``split`` says how many there are."""
+        splits = split_map()
+        if not splits:
+            return rows
+        out = []
+        for row in rows:
+            parts = splits.get(row["id"]) if row["source"] == "Ledger" and not row.get("outside") else None
+            if not parts:
+                out.append(row)
+                continue
+            # An FSA reimbursement can lower the amount that counts; the parts shrink in proportion.
+            amounts = scale_parts([p["amount"] for p in parts], row["amount"])
+            for i, (part, amount) in enumerate(zip(parts, amounts)):
+                if amount:
+                    out.append(dict(row, category=part["category"], amount=amount, note=part["note"],
+                                    part=i, split=len(parts)))
+        return out
 
     def match_receipts():
         """Link confirmed, unmatched receipts to a ledger charge of the same amount posted
@@ -2600,7 +2710,8 @@ def create_app(config=None):
         sql("UPDATE receipt SET entry=? WHERE id=?", (entry["id"], receipt["id"]))
         carry_project(receipt["id"], entry["id"])
         if receipt["category"] != "Uncategorized":
-            sql("UPDATE entry SET category=? WHERE id=?", (receipt["category"], entry["id"]))
+            sql("UPDATE entry SET category=? WHERE id=? AND id NOT IN (SELECT entry FROM entry_split)",
+                (receipt["category"], entry["id"]))
 
     # ------------------------------------------------------------------ receipts
     def get_receipt(receipt_id):
@@ -2842,7 +2953,8 @@ def create_app(config=None):
                    status='confirmed' WHERE id=?""",
                 (merchant, purchased, total, tax, category, owner_value(form.get("owner")), notes, receipt_id))
             if receipt["entry"]:
-                sql("UPDATE entry SET category=? WHERE id=?", (category, receipt["entry"]))
+                sql("UPDATE entry SET category=? WHERE id=? AND id NOT IN (SELECT entry FROM entry_split)",
+                    (category, receipt["entry"]))
             if form.get("remember"):
                 pattern = re.sub(r"\s*(#|store|no\.?)\s*[0-9-]+.*$", "", merchant, flags=re.I).strip()[:80]
                 if len(pattern) >= 3:
@@ -3619,14 +3731,52 @@ def create_app(config=None):
             if is_spending(row):
                 spent[row["category"]] = spent.get(row["category"], 0) - row["amount"]
         rows = []
-        for budget in sql("SELECT * FROM budget ORDER BY category"):
-            info = budget_status(max(0, spent.get(budget["category"], 0)), budget["amount"], date.today(), first, last)
-            rows.append(dict(info, category=budget["category"]))
+        budgets = list(sql("SELECT * FROM budget ORDER BY category"))
+        carried = rollover_carry(budgets, first, owner)
+        for budget in budgets:
+            used = max(0, spent.get(budget["category"], 0))
+            carry = carried.get(budget["category"])
+            available = budget["amount"] + (carry or 0)
+            info = budget_status(used, max(available, 0), date.today(), first, last)
+            if available <= 0:  # earlier months used up this month's budget and more
+                info.update(share=1.0 if used else 0, percent=100 if used else 0, left=available - used,
+                            status="over" if used or available < 0 else "ok", ahead=bool(used))
+            rows.append(dict(info, category=budget["category"], base=budget["amount"],
+                             rollover=carry is not None, carry=carry or 0))
         order = {"over": 0, "close": 1, "ok": 2}
         rows.sort(key=lambda r: (order[r["status"]], -r["share"]))
         budgeted = {r["category"] for r in rows}
         unbudgeted = sum(v for k, v in spent.items() if k not in budgeted and v > 0)
         return rows, unbudgeted, spent
+
+    ROLLOVER_MONTHS = 24  # how far back a rollover keeps counting
+
+    def rollover_carry(budgets, first, owner=None):
+        """Category -> what carries into the month starting ``first`` for budgets set to roll over: each full
+        month since rollover was turned on adds what was left of its budget, or takes away what went past it.
+        Uses each budget's amount today for the earlier months too. Budgets that don't roll over are left out."""
+        since = {r["category"]: r["since"] for r in sql("SELECT category, since FROM budget_rollover")}
+        amounts = {b["category"]: b["amount"] for b in budgets if b["category"] in since}
+        if not amounts:
+            return {}
+        earliest = add_months(first, -ROLLOVER_MONTHS).isoformat()[:7]
+        start = max(earliest, min(since[c] for c in amounts))
+        carry = {c: 0 for c in amounts}
+        if start >= first.isoformat()[:7]:
+            return carry
+        spent = {}
+        for row in activity_rows(f"{start}-01", (first - timedelta(days=1)).isoformat(), owner=owner):
+            if row["category"] in amounts and is_spending(row):
+                key = (row["category"], row["posted"][:7])
+                spent[key] = spent.get(key, 0) - row["amount"]
+        month = date.fromisoformat(f"{start}-01")
+        while month < first:
+            label = month.isoformat()[:7]
+            for category, amount in amounts.items():
+                if label >= max(since[category], earliest):
+                    carry[category] += amount - max(0, spent.get((category, label), 0))
+            month = add_months(month, 1)
+        return carry
 
     @app.route("/budgets", methods=["GET", "POST"])
     def budgets():
@@ -3641,7 +3791,18 @@ def create_app(config=None):
                 sql("""INSERT INTO budget VALUES (?, ?) ON CONFLICT (category)
                        DO UPDATE SET amount=excluded.amount""", (category, amount))
                 audit("Budget set", f"{category} · {money(amount)} a month")
-                flash(f"{category} budget set to {money(amount)} a month.", "success")
+                note = ""
+                if request.form.get("rollover_shown"):  # only forms with the checkbox change it
+                    on = bool(sql("SELECT 1 FROM budget_rollover WHERE category=?", (category,)).fetchone())
+                    if request.form.get("rollover") and not on:
+                        sql("INSERT INTO budget_rollover VALUES (?, ?)", (category, date.today().isoformat()[:7]))
+                        audit("Budget rollover on", category)
+                        note = " What's left at the end of this month carries into the next."
+                    elif not request.form.get("rollover") and on:
+                        sql("DELETE FROM budget_rollover WHERE category=?", (category,))
+                        audit("Budget rollover off", category)
+                        note = " Each month now starts fresh."
+                flash(f"{category} budget set to {money(amount)} a month.{note}", "success")
 
             return mutation(save, "budgets", month=request.args.get("month"))
         first, last = month_range(request.args.get("month"))
@@ -3674,6 +3835,7 @@ def create_app(config=None):
         category = request.form.get("category", "")
         if sql("DELETE FROM budget WHERE category=?", (category,)).rowcount:
             audit("Budget removed", category)
+        sql("DELETE FROM budget_rollover WHERE category=?", (category,))
         db().commit()
         return redirect(url_for("budgets"))
 
@@ -4287,7 +4449,7 @@ def create_app(config=None):
             name = names.get(row["memo"]) or merchant_key(row["memo"])
             item = merchants.setdefault(name, dict(merchant=name, category=row["category"], total=0, count=0))
             item["total"] += int(-row["amount"] * weight)
-            item["count"] += row["amount"] < 0
+            item["count"] += row["amount"] < 0 and not row.get("part")  # a split purchase is one visit
         goals = [g for g in goals_with_progress() if not g["done"]]
         goals.sort(key=lambda g: (g["priority"], g["created"]))
         goal = goals[0] if goals else None

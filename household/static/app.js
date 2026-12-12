@@ -288,4 +288,43 @@
     lines().forEach(sync);
     total();
   });
+
+  // Split a transaction: say how much is still left to give a category while the parts are typed.
+  document.querySelectorAll("form[data-split]").forEach(function (form) {
+    var whole = parseInt(form.getAttribute("data-split"), 10);
+    var note = form.querySelector(".split-left");
+    var fmt = function (c) { return "$" + (c / 100).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }); };
+    function update() {
+      var given = 0, blank = 0, used = 0;
+      form.querySelectorAll(".split-line").forEach(function (line) {
+        var category = line.querySelector("select").value, raw = line.querySelector("input[name^=amount]").value.replace(/[$,\s]/g, "");
+        if (!category && !raw) return;
+        used++;
+        if (!raw) { blank++; return; }
+        var value = Math.round(Math.abs(parseFloat(raw)) * 100);
+        if (!isNaN(value)) given += value;
+      });
+      var left = whole - given;
+      note.hidden = used === 0;
+      note.classList.toggle("off", left < 0 || (left > 0 && blank !== 1) || blank > 1 || (blank === 1 && left <= 0));
+      if (blank > 1) note.textContent = "Only one part can leave its amount blank.";
+      else if (left < 0) note.textContent = "The parts are " + fmt(-left) + " more than the " + fmt(whole) + " transaction.";
+      else if (blank === 1) note.textContent = left ? "The blank part gets the " + fmt(left) + " left." : "Nothing is left for the blank part.";
+      else note.textContent = left ? fmt(left) + " left to give a category." : "✓ The parts add up to " + fmt(whole) + ".";
+    }
+    // Lines past the first two stay tucked away until asked for (every line shows without JavaScript).
+    var add = form.querySelector(".split-add");
+    function hidden() { return form.querySelectorAll(".split-extra:not(.shown)"); }
+    if (add && hidden().length) {
+      add.hidden = false;
+      add.addEventListener("click", function () {
+        var next = hidden()[0];
+        if (next) { next.classList.add("shown"); next.querySelector("select").focus(); }
+        if (!hidden().length) add.hidden = true;
+      });
+    }
+    form.addEventListener("input", update);
+    form.addEventListener("change", update);
+    update();
+  });
 })();

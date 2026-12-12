@@ -10,7 +10,7 @@
     <p class="period">{{ entry.posted }} · <a href="{{ url_for('account_page', account_id=account.id) }}">{{ account.name }}</a></p>
     <h1>{{ name }}</h1>
     <p class="muted entry-memo">{% if original %}Bank: {{ original }}{% else %}{{ entry.memo }}{% endif %}</p>
-    <p class="entry-tags"><span class="tag"><span class="swatch c{{ entry.category|cat }}" aria-hidden="true"></span>{{ entry.category }}</span>
+    <p class="entry-tags">{% if entry.parts %}{% for part in entry.parts %}<span class="tag"><span class="swatch c{{ part.category|cat }}" aria-hidden="true"></span>{{ part.category }} {{ part.amount|abs|money }}</span>{% endfor %}{% else %}<span class="tag"><span class="swatch c{{ entry.category|cat }}" aria-hidden="true"></span>{{ entry.category }}</span>{% endif %}
       {% if entry.excluded %}<span class="tag warn">Excluded from totals</span>{% endif %}
       {% if fund %}<span class="tag ai">{{ icon('gift') }} {{ 'From ' if fund[1] == 'spend' else 'Into ' }}{{ fund[0] }}</span>{% endif %}
       {% if work %}<span class="tag info">{{ icon('briefcase') }} Work expense · {{ work }}</span>{% endif %}
@@ -40,12 +40,19 @@
       <button class="quiet">Save</button>
       <small class="muted">{% if original %}The bank called it “{{ original }}”. Clear the box and save to go back to that.{% else %}For example, who a check was written to and what it was for.{% endif %}</small>
     </form>
+    {% if entry.parts %}
+    <div class="split-summary">
+      <p><strong>Category:</strong> split into {{ entry.parts|length }} parts. Each part counts in its own category in budgets, reports and cash flow. <a href="#split">Change the split</a></p>
+    </div>
+    {% else %}
     <form method="post" data-autosave action="{{ url_for('categorize', account_id=account.id, entry_id=entry.id) }}">{{ csrf() }}
       <input type="hidden" name="from" value="entry"><input type="hidden" name="back" value="{{ back or '' }}">
       <label>Category<span class="select-swatch"><span class="swatch c{{ entry.category|cat }}" aria-hidden="true"></span><select name="category">{% for category in categories %}<option data-slot="{{ category|cat }}" {% if category == entry.category %}selected{% endif %}>{{ category }}</option>{% endfor %}</select></span></label>
       <button class="quiet autosave-button">Save</button><span class="autosave-status" role="status"></span>
       {% if stats.visits > stats.same_category %}<small class="muted">Other {{ name }} purchases use other categories. To set them all at once, add a rule under <a href="{{ url_for('rules') }}">Category rules</a>.</small>{% endif %}
+      <small class="muted">Part groceries, part something else? <a href="#split">Split it across categories</a>.</small>
     </form>
+    {% endif %}
     {% if project_list %}
     <form method="post" data-autosave action="{{ url_for('entry_project', account_id=account.id, entry_id=entry.id) }}">{{ csrf() }}
       <input type="hidden" name="from" value="entry"><input type="hidden" name="back" value="{{ back or '' }}">
@@ -75,6 +82,47 @@
     </form>
   </div>
 </section>
+
+{% if entry.amount %}
+<section class="panel" id="split">
+  <div class="section-head"><h2>{{ 'Split across categories' if entry.parts else 'Split this transaction' }}</h2></div>
+  {% if entry.parts %}
+  <div class="table-scroll"><table class="split-table"><thead><tr><th>Category</th><th>Note</th><th class="end">Amount</th></tr></thead>
+    <tbody>{% for part in entry.parts %}<tr><td><span class="swatch c{{ part.category|cat }}" aria-hidden="true"></span> {{ part.category }}</td><td>{{ part.note }}</td>
+      <td class="end amount {{ 'inflow' if part.amount > 0 }}">{{ part.amount|money }}</td></tr>{% endfor %}</tbody>
+    <tfoot><tr><td colspan="2">Total</td><td class="end amount {{ 'inflow' if entry.amount > 0 }}">{{ entry.amount|money }}</td></tr></tfoot>
+  </table></div>
+  {% else %}
+  <p class="muted">Split one purchase into parts, such as a store trip that was $120 Groceries and $40 Shopping. Each part counts in its own category everywhere. Leave one amount blank and it gets whatever is left.</p>
+  {% endif %}
+  <details class="split-edit"{% if not entry.parts %} open{% endif %}>
+    <summary>{{ 'Change the split' if entry.parts else 'Split it' }}</summary>
+    <form method="post" action="{{ url_for('entry_split', account_id=account.id, entry_id=entry.id) }}" data-split="{{ entry.amount|abs }}">{{ csrf() }}
+      <input type="hidden" name="from" value="entry"><input type="hidden" name="back" value="{{ back or '' }}">
+      <div class="split-lines">
+      {% for i in range(split_rows) %}{% set part = entry.parts[i] if i < entry.parts|length else None %}
+      {% set chosen = part.category if part else (entry.category if i == 0 and entry.category != 'Uncategorized' else '') %}
+      <div class="split-line{% if i >= [2, entry.parts|length]|max %} split-extra{% endif %}">
+        <label>Part {{ i + 1 }}<select name="category{{ i }}"><option value="">{{ 'Choose…' if i < 2 else 'Not used' }}</option>{% for category in categories if category != 'Uncategorized' %}<option {% if category == chosen %}selected{% endif %}>{{ category }}</option>{% endfor %}</select></label>
+        <label>Amount<input name="amount{{ i }}" inputmode="decimal" autocomplete="off" value="{{ '%.2f'|format((part.amount|abs) / 100) if part else '' }}" placeholder="{{ 'What’s left' if i == 1 and not entry.parts else '0.00' }}"></label>
+        <label class="split-note">Note<input name="note{{ i }}" maxlength="120" placeholder="Optional" value="{{ part.note if part else '' }}"></label>
+      </div>
+      {% endfor %}
+      </div>
+      <button type="button" class="quiet split-add" hidden>+ Add a part</button>
+      <p class="split-left muted" role="status" hidden></p>
+      <div class="actions"><button>Save the split</button></div>
+    </form>
+    {% if entry.parts %}
+    <form method="post" action="{{ url_for('entry_split', account_id=account.id, entry_id=entry.id) }}">{{ csrf() }}
+      <input type="hidden" name="from" value="entry"><input type="hidden" name="back" value="{{ back or '' }}">
+      <button class="quiet" name="action" value="undo">Undo the split</button>
+      <small class="muted">The whole amount goes back to one category: {{ entry.category }}.</small>
+    </form>
+    {% endif %}
+  </details>
+</section>
+{% endif %}
 
 {% if others %}
 <section class="panel">

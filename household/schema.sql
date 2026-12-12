@@ -978,3 +978,19 @@ CREATE TABLE IF NOT EXISTS pay_ahead (
     source TEXT NOT NULL,
     PRIMARY KEY (account, source)
 );
+-- A transaction split across categories, such as one store trip that was part groceries and part household.
+-- The parts add up to the transaction's amount and replace its single category in every total.
+-- entry.category keeps the biggest part's category for lists that show one category.
+CREATE TABLE IF NOT EXISTS entry_split (
+    entry TEXT NOT NULL REFERENCES entry(id),
+    part INTEGER NOT NULL,
+    category TEXT NOT NULL,
+    amount BIGINT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (entry, part)
+);
+-- Budgets whose leftover (or overspending) carries into the next month, counted from the month in since (YYYY-MM).
+CREATE TABLE IF NOT EXISTS budget_rollover (
+    category TEXT PRIMARY KEY,
+    since TEXT NOT NULL
+);
