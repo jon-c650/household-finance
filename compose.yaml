@@ -5,8 +5,8 @@ services:
     environment:
       POSTGRES_DB: postgres
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:?Run scripts/setup-env.sh first}
-      HOUSEHOLD_DB_PASSWORD: ${DB_PASSWORD:?Run scripts/setup-env.sh first}
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:?Run install.sh first}
+      HOUSEHOLD_DB_PASSWORD: ${DB_PASSWORD:?Run install.sh first}
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./deploy/init-postgres.sh:/docker-entrypoint-initdb.d/01-household.sh:ro
@@ -17,15 +17,17 @@ services:
       timeout: 3s
       retries: 12
   web:
-    build: .
+    # The ready-made image, built by GitHub from this repository after the tests pass. To build from
+    # this folder's source instead, add compose.build.yaml (see docs/development.md).
+    image: ${HOUSEHOLD_IMAGE:-ghcr.io/jon-c650/household-finance:latest}
     restart: unless-stopped
     environment:
       APP_HOST: ${APP_HOST:?Set the private hostname}
       BIND_IP: ${BIND_IP:?Set the private VM IP}
       # Optional: the public name your reverse proxy uses, e.g. finance.example.com
       PUBLIC_HOST: ${PUBLIC_HOST:-}
-      APP_SECRET: ${APP_SECRET:?Run scripts/setup-env.sh first}
-      MFA_KEY: ${MFA_KEY:?Run scripts/setup-env.sh first}
+      APP_SECRET: ${APP_SECRET:?Run install.sh first}
+      MFA_KEY: ${MFA_KEY:?Run install.sh first}
       DATABASE_URL: postgresql://household:${DB_PASSWORD}@db:5432/household
       TZ: ${TZ:-America/Los_Angeles}
       # Optional: set to read receipts with Claude instead of local Tesseract OCR.

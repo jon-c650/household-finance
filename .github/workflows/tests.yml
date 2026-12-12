@@ -39,3 +39,84 @@ jobs:
           # Every test builds its own throwaway schema on this server; SQLite runs use temporary files.
           HOUSEHOLD_TEST_POSTGRES: ${{ matrix.database == 'postgres' && 'postgresql://postgres:postgres@localhost:5432/postgres' || '' }}
         run: python -m unittest discover -s tests -v
+
+  image:
+    # After the tests pass on main, publish the ready-made app image that install.sh downloads.
+    name: Publish the app image
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      tag: ${{ steps.short.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: short
+        run: echo "tag=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=raw,value=latest
+            type=raw,value=${{ steps.short.outputs.tag }}
+          labels: |
+            org.opencontainers.image.title=Household Finance
+            org.opencontainers.image.description=A private, self-hosted money app for a two-person household
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  install:
+    # A fresh install with install.sh on a clean machine, using the image just published.
+    name: Try a fresh install
+    needs: image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install without questions
+        run: |
+          ip=$(hostname -I | tr ' ' '\n' | grep -E '^(10|172\.(1[6-9]|2[0-9]|3[01])|192\.168)\.' | head -1)
+          echo "IP=$ip" >> "$GITHUB_ENV"
+          HF_DIR="$RUNNER_TEMP/household-finance" HF_SOURCE="$PWD" HF_IP="$ip" HF_HOST=finance.home.arpa \
+          HF_TZ=UTC HF_CRON=no HF_USERS=no HF_IMAGE="ghcr.io/${{ github.repository }}:${{ needs.image.outputs.tag }}" \
+            bash install.sh --yes
+      - name: Sign-in page answers over HTTPS with the app's own certificate
+        run: |
+          cd "$RUNNER_TEMP/household-finance"
+          curl --fail --silent --show-error --cacert household-root.crt --resolve "finance.home.arpa:443:$IP" https://finance.home.arpa/health
+          curl --fail --silent --show-error --cacert household-root.crt --resolve "finance.home.arpa:443:$IP" https://finance.home.arpa/login | grep -q "Sign in"
+      - name: Create a login the way the installer does
+        run: |
+          cd "$RUNNER_TEMP/household-finance"
+          printf 'ci-password-123456\n' | docker compose exec -T web flask --app household set-user 1 alex "Alex" --password-stdin
+      - name: Running it again updates in place and keeps the settings
+        run: |
+          cd "$RUNNER_TEMP/household-finance"
+          before=$(sha256sum .env)
+          HF_DIR="$PWD" HF_SOURCE="$GITHUB_WORKSPACE" HF_IMAGE="ghcr.io/${{ github.repository }}:${{ needs.image.outputs.tag }}" bash "$GITHUB_WORKSPACE/install.sh" --yes
+          [ "$before" = "$(sha256sum .env)" ]
+          docker compose exec -T web flask --app household set-user 1 alex "Alex" --password-stdin <<< 'ci-password-654321'

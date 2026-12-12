@@ -14,3 +14,6 @@ dev/
 
 # Session notes about this household's own setup: kept local, never published
 HANDOFF.md
+
+# Local tool settings
+.claude/

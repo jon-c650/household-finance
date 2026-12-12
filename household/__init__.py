@@ -2,6 +2,7 @@ import csv
 import hashlib
 import hmac
 import io
+import sys
 import calendar
 import json
 import os
@@ -145,9 +146,14 @@ def create_app(config=None):
     @click.argument("slot", type=click.IntRange(1, 2))
     @click.argument("username")
     @click.argument("name")
-    @click.password_option()
-    def set_user(slot, username, name, password):
+    @click.option("--password", default=None, hide_input=True, help="The password (asked for when left out).")
+    @click.option("--password-stdin", is_flag=True, help="Read the password from standard input (for scripts).")
+    def set_user(slot, username, name, password, password_stdin):
         """Create or reset one of the two household members (an admin) from the server console."""
+        if password_stdin:
+            password = sys.stdin.readline().rstrip("\r\n")
+        elif password is None:
+            password = click.prompt("Password", hide_input=True, confirmation_prompt=True)
         if not re.fullmatch(USERNAME, username) or password_problem(password):
             raise click.ClickException("Use a lowercase username (3–40 characters) and a password of 12–256 characters.")
         try:

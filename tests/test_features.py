@@ -3622,3 +3622,18 @@ class MonthPlanTest(BalanceForecastTest):
         self.post(self.alex, "/budgets/plan", month="next", action="clear", income="")
         self.assertEqual(self.app_rows("SELECT * FROM month_plan"), [])
         self.assertIn(b"Monthly plan", self.get(self.alex, "/budgets").data)
+
+
+class SetUserStdinTest(AdminBase):
+    def test_password_from_stdin_and_prompt(self):
+        result = self.runner.invoke(args=["set-user", "2", "sam", "Sam", "--password-stdin"], input="a-long-test-passphrase\n")
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertNotIn("a-long-test-passphrase", result.output)
+        self.assertEqual(self.app_rows("SELECT username, name, slot FROM app_user WHERE slot=2")[0],
+                         dict(username="sam", name="Sam", slot=2))
+        short = self.runner.invoke(args=["set-user", "2", "sam", "Sam", "--password-stdin"], input="short\n")
+        self.assertNotEqual(short.exit_code, 0)
+        # Without either option it asks twice, hidden.
+        asked = self.runner.invoke(args=["set-user", "2", "sam", "Sam"], input="another-long-passphrase\nanother-long-passphrase\n")
+        self.assertEqual(asked.exit_code, 0, asked.output)
+        self.assertIn("Repeat for confirmation", asked.output)

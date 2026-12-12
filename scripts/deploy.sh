@@ -26,7 +26,7 @@ fi
 
 echo "==> Checking $host:$stack"
 ssh "$host" "test -f '$stack/.env' && test -f '$stack/compose.yaml'" || {
-  echo "No existing deployment with a .env in $stack. For a first install, follow 'Deploy on the VM' in README.md." >&2
+  echo "No existing deployment with a .env in $stack. For a first install, run install.sh on the server (see docs/install.md)." >&2
   exit 1
 }
 
@@ -45,11 +45,13 @@ rsync -rlptz --human-readable --itemize-changes \
   --exclude '.env' --exclude '.env.*' --exclude '.git/' --exclude '.venv/' --exclude 'dev/' \
   --exclude 'backups/' --exclude '*.log' --exclude '.claude/' --exclude '.DS_Store' \
   --exclude '__pycache__/' --exclude '*.sqlite3' --exclude 'household-root.crt' \
-  --exclude 'household-backup-key.txt' \
+  --exclude 'household-backup-key.txt' --exclude 'HANDOFF.md' \
   ./ "$host:$stack/"
 
 echo "==> Rebuilding and restarting"
-ssh "$host" "cd '$stack' && docker compose config --quiet && docker compose up -d --build --wait && docker compose ps"
+# Built from the code just copied, not the published image, so what's deployed is exactly this checkout.
+compose="docker compose -f compose.yaml -f compose.build.yaml"
+ssh "$host" "cd '$stack' && $compose config --quiet && $compose up -d --build --wait && $compose ps"
 
 echo "==> Health check"
 ssh "$host" "cd '$stack' && docker compose exec -T web python -c \"import os,urllib.request; r=urllib.request.Request('http://127.0.0.1:8000/health',headers={'Host':os.environ['APP_HOST']}); print(urllib.request.urlopen(r,timeout=5).read().decode().strip())\""

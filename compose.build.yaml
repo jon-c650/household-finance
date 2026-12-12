@@ -1,0 +1,8 @@
+# Build the app from this folder's source instead of downloading the published image:
+#   docker compose -f compose.yaml -f compose.build.yaml up -d --build --wait
+# scripts/deploy.sh uses this, so a deploy runs exactly the code in the checkout it came from.
+services:
+  web:
+    build: .
+    image: household-finance-web:local
+    pull_policy: build
