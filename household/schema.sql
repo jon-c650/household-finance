@@ -1027,3 +1027,11 @@ CREATE TABLE IF NOT EXISTS alert_setting (
     whose TEXT NOT NULL DEFAULT 'all' CHECK (whose IN ('all', 'mine')),
     updated TEXT NOT NULL
 );
+-- The monthly plan's expected income when someone typed it in, per month (YYYY-MM). Without a row the plan uses the
+-- paychecks the app expects.
+CREATE TABLE IF NOT EXISTS month_plan (
+    month TEXT PRIMARY KEY,
+    income BIGINT NOT NULL CHECK (income >= 0),
+    updated TEXT NOT NULL,
+    updated_by TEXT NOT NULL
+);

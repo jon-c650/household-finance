@@ -3571,3 +3571,54 @@ class AlertTest(AdminBase):
         # Turning everything off stops them.
         self.post(self.alex, "/account/settings", action="alerts", large_charge="", large_deposit="")
         self.assertIn("Alerts are off.", self.get(self.alex, "/account/settings").data.decode())
+
+
+def money(cents):
+    return f"-${-cents / 100:,.2f}" if cents < 0 else f"${cents / 100:,.2f}"
+
+
+class MonthPlanTest(BalanceForecastTest):
+    def test_forecast_page_and_warnings(self):
+        pass  # covered by BalanceForecastTest
+
+    def figure(self, page, label):
+        return re.search(label + r"</h2>\s*<p class=\"figure[^\"]*\">([^<]+)<", page).group(1)
+
+    def test_plan_from_income(self):
+        self.post(self.alex, "/bills", account=self.account, name="Car insurance", amount="1200",
+                  due=add_months(TODAY, 4).isoformat(), cadence="Yearly")
+        self.post(self.alex, "/budgets", category="Groceries", amount="500")
+        page = self.get(self.alex, "/budgets/plan?month=next").data.decode()
+        first = add_months(TODAY.replace(day=1), 1)
+        last = add_months(first, 1) - timedelta(days=1)
+        pay_days = [TODAY - timedelta(days=6) + timedelta(days=14 * n) for n in range(1, 8)]
+        income = 100000 * sum(1 for d in pay_days if first <= d <= last)
+        self.assertIn(f"{first.strftime('%B')}: a job for every dollar", page)
+        self.assertIn("Acme Payroll", page)
+        self.assertEqual(self.figure(page, "Coming in"), money(income))
+        self.assertIn("Parkside Apts", page)  # rent, found on its own
+        self.assertIn("Set aside for bills that don't come every month", page)
+        self.assertIn("$1,200.00 yearly", page)
+        self.assertIn("$100.00", page)  # $1,200 a year is $100 a month
+        self.assertIn("Groceries", page)
+        planned = 140000 + 10000 + 50000
+        self.assertEqual(self.figure(page, "Planned"), money(planned))
+        self.assertEqual(self.figure(page, "Left to plan"), money(income - planned))
+
+        # A goal with a date gets its monthly amount in the plan.
+        self.post(self.alex, "/savings", name="Beach trip", target="1800", target_date=add_months(TODAY, 12).isoformat(),
+                  account="", saved="0", priority="1")
+        page = self.get(self.alex, "/budgets/plan?month=next").data.decode()
+        self.assertIn("Beach trip", page)
+        self.assertNotEqual(self.figure(page, "Planned"), money(planned))
+
+        # Typing a different income for the month.
+        self.post(self.alex, "/budgets/plan", month="next", income="10,000")
+        page = self.get(self.alex, "/budgets/plan?month=next").data.decode()
+        self.assertEqual(self.figure(page, "Coming in"), "$10,000.00")
+        self.assertIn("What you entered", page)
+        self.assertEqual(self.app_rows("SELECT month, income FROM month_plan")[0]["income"], 1000000)
+        self.assertNotIn("What you entered", self.get(self.alex, "/budgets/plan").data.decode())  # only that month
+        self.post(self.alex, "/budgets/plan", month="next", action="clear", income="")
+        self.assertEqual(self.app_rows("SELECT * FROM month_plan"), [])
+        self.assertIn(b"Monthly plan", self.get(self.alex, "/budgets").data)

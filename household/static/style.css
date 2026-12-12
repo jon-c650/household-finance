@@ -883,6 +883,8 @@ form[data-autosave] select { min-width: 10.5rem; }
 .outlook-figures > div { display: grid; gap: .1rem; }
 .outlook-figures strong { font-size: 1.25rem; }
 .amount.low, .outlook-figures .low { color: var(--warning-ink); }
+.figure.plan-over { color: var(--warning-ink); }
+.plan-income label { max-width: 18rem; }
 .outlook-chart { display: block; width: 100%; height: 120px; overflow: visible; }
 .outlook-line { fill: none; stroke: var(--brand); stroke-width: 2.5; vector-effect: non-scaling-stroke; stroke-linejoin: round; }
 .outlook-line.low { stroke: var(--heads-up); }

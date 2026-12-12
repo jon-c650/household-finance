@@ -3875,6 +3875,126 @@ def create_app(config=None):
         unbudgeted = sum(v for k, v in spent.items() if k not in budgeted and v > 0)
         return rows, unbudgeted, spent
 
+    def expected_income(first, last, today=None):
+        """Income for the month from ``first`` to ``last``: what has come in so far plus the paychecks expected
+        after today (money categorized Income that arrives on a schedule). Returns (total, received, paychecks)."""
+        today = today or date.today()
+        received = 0
+        if first <= today:
+            received = sum(r["amount"] for r in activity_rows(first.isoformat(), min(last, today).isoformat())
+                           if r["category"] == "Income")
+        paychecks = []
+        if last > today:
+            for item in balance_outlook(days=(last - today).days, today=today):
+                for step in item["steps"]:
+                    if step.get("category") == "Income" and step["amount"] > 0 and step["day"] > today.isoformat() \
+                            and step["day"] >= first.isoformat():
+                        paychecks.append(dict(day=step["day"], name=step["name"], amount=step["amount"],
+                                              account=item["account"]["name"]))
+        paychecks.sort(key=lambda p: p["day"])
+        return received + sum(p["amount"] for p in paychecks), received, paychecks
+
+    def bill_categories():
+        """Bill id -> the category of its most recent payment, when one is linked."""
+        found = {}
+        for row in sql("""SELECT bill_payment.bill, entry.category FROM bill_payment JOIN entry ON entry.id=bill_payment.entry
+                          ORDER BY entry.posted"""):
+            found[row["bill"]] = row["category"]
+        return found
+
+    PLAN_LOOKBACK = 3  # months of history for the spending that has no budget
+
+    def month_plan_numbers(first):
+        """Everything the monthly plan needs for the month starting ``first``."""
+        last = add_months(first, 1) - timedelta(days=1)
+        today = date.today()
+        month = first.isoformat()[:7]
+        override = sql("SELECT * FROM month_plan WHERE month=?", (month,)).fetchone()
+        expected, received, paychecks = expected_income(first, last, today)
+        if not received and not paychecks:  # nothing on a schedule yet: the recent average
+            start, end = full_months(PLAN_LOOKBACK)
+            income_rows = [r["amount"] for r in activity_rows(start, end) if r["category"] == "Income"]
+            expected = sum(income_rows) // PLAN_LOOKBACK
+        income = override["income"] if override else expected
+
+        budgets = {b["category"]: b["amount"] for b in sql("SELECT * FROM budget ORDER BY category")}
+        categories = bill_categories()
+        anchors = {r["bill"]: r["day"] for r in sql("SELECT bill, day FROM bill_anchor")}
+        monthly, set_aside, covered = [], [], []
+        for bill in sql("SELECT * FROM bill WHERE active=1 ORDER BY name"):
+            category = categories.get(bill["id"])
+            months = MONTHS_PER.get(bill["cadence"], 1)
+            due = bill["due"]
+            while due < first.isoformat():  # the first due date on or after the month starts
+                due = next_due(due, anchors.get(bill["id"], date.fromisoformat(bill["due"]).day), bill["cadence"])
+            line = dict(name=bill["name"], amount=-(-bill["amount"] // months), full=bill["amount"], cadence=bill["cadence"],
+                        category=category, due=due, due_now=due <= last.isoformat(), source="Bill")
+            if category in budgets:
+                covered.append(line)
+            elif months > 1:
+                set_aside.append(line)
+            else:
+                monthly.append(line)
+        bill_names = {b["name"].casefold() for b in sql("SELECT name FROM bill WHERE active=1")}
+        for charge in recurring_charges():
+            if not charge["active"] or charge["state"] is not None or charge["name"].casefold() in bill_names:
+                continue
+            line = dict(name=charge["name"], amount=charge["monthly"], full=None, cadence=charge.get("cadence"),
+                        category=charge["category"], due=None, due_now=False, source="Regular charge")
+            (covered if charge["category"] in budgets else monthly).append(line)
+        monthly.sort(key=lambda l: -l["amount"])
+        set_aside.sort(key=lambda l: l["due"])
+
+        # Everyday spending outside the budgets and outside the bills and charges above, on average.
+        start, end = full_months(PLAN_LOOKBACK)
+        outside = sum(-r["amount"] for r in activity_rows(start, end)
+                      if is_spending(r) and r["category"] not in budgets and r["category"] not in (OUTSIDE, "Transfer"))
+        fixed_outside = sum(l["amount"] for l in monthly) + sum(l["amount"] for l in set_aside)
+        other = max(0, outside // PLAN_LOOKBACK - fixed_outside)
+        other = other // 1000 * 1000  # it's an estimate: round down to $10
+
+        goals = [g for g in goals_with_progress() if not g["done"]]
+        dated = [g for g in goals if g["monthly"]]
+        undated = [g for g in goals if not g["monthly"]]
+        totals = dict(bills=sum(l["amount"] for l in monthly), set_aside=sum(l["amount"] for l in set_aside),
+                      budgets=sum(budgets.values()), goals=sum(g["monthly"] for g in dated), other=other)
+        planned = sum(totals.values())
+        return dict(month=month, first=first, last=last, income=income, expected=expected, received=received,
+                    paychecks=paychecks, override=override, monthly=monthly, set_aside=set_aside, covered=covered,
+                    budgets=budgets, goals=dated, undated=undated, totals=totals, planned=planned,
+                    left=income - planned, lookback=PLAN_LOOKBACK)
+
+    @app.route("/budgets/plan", methods=["GET", "POST"])
+    def month_plan():
+        this_month = date.today().replace(day=1)
+        choices = {"this": this_month, "next": add_months(this_month, 1)}
+        which = request.values.get("month") if request.values.get("month") in choices else "this"
+        first = choices[which]
+        if request.method == "POST":
+            month = first.isoformat()[:7]
+            raw = request.form.get("income", "").strip()
+            if request.form.get("action") == "clear" or not raw:
+                sql("DELETE FROM month_plan WHERE month=?", (month,))
+                audit("Monthly plan income reset", month)
+                flash("Back to the paychecks the app expects.", "success")
+            else:
+                try:
+                    income = cents(raw)
+                    if income < 0:
+                        raise ValueError
+                except ValueError:
+                    flash("Enter the income as an amount, for example 6,500.", "error")
+                    return redirect(url_for("month_plan", month=which))
+                sql("""INSERT INTO month_plan VALUES (?, ?, ?, ?) ON CONFLICT (month) DO UPDATE SET
+                       income=excluded.income, updated=excluded.updated, updated_by=excluded.updated_by""",
+                    (month, income, datetime.now(timezone.utc).isoformat(), g.user["name"]))
+                audit("Monthly plan income set", f"{month} · {money(income)}")
+                flash("Expected income saved for this month.", "success")
+            db().commit()
+            return redirect(url_for("month_plan", month=which))
+        return show("month_plan.html", plan=month_plan_numbers(first), which=which,
+                    month_names={k: v.strftime("%B") for k, v in choices.items()})
+
     ROLLOVER_MONTHS = 24  # how far back a rollover keeps counting
 
     def rollover_carry(budgets, first, owner=None):
@@ -4309,7 +4429,7 @@ def create_app(config=None):
         out = []
         for account in sql(query, (*OUTLOOK_KINDS, *([owner] if owner is not None else []))):
             account = dict(account)
-            entries = [dict(r) for r in sql("""SELECT entry.posted, entry.memo, entry.amount FROM entry
+            entries = [dict(r) for r in sql("""SELECT entry.posted, entry.memo, entry.amount, entry.category FROM entry
                                               LEFT JOIN excluded_entry ON entry.id=excluded_entry.entry
                                               WHERE entry.account=? AND excluded_entry.entry IS NULL AND entry.posted BETWEEN ? AND ?""",
                                            (account["id"], since, today.isoformat()))]
@@ -4324,7 +4444,7 @@ def create_app(config=None):
             for flow in flows:
                 when = date.fromisoformat(flow["next"])
                 while when <= end:
-                    events.append(dict(day=when.isoformat(), amount=flow["amount"], name=flow["name"],
+                    events.append(dict(day=when.isoformat(), amount=flow["amount"], name=flow["name"], category=flow["category"],
                                        source=f"Usually {flow['cadence'].lower()}" if flow["cadence"] != "Twice a month" else "Usually twice a month",
                                        incoming=flow["amount"] > 0))
                     when = step_flow(when, flow["step"])

@@ -1001,6 +1001,7 @@ def recurring_flows(entries, today):
         if (today - nxt).days > max(4, span * 0.35):
             continue  # it stopped coming
         flows.append(dict(name=merchant_key(rows[-1]["memo"]), memo=rows[-1]["memo"], amount=amount, cadence=label,
+                          category=rows[-1].get("category"),
                           step=step, last=last.isoformat(), next=max(nxt, today).isoformat(), count=len(posted)))
     flows.sort(key=lambda f: (f["next"], f["name"]))
     return flows

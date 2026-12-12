@@ -1,0 +1,92 @@
+{% extends "base.html" %}
+{% from "forms.html" import csrf %}
+{% from "icons.html" import icon %}
+{% block title %}Monthly plan{% endblock %}
+{% block content %}
+{% set p = plan %}
+{% set month_name = p.first.strftime('%B') %}
+<div class="page-head">
+  <div><p class="eyebrow">Monthly plan</p><h1>{{ month_name }}: a job for every dollar</h1></div>
+  <nav class="segmented" aria-label="Month">
+    <a href="{{ url_for('month_plan') }}" {% if which == 'this' %}aria-current="true"{% endif %}>{{ month_names.this }}</a>
+    <a href="{{ url_for('month_plan', month='next') }}" {% if which == 'next' %}aria-current="true"{% endif %}>{{ month_names.next }}</a>
+  </nav>
+</div>
+<p class="muted lead-note">Start with the money coming in this month, then plan it out: bills, a little set aside for the bills that come once or twice a year, your budgets and your savings goals. When “left to plan” reaches $0, every dollar has a job.</p>
+
+<div class="metrics">
+  <section class="tile"><span class="tile-icon good">{{ icon('wallet') }}</span><h2>Coming in</h2><p class="figure">{{ p.income|money }}</p><small>{% if p.override %}What you entered{% elif p.paychecks or p.received %}Paychecks received and expected{% else %}Average of the last {{ p.lookback }} months{% endif %}</small></section>
+  <section class="tile"><span class="tile-icon violet">{{ icon('target') }}</span><h2>Planned</h2><p class="figure">{{ p.planned|money }}</p><small>Bills, set-asides, budgets and goals</small></section>
+  <section class="tile featured"><span class="tile-icon {{ 'good' if p.left >= 0 else 'orange' }}">{{ icon('check' if p.left >= 0 else 'alert') }}</span><h2>Left to plan</h2>
+    <p class="figure {{ 'plan-over' if p.left < 0 }}">{{ p.left|money }}</p>
+    <small>{% if p.left > 0 %}Give it a job: a savings goal, extra on a debt, or a budget.{% elif p.left == 0 %}Every dollar has a job.{% else %}{{ (-p.left)|money }} more is planned than is coming in. Lower a budget or move a goal's date to balance it.{% endif %}</small></section>
+</div>
+
+<section class="panel">
+  <div class="section-head"><h2>Coming in</h2><strong class="amount inflow">{{ p.income|money }}</strong></div>
+  {% if p.override %}
+  <p class="muted">You entered {{ p.override.income|money }} for {{ month_name }}. The app expected {{ p.expected|money }}.</p>
+  {% endif %}
+  {% if p.received %}
+  <div class="list-row"><div><strong>Already received</strong><small>Income from {{ p.first|weekday_date }} to today</small></div><strong class="amount inflow">{{ p.received|money }}</strong></div>
+  {% endif %}
+  {% for pay in p.paychecks %}
+  <div class="list-row"><div><strong>{{ pay.name }}</strong><small>Expected {{ pay.day|weekday_date }} · {{ pay.account }}</small></div><strong class="amount inflow">{{ pay.amount|money }}</strong></div>
+  {% endfor %}
+  {% if not p.received and not p.paychecks %}
+  <p class="muted">No paychecks on a schedule yet, so this uses the average income of the last {{ p.lookback }} full months.</p>
+  {% endif %}
+  <details class="budget-edit"><summary>Use a different amount</summary>
+    <form method="post" class="stack form-top plan-income">{{ csrf() }}<input type="hidden" name="month" value="{{ which }}">
+      <label>Expected income for {{ month_name }} ($)<input name="income" inputmode="decimal" autocomplete="off" value="{{ '%.2f'|format(p.override.income / 100) if p.override else '' }}" placeholder="{{ '%.2f'|format(p.expected / 100) }}"></label>
+      <div class="inline wrap"><button class="primary">Save</button>{% if p.override %}<button name="action" value="clear">Use the expected paychecks</button>{% endif %}</div>
+    </form>
+  </details>
+</section>
+
+<section class="panel">
+  <div class="section-head"><h2>Bills and regular charges</h2><strong class="amount">{{ p.totals.bills|money }}</strong></div>
+  {% for l in p.monthly %}
+  <div class="list-row"><div><strong>{{ l.name }}</strong><small>{{ l.source }}{% if l.category %} · {{ l.category }}{% endif %}</small></div><strong class="amount">{{ l.amount|money }}</strong></div>
+  {% else %}
+  <p class="muted">No monthly bills or regular charges yet. Add bills under <a href="{{ url_for('bills') }}">Bills</a>.</p>
+  {% endfor %}
+</section>
+
+{% if p.set_aside %}
+<section class="panel">
+  <div class="section-head"><h2>Set aside for bills that don't come every month</h2><strong class="amount">{{ p.totals.set_aside|money }}</strong></div>
+  <p class="muted">A little each month, so the month a bill is due feels like any other.</p>
+  {% for l in p.set_aside %}
+  <div class="list-row"><div><strong>{{ l.name }}{% if l.due_now %} <span class="tag warn">Due this month</span>{% endif %}</strong><small>{{ l.full|money }} {{ l.cadence|lower }} · next due {{ l.due|weekday_date }}</small></div><strong class="amount">{{ l.amount|money }}</strong></div>
+  {% endfor %}
+</section>
+{% endif %}
+
+<section class="panel">
+  <div class="section-head"><h2>Budgets</h2><strong class="amount">{{ p.totals.budgets|money }}</strong></div>
+  {% for category, amount in p.budgets.items() %}
+  <div class="list-row"><div><strong>{{ category }}</strong>{% set inside = p.covered|selectattr('category', 'equalto', category)|list %}{% if inside %}<small>Includes {{ inside|map(attribute='name')|join(', ') }}</small>{% endif %}</div><strong class="amount">{{ amount|money }}</strong></div>
+  {% else %}
+  <p class="muted">No budgets yet. Set them up under <a href="{{ url_for('budgets') }}">Budgets</a>.</p>
+  {% endfor %}
+  {% if p.totals.other %}
+  <div class="list-row"><div><strong>Everyday spending without a budget</strong><small>About what went to other categories each month, on average over the last {{ p.lookback }} months. A budget for those categories would replace this line.</small></div><strong class="amount">{{ p.totals.other|money }}</strong></div>
+  {% endif %}
+  <p class="form-top"><a href="{{ url_for('budgets') }}">Change budgets →</a></p>
+</section>
+
+<section class="panel">
+  <div class="section-head"><h2>Savings goals</h2><strong class="amount">{{ p.totals.goals|money }}</strong></div>
+  {% for goal in p.goals %}
+  <div class="list-row"><div><strong>{{ goal.name }}</strong><small>{{ goal.left|money }} to go by {{ goal.target_date|weekday_date }}</small></div><strong class="amount">{{ goal.monthly|money }}</strong></div>
+  {% endfor %}
+  {% for goal in p.undated %}
+  <div class="list-row"><div><strong>{{ goal.name }}</strong><small>{{ goal.left|money }} to go. Add a target date and it'll get a monthly amount here.</small></div><strong class="amount muted">—</strong></div>
+  {% endfor %}
+  {% if not p.goals and not p.undated %}
+  <p class="muted">No savings goals yet. Anything left to plan could start one.</p>
+  {% endif %}
+  <p class="form-top"><a href="{{ url_for('savings') }}">Savings goals →</a></p>
+</section>
+{% endblock %}
