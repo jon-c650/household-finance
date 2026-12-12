@@ -10,7 +10,9 @@
     <p class="period">{{ entry.posted }} · <a href="{{ url_for('account_page', account_id=account.id) }}">{{ account.name }}</a></p>
     <h1>{{ name }}</h1>
     <p class="muted entry-memo">{% if original %}Bank: {{ original }}{% else %}{{ entry.memo }}{% endif %}</p>
+    {% if note %}<p class="entry-note">{{ note.note }}</p>{% endif %}
     <p class="entry-tags">{% if entry.parts %}{% for part in entry.parts %}<span class="tag"><span class="swatch c{{ part.category|cat }}" aria-hidden="true"></span>{{ part.category }} {{ part.amount|abs|money }}</span>{% endfor %}{% else %}<span class="tag"><span class="swatch c{{ entry.category|cat }}" aria-hidden="true"></span>{{ entry.category }}</span>{% endif %}
+      {% for t in tag_list if t.on %}<a class="tag label-tag" href="{{ url_for('reports', tag=t.id, preset='all') }}">#{{ t.name }}</a>{% endfor %}
       {% if entry.excluded %}<span class="tag warn">Excluded from totals</span>{% endif %}
       {% if fund %}<span class="tag ai">{{ icon('gift') }} {{ 'From ' if fund[1] == 'spend' else 'Into ' }}{{ fund[0] }}</span>{% endif %}
       {% if work %}<span class="tag info">{{ icon('briefcase') }} Work expense · {{ work }}</span>{% endif %}
@@ -81,6 +83,23 @@
       <small class="muted">{{ 'This is left out of spending and balances.' if entry.excluded else 'For duplicates or mistakes. It stays in the ledger.' }}</small>
     </form>
   </div>
+</section>
+
+<section class="panel" id="labels">
+  <div class="section-head"><h2>Tags and note</h2>{% if tag_list %}<a href="{{ url_for('tags_page') }}">Manage tags</a>{% endif %}</div>
+  <form class="labels-form" method="post" action="{{ url_for('entry_labels', account_id=account.id, entry_id=entry.id) }}">{{ csrf() }}
+    <input type="hidden" name="from" value="entry"><input type="hidden" name="back" value="{{ back or '' }}">
+    {% if tag_list %}
+    <fieldset class="categories tag-picks"><legend>Tags</legend>
+      {% for t in tag_list %}<label class="check"><input type="checkbox" name="tag" value="{{ t.id }}" {% if t.on %}checked{% endif %}>#{{ t.name }}</label>{% endfor %}
+    </fieldset>
+    {% endif %}
+    <label>{{ 'Add a new tag' if tag_list else 'Tags' }}<input name="new_tags" maxlength="200" autocomplete="off" placeholder="{{ 'Beach trip 2026, Kitchen remodel' if not tag_list else 'Separate several with commas' }}"></label>
+    <small class="muted">Tags group transactions across categories and accounts, like a trip or a project. Reports can then total everything with a tag.</small>
+    <label>Note<textarea name="note" rows="3" maxlength="2000" placeholder="Anything worth remembering, like what it was for or who it was with">{{ note.note if note else '' }}</textarea></label>
+    {% if note %}<small class="muted">Last changed by {{ note.updated_by }} on {{ note.updated[:10] }}.</small>{% endif %}
+    <div><button>Save tags and note</button></div>
+  </form>
 </section>
 
 {% if entry.amount %}

@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% from "forms.html" import csrf %}
+{% block title %}Tags{% endblock %}
+{% block content %}
+<div class="page-head"><h1>Tags</h1></div>
+<section class="panel">
+  <p class="muted">Tags group transactions across categories and accounts, such as a trip or a project. Add them on any transaction's page. Renaming a tag to the name of another one merges the two.</p>
+  {% for t in tags %}
+  <div class="tag-row">
+    <div class="tag-row-main">
+      <a class="tag label-tag" href="{{ url_for('reports', tag=t.id, preset='all') }}">#{{ t.name }}</a>
+      <small class="muted">{{ t.count }} transaction{{ 's' if t.count != 1 }}{% if t.spent %} · {{ t.spent|money }} spent{% endif %}{% if t.first %} · {{ t.first }}{% if t.last != t.first %} to {{ t.last }}{% endif %}{% endif %}</small>
+    </div>
+    <details class="budget-edit"><summary>Edit</summary>
+      <div class="inline wrap">
+        <form class="inline" method="post" action="{{ url_for('tag_change', tag_id=t.id) }}">{{ csrf() }}
+          <label class="sr-only" for="tag{{ loop.index }}">New name for {{ t.name }}</label>
+          <input id="tag{{ loop.index }}" name="name" maxlength="40" value="{{ t.name }}" required><button>Rename</button></form>
+        <form method="post" action="{{ url_for('tag_change', tag_id=t.id) }}" data-confirm="Delete the tag {{ t.name }}? It comes off {{ t.count }} transaction{{ 's' if t.count != 1 }}; the transactions stay as they are.">{{ csrf() }}
+          <button class="quiet" name="action" value="delete">Delete</button></form>
+      </div>
+    </details>
+  </div>
+  {% else %}<p>No tags yet. Open any transaction and type one under <strong>Tags and note</strong>.</p>{% endfor %}
+</section>
+{% endblock %}

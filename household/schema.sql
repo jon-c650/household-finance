@@ -994,3 +994,21 @@ CREATE TABLE IF NOT EXISTS budget_rollover (
     category TEXT PRIMARY KEY,
     since TEXT NOT NULL
 );
+-- Tags the household makes up, such as a trip or a project, and the transactions that carry them.
+CREATE TABLE IF NOT EXISTS tag (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    created TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS entry_tag (
+    entry TEXT NOT NULL REFERENCES entry(id),
+    tag TEXT NOT NULL REFERENCES tag(id),
+    PRIMARY KEY (entry, tag)
+);
+-- A note someone wrote on a transaction, separate from its description.
+CREATE TABLE IF NOT EXISTS entry_note (
+    entry TEXT PRIMARY KEY REFERENCES entry(id),
+    note TEXT NOT NULL,
+    updated TEXT NOT NULL,
+    updated_by TEXT NOT NULL
+);

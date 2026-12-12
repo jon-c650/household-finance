@@ -1029,6 +1029,62 @@ class SplitTest(PlanningBase):
 
 
 
+
+class TagNoteTest(PlanningBase):
+    def entry(self, memo):
+        return self.app_rows("SELECT id FROM entry WHERE memo=?", (memo,))[0]["id"]
+
+    def test_tags_and_notes(self):
+        today = TODAY.isoformat()
+        self.importing([(today, "HILTON MAUI", "-400.00"), (today, "MAUI SNORKEL CO", "-85.50"), (today, "SAFEWAY 7", "-60.00")])
+        hotel, snorkel = self.entry("HILTON MAUI"), self.entry("MAUI SNORKEL CO")
+        page = self.get(self.alex, f"{self.card}/entry/{hotel}").data.decode()
+        self.assertIn("Tags and note", page)
+        # New tags are made from the comma list; the same name in other capitals is the same tag.
+        self.post(self.alex, f"{self.card}/entry/{hotel}/labels", new_tags="Beach trip 2026, Work-ish ",
+                  note="Two nights, booked with points", **{"from": "entry"})
+        tags = {r["name"]: r["id"] for r in self.app_rows("SELECT id, name FROM tag")}
+        self.assertEqual(set(tags), {"Beach trip 2026", "Work-ish"})
+        self.post(self.alex, f"{self.card}/entry/{snorkel}/labels", new_tags="beach TRIP 2026", **{"from": "entry"})
+        self.assertEqual(len(self.app_rows("SELECT * FROM tag")), 2)
+        page = self.get(self.alex, f"{self.card}/entry/{hotel}").data.decode()
+        self.assertIn("#Beach trip 2026", page)
+        self.assertIn("Two nights, booked with points", page)
+
+        # Reports: filter by tag, search finds notes and tags, CSV has both.
+        report = self.get(self.alex, f"/reports?preset=all&tag={tags['Beach trip 2026']}").data.decode()
+        self.assertIn("$485.50", report)
+        self.assertNotIn("SAFEWAY", report)
+        printed = self.get(self.alex, f"/reports?preset=all&tag={tags['Beach trip 2026']}&format=print").data.decode()
+        self.assertIn("tagged Beach trip 2026", printed)
+        self.assertIn("HILTON MAUI", self.get(self.alex, "/reports?q=booked+with").data.decode())
+        self.assertIn("MAUI SNORKEL", self.get(self.alex, "/reports?q=beach+trip").data.decode())
+        csv = self.get(self.alex, f"/reports?preset=all&format=csv").data.decode()
+        self.assertIn("\"Beach trip 2026, Work-ish\",\"Two nights, booked with points\"", csv)
+        account = self.get(self.alex, self.card).data.decode()
+        self.assertIn("#Work-ish", account)
+        self.assertIn("SNORKEL", self.get(self.alex, f"{self.card}?q=beach").data.decode())
+
+        # Untick a tag and clear the note.
+        self.post(self.alex, f"{self.card}/entry/{hotel}/labels", tag=tags["Beach trip 2026"], note="", **{"from": "entry"})
+        self.assertEqual([r["tag"] for r in self.app_rows("SELECT tag FROM entry_tag WHERE entry=?", (hotel,))], [tags["Beach trip 2026"]])
+        self.assertEqual(self.app_rows("SELECT * FROM entry_note"), [])
+
+        # Tags page: totals, rename, merge, delete.
+        page = self.get(self.alex, "/tags").data.decode()
+        self.assertIn("2 transactions · $485.50 spent", page)
+        self.post(self.alex, f"/tags/{tags['Work-ish']}", name="Maui")
+        self.assertIn("Maui", [r["name"] for r in self.app_rows("SELECT name FROM tag")])
+        self.post(self.alex, f"/tags/{tags['Work-ish']}", name="beach trip 2026")  # merges
+        self.assertEqual(len(self.app_rows("SELECT * FROM tag")), 1)
+        self.post(self.alex, f"/tags/{tags['Beach trip 2026']}", action="delete")
+        self.assertEqual(self.app_rows("SELECT * FROM tag"), [])
+        self.assertEqual(self.app_rows("SELECT * FROM entry_tag"), [])
+        self.assertEqual(len(self.app_rows("SELECT * FROM entry WHERE memo IN (?, ?)", ("HILTON MAUI", "MAUI SNORKEL CO"))), 2)
+        actions = {r["action"] for r in self.app_rows("SELECT action FROM audit")}
+        self.assertTrue({"Tags and note", "Tag renamed", "Tags merged", "Tag deleted"} <= actions)
+
+
 class RolloverTest(PlanningBase):
     def write(self, query, params=()):
         if self.app.config.get("DATABASE_URL"):

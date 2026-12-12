@@ -5,7 +5,7 @@
 {% block title %}Reports{% endblock %}
 {% block content %}
 {# Category links keep the report's other filters, so a click narrows this report rather than starting over. #}
-{% set keep = dict(view=scope if scope != 'all' else None, account=account, q=search or None, funds='1' if include_funds else None) %}
+{% set keep = dict(view=scope if scope != 'all' else None, account=account, q=search or None, funds='1' if include_funds else None, tag=tag.id if tag else None) %}
 <div class="page-head">
   <div><p class="eyebrow">{{ start }} to {{ end }} · {{ days }} days</p>
     {% if search %}<h1>“{{ search }}”{% if chosen|length == 1 %} · {{ chosen[0] }}{% endif %}</h1>
@@ -36,14 +36,14 @@
   <div class="section-head"><h2>Filters</h2>
     <nav class="segmented presets" aria-label="Date presets">
       {% for key, text in [('month','This month'),('last-month','Last month'),('ytd','Year to date'),('12-months','12 months'),('last-year','Last year'),('all','All time')] %}
-      <a href="{{ url_for('reports', preset=key, view=scope, group=group, category=chosen, account=account, q=search or None) }}" {% if request.args.get('preset') == key %}aria-current="true"{% endif %}>{{ text }}</a>
+      <a href="{{ url_for('reports', preset=key, view=scope, group=group, category=chosen, account=account, q=search or None, tag=tag.id if tag else None) }}" {% if request.args.get('preset') == key %}aria-current="true"{% endif %}>{{ text }}</a>
       {% endfor %}
     </nav>
   </div>
   {# The search box belongs to the filters form below, so it always uses the dates and filters in those fields. #}
   <div class="search-bar" role="search">
     <label class="sr-only" for="report-search">Search transactions</label>
-    <input id="report-search" type="search" name="q" form="report-filters" value="{{ search }}" maxlength="60" placeholder="Find a transaction: description or amount, like Costco or 45.12">
+    <input id="report-search" type="search" name="q" form="report-filters" value="{{ search }}" maxlength="60" placeholder="Find a transaction: description, note, tag or amount, like Costco or 45.12">
     {% if picked %}<button class="primary" form="report-filters">{{ icon('search') }} Search these dates</button><button class="quiet" form="report-filters" name="range" value="all">or all time</button>
     {% else %}<button class="primary" form="report-filters" name="range" value="all">{{ icon('search') }} Search all time</button>{% endif %}
     {% if search %}<a href="{{ url_for('reports', view=scope, start=start if picked else None, end=end if picked else None) }}">Clear</a>{% endif %}
@@ -53,6 +53,7 @@
     <label>From<input type="date" name="start" value="{{ start }}" required></label>
     <label>To<input type="date" name="end" value="{{ end }}" required></label>
     <label>Account<select name="account"><option value="">All accounts and receipts</option>{% for a in accounts %}<option value="{{ a.id }}" {% if a.id == account %}selected{% endif %}>{{ a.name }}</option>{% endfor %}</select></label>
+    {% if tag_list %}<label>Tag<select name="tag"><option value="">Any or none</option>{% for t in tag_list %}<option value="{{ t.id }}" {% if tag and t.id == tag.id %}selected{% endif %}>#{{ t.name }}</option>{% endfor %}</select></label>{% endif %}
     <label>Group by<select name="group">{% for key, text in [('category','Category'),('month','Month'),('merchant','Merchant'),('account','Account')] %}<option value="{{ key }}" {% if key == group %}selected{% endif %}>{{ text }}</option>{% endfor %}</select></label>
     <details class="wide category-picker" {% if chosen %}open{% endif %}><summary>Categories: {{ chosen|join(', ') if chosen else 'all' }}</summary>
     <fieldset class="categories">
@@ -96,7 +97,7 @@
   <div class="table-scroll"><table><thead><tr><th>Date</th><th>Description</th><th>Category</th><th>Account</th><th class="end">Amount</th><th>Receipt</th></tr></thead>
   <tbody>{% for r in rows %}<tr>
     <td>{{ r.posted }}</td>
-    <td>{% if r.account %}<a href="{{ url_for('entry_page', account_id=r.account, entry_id=r.id, back=request.full_path) }}">{{ r.memo }}</a>{% else %}{{ r.memo }}{% endif %}{% if r.fund %} <span class="tag ai">{{ icon('gift') }} {{ 'From ' if r.fund_role == 'spend' else 'Into ' }}{{ r.fund }}</span>{% endif %}{% if r.split %} <span class="tag">Split · part {{ r.part + 1 }} of {{ r.split }}{% if r.note %} · {{ r.note }}{% endif %}</span>{% endif %}{% if r.work %} <span class="tag info">{{ icon('briefcase') }} Work</span>{% endif %}{% if r.fsa %} <span class="tag info">{{ icon('health') }} FSA/HRA{% if r.fsa == 'reimbursed' %} · part reimbursed{% endif %}</span>{% endif %}</td>
+    <td>{% if r.account %}<a href="{{ url_for('entry_page', account_id=r.account, entry_id=r.id, back=request.full_path) }}">{{ r.memo }}</a>{% else %}{{ r.memo }}{% endif %}{% if r.fund %} <span class="tag ai">{{ icon('gift') }} {{ 'From ' if r.fund_role == 'spend' else 'Into ' }}{{ r.fund }}</span>{% endif %}{% for t in r.tags %} <span class="tag label-tag">#{{ t }}</span>{% endfor %}{% if r.notes %}<small class="row-note">{{ r.notes }}</small>{% endif %}{% if r.split %} <span class="tag">Split · part {{ r.part + 1 }} of {{ r.split }}{% if r.note %} · {{ r.note }}{% endif %}</span>{% endif %}{% if r.work %} <span class="tag info">{{ icon('briefcase') }} Work</span>{% endif %}{% if r.fsa %} <span class="tag info">{{ icon('health') }} FSA/HRA{% if r.fsa == 'reimbursed' %} · part reimbursed{% endif %}</span>{% endif %}</td>
     <td>{{ catlink(r.category, start, end, keep) }}</td><td>{{ r.account_name }}</td>
     <td class="end amount {{ 'inflow-text' if r.amount > 0 else '' }}">{{ r.amount|money }}</td>
     <td>{% if r.receipt %}<a href="{{ url_for('receipt_page', receipt_id=r.receipt) }}">{{ icon('receipt') }}<span class="sr-only">View receipt</span></a>{% endif %}</td>

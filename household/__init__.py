@@ -1372,11 +1372,11 @@ def create_app(config=None):
         matches = None
         if search:  # searches the account's whole history, then pages through what matched
             names = merchant_names()
-            found = [e for e in sql(query, (account_id,)) if matches_search(e, search, names)]
+            found = [e for e in attach_labels([dict(e) for e in sql(query, (account_id,))]) if matches_search(e, search, names)]
             matches = len(found)
             entries = found[(page - 1) * 50:page * 50 + 1]
         else:
-            entries = list(sql(query + " LIMIT 51 OFFSET ?", (account_id, (page - 1) * 50)))
+            entries = attach_labels([dict(e) for e in sql(query + " LIMIT 51 OFFSET ?", (account_id, (page - 1) * 50))])
         statements = [dict(row) for row in sql("SELECT * FROM statement WHERE account=? ORDER BY ending DESC LIMIT 24",
                                                (account_id,))]
         for row in statements:
@@ -1577,6 +1577,8 @@ def create_app(config=None):
         fsa = benefit_claims()[0].get(entry_id)
         tagged = sql("SELECT project FROM project_item WHERE entry=?", (entry_id,)).fetchone()
         entry["parts"] = split_map().get(entry_id) or []
+        entry_tags = {r["tag"] for r in sql("SELECT tag FROM entry_tag WHERE entry=?", (entry_id,))}
+        note_row = sql("SELECT * FROM entry_note WHERE entry=?", (entry_id,)).fetchone()
         key = merchant_key(entry["memo"])
         names = merchant_names()
         name = names.get(entry["memo"]) or key or entry["memo"]
@@ -1616,6 +1618,8 @@ def create_app(config=None):
             "entry.html", account=account, entry=entry, name=name, stats=stats, others=others,
             categories=CATEGORIES, fund=fund, work=work, fsa=fsa, tax=tax, tax_kinds=TAX_KINDS,
             business_types=BUSINESS_TYPES, merchant=key or entry["memo"], split_rows=SPLIT_ROWS,
+            tag_list=[dict(r, on=r["id"] in entry_tags) for r in sql("SELECT id, name FROM tag ORDER BY name")],
+            note=dict(note_row) if note_row else None,
             tagged=tagged["project"] if tagged else None, project_list=project_choices(),
             original=original["memo"] if original else None, fund_list=fund_list,
             fund_id=fund_id["fund"] if fund_id else None,
@@ -1683,6 +1687,93 @@ def create_app(config=None):
             audit("Category changed", category, account_id)
 
         return entry_mutation(save, account_id, entry_id)
+
+    def clean_tag(text):
+        return " ".join(text.split())[:40]
+
+    def find_or_make_tag(name):
+        """The id of the tag called ``name`` (any capitalization), made if it's new."""
+        for row in sql("SELECT id, name FROM tag"):
+            if row["name"].casefold() == name.casefold():
+                return row["id"]
+        tag_id = uuid4().hex
+        sql("INSERT INTO tag VALUES (?, ?, ?)", (tag_id, name, datetime.now(timezone.utc).isoformat()))
+        return tag_id
+
+    @app.post("/accounts/<account_id>/entry/<entry_id>/labels")
+    def entry_labels(account_id, entry_id):
+        def save():
+            row = sql("SELECT id, memo FROM entry WHERE account=? AND id=?", (account_id, entry_id)).fetchone()
+            if not row:
+                abort(404)
+            known = {r["id"] for r in sql("SELECT id FROM tag")}
+            chosen = {t for t in request.form.getlist("tag") if t in known}
+            new = [clean_tag(t) for t in request.form.get("new_tags", "").split(",")]
+            for name in (n for n in new if n):
+                chosen.add(find_or_make_tag(name))
+            before = {r["tag"] for r in sql("SELECT tag FROM entry_tag WHERE entry=?", (entry_id,))}
+            for tag_id in before - chosen:
+                sql("DELETE FROM entry_tag WHERE entry=? AND tag=?", (entry_id, tag_id))
+            for tag_id in chosen - before:
+                sql("INSERT INTO entry_tag VALUES (?, ?)", (entry_id, tag_id))
+            note = request.form.get("note", "").strip()[:2000]
+            old = sql("SELECT note FROM entry_note WHERE entry=?", (entry_id,)).fetchone()
+            if note and (not old or old["note"] != note):
+                sql("""INSERT INTO entry_note VALUES (?, ?, ?, ?) ON CONFLICT (entry)
+                       DO UPDATE SET note=excluded.note, updated=excluded.updated, updated_by=excluded.updated_by""",
+                    (entry_id, note, datetime.now(timezone.utc).isoformat(), g.user["username"]))
+            elif not note and old:
+                sql("DELETE FROM entry_note WHERE entry=?", (entry_id,))
+            changed = before != chosen or (old["note"] if old else "") != note
+            if changed:
+                names = {r["id"]: r["name"] for r in sql("SELECT id, name FROM tag")}
+                tags = ", ".join(sorted(names[t] for t in chosen)) or "no tags"
+                audit("Tags and note", f"{row['memo'][:60]} · {tags}" + (" · note" if note else ""), account_id)
+                flash("Tags and note saved.", "success")
+
+        return entry_mutation(save, account_id, entry_id)
+
+    @app.get("/tags")
+    def tags_page():
+        rows = []
+        for tag in sql("SELECT id, name FROM tag ORDER BY name"):
+            stats = sql("""SELECT COUNT(*) AS n, COALESCE(SUM(CASE WHEN entry.amount < 0 THEN -entry.amount ELSE 0 END), 0) AS spent,
+                                     MIN(entry.posted) AS first, MAX(entry.posted) AS last
+                              FROM entry_tag JOIN entry ON entry.id=entry_tag.entry
+                              LEFT JOIN excluded_entry ON entry.id=excluded_entry.entry
+                              WHERE entry_tag.tag=? AND excluded_entry.entry IS NULL""", (tag["id"],)).fetchone()
+            rows.append(dict(tag, count=stats["n"], spent=int(stats["spent"]), first=stats["first"], last=stats["last"]))
+        return show("tags.html", tags=rows)
+
+    @app.post("/tags/<tag_id>")
+    def tag_change(tag_id):
+        def save():
+            tag = sql("SELECT * FROM tag WHERE id=?", (tag_id,)).fetchone() or abort(404)
+            if request.form.get("action") == "delete":
+                count = sql("DELETE FROM entry_tag WHERE tag=?", (tag_id,)).rowcount
+                sql("DELETE FROM tag WHERE id=?", (tag_id,))
+                audit("Tag deleted", f"{tag['name']} · taken off {count} transaction{'s' if count != 1 else ''}")
+                flash(f"“{tag['name']}” was deleted. The transactions themselves are unchanged.", "success")
+                return
+            name = clean_tag(request.form.get("name", "").replace(",", " "))
+            if not name:
+                raise ValueError("Give the tag a name.")
+            if name == tag["name"]:
+                return
+            clash = next((r for r in sql("SELECT id, name FROM tag") if r["name"].casefold() == name.casefold() and r["id"] != tag_id), None)
+            if clash:  # renaming onto another tag merges the two
+                sql("""INSERT INTO entry_tag SELECT entry, ? FROM entry_tag WHERE tag=?
+                       AND entry NOT IN (SELECT entry FROM entry_tag WHERE tag=?)""", (clash["id"], tag_id, clash["id"]))
+                sql("DELETE FROM entry_tag WHERE tag=?", (tag_id,))
+                sql("DELETE FROM tag WHERE id=?", (tag_id,))
+                audit("Tags merged", f"{tag['name']} → {clash['name']}")
+                flash(f"“{tag['name']}” was merged into “{clash['name']}”.", "success")
+                return
+            sql("UPDATE tag SET name=? WHERE id=?", (name, tag_id))
+            audit("Tag renamed", f"{tag['name']} → {name}")
+            flash(f"Renamed to “{name}”.", "success")
+
+        return mutation(save, "tags_page")
 
     SPLIT_ROWS = 6  # part lines offered on the transaction page
 
@@ -1889,6 +1980,8 @@ def create_app(config=None):
             sql("DELETE FROM excluded_entry WHERE entry=?", (e,))
             sql("DELETE FROM entry_original WHERE entry=?", (e,))
             sql("DELETE FROM entry_split WHERE entry=?", (e,))
+            sql("DELETE FROM entry_tag WHERE entry=?", (e,))
+            sql("DELETE FROM entry_note WHERE entry=?", (e,))
             sql("DELETE FROM entry WHERE id=?", (e,))
         sql("DELETE FROM entry_link WHERE source=?", (link["source"],))
         audit("Payment unapplied", f"{len(removed)} loan entr{'y' if len(removed) == 1 else 'ies'} removed", link["account"])
@@ -2608,9 +2701,27 @@ def create_app(config=None):
                 if row["amount"] == 0:
                     continue
             kept.append(row)
+        attach_labels(kept)
         kept = expand_splits(kept)
         kept.sort(key=lambda r: (r["posted"], r["id"], r.get("part", 0)), reverse=True)
         return kept
+
+    def tag_map():
+        """Entry id -> its tag names, alphabetical."""
+        tags = {}
+        for row in sql("SELECT entry_tag.entry, tag.name FROM entry_tag JOIN tag ON tag.id=entry_tag.tag ORDER BY tag.name"):
+            tags.setdefault(row["entry"], []).append(row["name"])
+        return tags
+
+    def attach_labels(rows):
+        """Give ledger rows (dicts) their ``tags`` (names) and ``notes`` (the note written on it, or "")."""
+        tags = tag_map()
+        notes = {r["entry"]: r["note"] for r in sql("SELECT entry, note FROM entry_note")}
+        for row in rows:
+            ledger = row.get("source", "Ledger") == "Ledger"
+            row["tags"] = tags.get(row["id"], []) if ledger else []
+            row["notes"] = notes.get(row["id"], "") if ledger else ""
+        return rows
 
     def split_map():
         """Entry id -> its parts (category, amount, note) in order, for every split transaction."""
@@ -3043,17 +3154,18 @@ def create_app(config=None):
     def report_csv(rows):
         out = io.StringIO()
         writer = csv.writer(out)
-        writer.writerow(["Date", "Description", "Category", "Account", "Owner", "Amount", "Source", "Has receipt"])
+        writer.writerow(["Date", "Description", "Category", "Account", "Owner", "Amount", "Source", "Has receipt", "Tags", "Note"])
         owners = owner_labels()
         for row in rows:
+            note = " · ".join(n for n in (row.get("notes"), row.get("note")) if n)  # its note, and a split part's
             writer.writerow([row["posted"], row["memo"], row["category"], row["account_name"],
                              owners.get(row["owner"], ""), f"{Decimal(row['amount']) / 100:.2f}",
-                             row["source"], "yes" if row["receipt"] else ""])
+                             row["source"], "yes" if row["receipt"] else "", ", ".join(row.get("tags") or ()), note])
         return out.getvalue()
 
-    def report_title(start, end, chosen, account, search, include_funds):
+    def report_title(start, end, chosen, account, search, include_funds, tag=None):
         """What a report covers, in words, for the printout and the email."""
-        parts = []
+        parts = [f"tagged {tag['name']}"] if tag else []
         scope = requested_scope()
         if scope != "all":
             parts.append(owner_labels().get(g.user["slot"] if scope == "mine" else 3 - g.user["slot"], "") + "'s accounts")
@@ -3109,6 +3221,10 @@ def create_app(config=None):
         rows = activity_rows(start, end, owner=params[0] if params else None, account=account, include_funds=include_funds)
         if chosen:
             rows = [r for r in rows if r["category"] in chosen]
+        tag_list = [dict(r) for r in sql("SELECT id, name FROM tag ORDER BY name")]
+        tag = next((t for t in tag_list if t["id"] == args.get("tag")), None)
+        if tag:
+            rows = [r for r in rows if tag["name"] in r.get("tags", ())]
         search = args.get("q", "").strip()[:60]
         if search:
             names = merchant_names()
@@ -3144,7 +3260,7 @@ def create_app(config=None):
         by_category = {}
         for row in spend_rows:
             by_category[row["category"]] = by_category.get(row["category"], 0) - row["amount"]
-        period, covers = report_title(start, end, chosen, account, search, include_funds)
+        period, covers = report_title(start, end, chosen, account, search, include_funds, tag)
         query = "&".join(part for part in request.query_string.decode().split("&")
                          if part and not part.startswith("format="))
         if request.method == "POST":  # email this report, with every transaction attached as a spreadsheet
@@ -3185,7 +3301,7 @@ def create_app(config=None):
                        income=income, groups=ordered, group_max=max((b["total"] for b in ordered), default=1) or 1,
                        per_day=spending // days if days else 0, days=days, categories=(*CATEGORIES, OUTSIDE),
                        accounts=list(sql("SELECT id,name FROM account ORDER BY name")), query=query,
-                       period=period, covers=covers)
+                       period=period, covers=covers, tag_list=tag_list, tag=tag)
         if args.get("format") == "print":
             return show("report_print.html", printed=date.today().strftime("%b %-d, %Y"), **dict(context, rows=rows[:3000],
                         truncated=len(rows) > 3000))
@@ -5925,7 +6041,12 @@ def create_app(config=None):
                     return True
             elif abs(row["amount"]) // 100 == whole:
                 return True
-        return matches_merchant(row, needle, names)
+        if matches_merchant(row, needle, names):
+            return True
+        folded, keys = needle.casefold(), row.keys()  # a dict, or a database row without tags and notes
+        notes = (row["notes"] if "notes" in keys else "") or ""
+        tags = (row["tags"] if "tags" in keys else ()) or ()
+        return folded in notes.casefold() or any(folded in t.casefold() for t in tags)
 
     def fmt_period(start, end):
         a, b = date.fromisoformat(start), date.fromisoformat(end)
