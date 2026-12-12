@@ -40,7 +40,7 @@ from . import mailer
 from . import websearch
 from . import papers
 from . import payoff
-from .finance import (retirement_projection, columns as column_layout, ASSET_KINDS, CATEGORIES, DEBTS, ESSENTIAL, INSTITUTIONS, KIND_GROUPS, KINDS, MAX_FILE, MONTHS_PER,
+from .finance import (recurring_flows, project_balance, step_flow, retirement_projection, columns as column_layout, ASSET_KINDS, CATEGORIES, DEBTS, ESSENTIAL, INSTITUTIONS, KIND_GROUPS, KINDS, MAX_FILE, MONTHS_PER,
                       NON_SPENDING, SAVINGS_KINDS, add_months, allocate, goal_progress, goal_speedup, months_between, savings_plan,
                       budget_status, category_slot, cents, columns, day, detect_recurring, donut, flow_ratio, guess_category,
                       merchant_aliases, merchant_key, paired_columns, rule_pattern, import_rows, keyed_rows, label, next_due, parse_ofx,
@@ -242,6 +242,15 @@ def create_app(config=None):
     def day_filter(value):
         moment = local_stamp(value)
         return moment.strftime("%Y-%m-%d") if moment else str(value or "")[:10]
+
+    @app.template_filter("weekday_date")
+    def weekday_date_filter(value):
+        """An ISO date as "Fri, Dec 18", with the year when it isn't this year."""
+        try:
+            day = date.fromisoformat(str(value)[:10])
+        except ValueError:
+            return str(value or "")
+        return day.strftime("%a, %b %-d" if day.year == date.today().year else "%a, %b %-d, %Y")
 
     @app.template_filter("clock")
     def clock_filter(value):
@@ -1525,6 +1534,7 @@ def create_app(config=None):
         sql("DELETE FROM asset_detail WHERE account=?", (account_id,))
         sql("DELETE FROM asset_purchase WHERE account=?", (account_id,))
         sql("DELETE FROM asset_payment WHERE account=?", (account_id,))
+        sql("DELETE FROM balance_floor WHERE account=?", (account_id,))
         sql("UPDATE asset_detail SET loan=NULL WHERE loan=?", (account_id,))
         sql("UPDATE project SET asset=NULL WHERE asset=?", (account_id,))
         sql("UPDATE audit SET account=NULL WHERE account=?", (account_id,))  # keep the history, drop the link
@@ -4277,6 +4287,115 @@ def create_app(config=None):
         return rows, totals, sorted(sources.items(), key=lambda kv: -kv[1]), \
             sorted(((k, v) for k, v in categories.items() if v > 0), key=lambda kv: -kv[1])
 
+    # ------------------------------------------------------------------ balance forecast
+    OUTLOOK_KINDS = ("Checking", "Savings", "Money market", "PayPal")
+    WARN_DAYS = 14  # the Inbox and reminders mention a low point this close
+
+    def balance_outlook(days=60, today=None, owner=None):
+        """For each checking, savings and PayPal account in use: where its balance is heading, day by day,
+        from today's balance (plus anything pending), its active bills and the money that comes in or goes out
+        of it on a schedule. Worked out from the ledger every time, never stored."""
+        today = today or date.today()
+        key = ("outlook", days, today.isoformat(), owner)
+        cache = g.setdefault("outlook_cache", {})
+        if key in cache:
+            return cache[key]
+        since = (today - timedelta(days=200)).isoformat()
+        recent = (today - timedelta(days=60)).isoformat()
+        floors = {r["account"]: r["floor"] for r in sql("SELECT account, floor FROM balance_floor")}
+        anchors = {r["bill"]: r["day"] for r in sql("SELECT bill, day FROM bill_anchor")}
+        marks = ",".join("?" * len(OUTLOOK_KINDS))
+        query = f"SELECT * FROM account WHERE kind IN ({marks})" + (" AND owner=?" if owner is not None else "") + " ORDER BY name"
+        out = []
+        for account in sql(query, (*OUTLOOK_KINDS, *([owner] if owner is not None else []))):
+            account = dict(account)
+            entries = [dict(r) for r in sql("""SELECT entry.posted, entry.memo, entry.amount FROM entry
+                                              LEFT JOIN excluded_entry ON entry.id=excluded_entry.entry
+                                              WHERE entry.account=? AND excluded_entry.entry IS NULL AND entry.posted BETWEEN ? AND ?""",
+                                           (account["id"], since, today.isoformat()))]
+            if not any(e["posted"] >= recent for e in entries):
+                continue  # not in use lately
+            bills = [dict(b) for b in sql("SELECT * FROM bill WHERE account=? AND active=1", (account["id"],))]
+            flows = [f for f in recurring_flows(entries, today)
+                     # A bill set up by hand covers the matching charge.
+                     if not (f["amount"] < 0 and any(abs(-f["amount"] - b["amount"]) <= b["amount"] * 0.15 for b in bills))]
+            end = today + timedelta(days=days)
+            events = []
+            for flow in flows:
+                when = date.fromisoformat(flow["next"])
+                while when <= end:
+                    events.append(dict(day=when.isoformat(), amount=flow["amount"], name=flow["name"],
+                                       source=f"Usually {flow['cadence'].lower()}" if flow["cadence"] != "Twice a month" else "Usually twice a month",
+                                       incoming=flow["amount"] > 0))
+                    when = step_flow(when, flow["step"])
+            for bill in bills:
+                due = bill["due"]
+                when = max(due, today.isoformat())  # an overdue bill is still to come out
+                while when <= end.isoformat():
+                    events.append(dict(day=when, amount=-bill["amount"], name=bill["name"],
+                                       source="Overdue bill" if due < today.isoformat() else "Bill", incoming=False))
+                    due = next_due(due, anchors.get(bill["id"], date.fromisoformat(bill["due"]).day), bill["cadence"])
+                    when = due
+            pending = int(sql("SELECT COALESCE(SUM(amount),0) AS total FROM pending_entry WHERE account=?",
+                              (account["id"],)).fetchone()["total"])
+            start = balance(account, today.isoformat()) + pending
+            floor = floors.get(account["id"], 0)
+            result = project_balance(start, events, today, days, floor)
+            out.append(dict(account=account, start=start, pending=pending, floor=floor, custom_floor=account["id"] in floors,
+                            flows=flows, **result))
+        cache[key] = out
+        return out
+
+    def low_balance_warnings(today=None):
+        """Accounts whose balance is heading below its warning level within WARN_DAYS days."""
+        today = today or date.today()
+        soon = (today + timedelta(days=WARN_DAYS)).isoformat()
+        return [a for a in balance_outlook(WARN_DAYS + 1, today) if a["below"] and a["below"] <= soon]
+
+    def outlook_chart(item, width=600, height=120):
+        """Points for a small line chart of one account's forecast, and where the warning line sits."""
+        values = [v for _, v in item["series"]]
+        low, high = min(values), max(values)
+        pad = max((high - low) * 0.15, abs(high) * 0.02, 1000)
+        top, bottom = high + pad, low - pad
+        # The warning line is drawn when it's close enough to matter; a far-off one would flatten the chart.
+        near = item["floor"] >= low - max(high - low, abs(high) * 0.1)
+        if near:
+            top, bottom = max(top, item["floor"] + pad), min(bottom, item["floor"] - pad)
+        span = (top - bottom) or 1
+        y = lambda v: round(height - 8 - (v - bottom) * (height - 16) / span, 1)
+        step = width / max(1, len(values) - 1)
+        return dict(width=width, height=height, points=" ".join(f"{round(i * step, 1)},{y(v)}" for i, v in enumerate(values)),
+                    floor_y=y(item["floor"]) if near else None)
+
+    @app.route("/cashflow/ahead", methods=["GET", "POST"])
+    def balance_forecast():
+        if request.method == "POST":
+            def save():
+                account = get_account(request.form.get("account", ""))
+                raw = request.form.get("floor", "").strip()
+                if not raw:
+                    if sql("DELETE FROM balance_floor WHERE account=?", (account["id"],)).rowcount:
+                        audit("Low-balance warning", "Back to below $0.00", account["id"])
+                    flash(f"{account['name']} warns again only if it's heading below $0.00.", "success")
+                    return
+                floor = cents(raw)
+                if floor < 0:
+                    raise ValueError("Enter the lowest balance you're comfortable with, like 500.")
+                sql("""INSERT INTO balance_floor VALUES (?, ?) ON CONFLICT (account)
+                       DO UPDATE SET floor=excluded.floor""", (account["id"], floor))
+                audit("Low-balance warning", f"Below {money(floor)}", account["id"])
+                flash(f"You'll get a heads-up when {account['name']} is heading below {money(floor)}.", "success")
+
+            return mutation(save, "balance_forecast", days=request.args.get("days"))
+        days = request.args.get("days", 60, type=int)
+        days = days if days in (30, 60, 90) else 60
+        clause, params = scope_clause()
+        items = balance_outlook(days, owner=params[0] if params else None)
+        for item in items:
+            item["chart"] = outlook_chart(item)
+        return show("balance_forecast.html", items=items, days=days)
+
     @app.get("/cashflow")
     def cashflow():
         preset = request.args.get("preset", "12-months")
@@ -6512,6 +6631,7 @@ def create_app(config=None):
             or (row["last_sync"] and row["last_sync"][:10] < stale)]
         items["stale_banks"] = stale_banks()
         items["gaps"] = missing_transactions(today)
+        items["low"] = low_balance_warnings(today)
         items["simplefin_site"] = simplefin_site()
         items["transfers"] = [grp for grp in outside_groups(2) if not grp["decided"]] if full else []
         items["fsa"] = []
@@ -6547,6 +6667,7 @@ def create_app(config=None):
         return (sum(1 for b in items.get("fsa", []) if b["urgent"])  # only nag near the claim deadline
                 + len(items["uncategorized"]) + len(items["review"]) + len(items["unmatched"]) + len(items["bills"])
                 + len(items["connections"]) + len(items.get("stale_banks", [])) + len(items.get("gaps", [])) + (1 if items.get("transfers") else 0)
+                + len(items.get("low", []))
                 + len(items["budgets"]) + len(items.get("increases", [])) + len(items.get("subscriptions", []))
                 + len(items.get("business", [])) + len(items.get("closings", [])))
 
@@ -7467,6 +7588,16 @@ def create_app(config=None):
                 f"The bank balance went from {money(gap['first'])} to {money(gap['last'])} after "
                 f"{nice(gap['since'])}, but no transactions came through from {gap['org']}. "
                 "Fix the connection on the SimpleFIN website, or import them from the bank")
+        for low in items.get("low", []):
+            name = low["account"]["name"]
+            under = f", below the {money(low['floor'])} you set" if low["floor"] else ""
+            if low["below"] == today.isoformat():
+                detail = f"It's at {money(low['below_amount'])} today{under}"
+            else:
+                detail = (f"Heading to {money(low['below_amount'])} on {nice(low['below'])} with the bills and payments "
+                          f"coming up{under}. A transfer before then would cover it")
+            add(f"low:{low['account']['id']}:{low['below']}", "low", f"{name} may run low", detail,
+                f"{name}: heading to {money(low['below_amount'])} on {low['below']}")
         month = today.strftime("%Y-%m")
         for budget in items["budgets"]:
             if budget["status"] == "over":

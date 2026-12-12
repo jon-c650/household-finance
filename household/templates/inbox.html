@@ -60,6 +60,16 @@
 </section>
 {% endif %}
 
+{% if items.low %}
+<section class="panel inbox-group">
+  <div class="section-head"><h2>{{ icon('wallet') }} Balances heading low</h2><a href="{{ url_for('balance_forecast') }}">Balance forecast →</a></div>
+  {% for low in items.low %}
+  <div class="list-row"><div><strong>{{ low.account.name }}</strong><small>{% if low.below == today %}It's at {{ low.below_amount|money }} today{% if low.floor %}, below the {{ low.floor|money }} you set{% endif %}.{% else %}Heading to {{ low.below_amount|money }} on {{ low.below|weekday_date }} with the bills and payments coming up{% if low.floor %}, below the {{ low.floor|money }} you set{% endif %}. A transfer before then would cover it.{% endif %}</small></div>
+    <div class="end"><strong class="amount low">{{ low.below_amount|money }}</strong><small>{{ low.below|weekday_date }}</small></div></div>
+  {% endfor %}
+</section>
+{% endif %}
+
 {% if items.bills %}
 <section class="panel inbox-group">
   <div class="section-head"><h2>{{ icon('calendar') }} Bills due this week</h2><span class="tag">{{ items.bills|length }}</span></div>

@@ -932,3 +932,114 @@ def retirement_projection(balance, monthly, return_bp, years):
             value = value * (1 + rate) + monthly
         points.append(int(round(value)))
     return points
+
+
+# --- Balance forecast ---------------------------------------------------------------------
+# Money that comes into or leaves one account on a schedule (paychecks, card payments, rent,
+# transfers to savings), found from that account's own history, any category.
+FLOW_CADENCES = tuple(c for c in CADENCES if c[0] != "Yearly")  # a yearly charge needs more history than we look at
+
+
+def _day_groups(days):
+    """For paydays like the 1st and 15th: the two days of the month the dates fall on (each within 3 days),
+    or None when they don't split that way."""
+    for split in range(2, 31):
+        low = [d for d in days if d < split]
+        high = [d for d in days if d >= split]
+        if not low or not high:
+            continue
+        a, b = round(_median(low)), round(_median(high))
+        if b - a >= 10 and all(abs(d - a) <= 3 for d in low) and all(abs(d - b) <= 3 for d in high):
+            return a, b
+    return None
+
+
+def _on_day(year, month, day):
+    return date(year, month, min(day, calendar.monthrange(year, month)[1]))
+
+
+def recurring_flows(entries, today):
+    """Repeating money in or out of one account. ``entries`` are that account's transactions (posted,
+    memo, amount), oldest to newest or in any order. Returns dicts with name, amount (signed, the
+    median of the last three), cadence (a label), next (the next date it's expected, today or later),
+    and what's needed to step it forward. A schedule that has stopped is left out."""
+    groups = {}
+    for entry in entries:
+        if entry["amount"]:
+            key = (merchant_key(entry["memo"]).casefold(), entry["amount"] > 0)
+            groups.setdefault(key, []).append(entry)
+    flows = []
+    for (_, incoming), rows in groups.items():
+        by_day = {}
+        for row in rows:
+            by_day[row["posted"]] = by_day.get(row["posted"], 0) + row["amount"]
+        posted = sorted(by_day)
+        if len(posted) < 3:
+            continue
+        dates = [date.fromisoformat(d) for d in posted]
+        gaps = [(b - a).days for a, b in zip(dates, dates[1:])]
+        typical_gap = _median(gaps)
+        # Every other week keeps a steady 14 days; the 1st and 15th swing between 13 and 17.
+        steady = all(13 <= gap <= 15 for gap in gaps)
+        twice = _day_groups([d.day for d in dates]) if 12 <= typical_gap <= 18 and not steady else None
+        cadence = next((c for c in FLOW_CADENCES if c[2] <= typical_gap <= c[3]), None)
+        if not cadence and not twice:
+            continue
+        low_gap, high_gap = (12, 19) if twice else (cadence[2], cadence[3])
+        if sum(low_gap <= gap <= high_gap for gap in gaps) / len(gaps) < 0.7:
+            continue
+        amount = int(_median([by_day[d] for d in posted[-3:]]))
+        last = dates[-1]
+        if twice:
+            label, step = "Twice a month", ("twice", twice)
+        elif cadence[4]:
+            label, step = cadence[0], ("months", {"Monthly": 1, "Quarterly": 3}[cadence[4]], round(_median([d.day for d in dates[-3:]])))
+        else:
+            label, step = cadence[0], ("days", round(cadence[1]))
+        nxt = step_flow(last, step)
+        span = 15 if twice else (cadence[1])
+        if (today - nxt).days > max(4, span * 0.35):
+            continue  # it stopped coming
+        flows.append(dict(name=merchant_key(rows[-1]["memo"]), memo=rows[-1]["memo"], amount=amount, cadence=label,
+                          step=step, last=last.isoformat(), next=max(nxt, today).isoformat(), count=len(posted)))
+    flows.sort(key=lambda f: (f["next"], f["name"]))
+    return flows
+
+
+def step_flow(day_value, step):
+    """The date after ``day_value`` on a flow's schedule."""
+    if step[0] == "days":
+        return day_value + timedelta(days=step[1])
+    if step[0] == "months":
+        year, index = divmod(day_value.year * 12 + day_value.month - 1 + step[1], 12)
+        return _on_day(year, index + 1, step[2])
+    a, b = step[1]
+    if day_value.day < a - 3:
+        return _on_day(day_value.year, day_value.month, a)
+    if day_value.day < b - 3:
+        return _on_day(day_value.year, day_value.month, b)
+    year, index = divmod(day_value.year * 12 + day_value.month, 12)
+    return _on_day(year, index + 1, a)
+
+
+def project_balance(start, events, today, days, floor=0):
+    """Day-by-day balance from ``start`` (today's) through ``days`` days ahead. ``events`` are dicts with
+    day (ISO), amount (signed) and anything else to show. Returns the events in order with the balance
+    after each, one balance per day, the lowest point, and the first day it would go below ``floor``."""
+    end = today + timedelta(days=days)
+    ahead = sorted((e for e in events if today.isoformat() <= e["day"] <= end.isoformat()),
+                   key=lambda e: (e["day"], -e["amount"]))  # money in before money out on the same day
+    running, steps, by_day = start, [], {}
+    for event in ahead:
+        running += event["amount"]
+        steps.append(dict(event, balance=running))
+        by_day[event["day"]] = running
+    series, current = [], start
+    for i in range(days + 1):
+        day = (today + timedelta(days=i)).isoformat()
+        current = by_day.get(day, current)
+        series.append((day, current))
+    lowest = min(series, key=lambda s: (s[1], s[0]))
+    below = next((s for s in series if s[1] < floor), None)
+    return dict(steps=steps, series=series, low=lowest[1], low_day=lowest[0], end=series[-1][1],
+                below=below[0] if below else None, below_amount=below[1] if below else None)

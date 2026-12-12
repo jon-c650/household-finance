@@ -1012,3 +1012,8 @@ CREATE TABLE IF NOT EXISTS entry_note (
     updated TEXT NOT NULL,
     updated_by TEXT NOT NULL
 );
+-- The balance an account's forecast should warn about going below. Without a row the warning is for going below $0.
+CREATE TABLE IF NOT EXISTS balance_floor (
+    account TEXT PRIMARY KEY REFERENCES account(id),
+    floor BIGINT NOT NULL
+);

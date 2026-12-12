@@ -1,0 +1,61 @@
+{% extends "base.html" %}
+{% from "forms.html" import scope_picker, csrf %}
+{% from "icons.html" import icon %}
+{% macro nice(iso) %}{{ iso|weekday_date }}{% endmacro %}
+{% block title %}Balance forecast{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div><p class="eyebrow">The next {{ days }} days</p><h1>Where your balances are heading</h1></div>
+  <div class="inline wrap">
+    <nav class="segmented" aria-label="How far ahead">
+      {% for d in (30, 60, 90) %}<a href="{{ url_for('balance_forecast', days=d, view=scope if scope != 'all' else None) }}" {% if d == days %}aria-current="true"{% endif %}>{{ d }} days</a>{% endfor %}
+    </nav>
+    {{ scope_picker('balance_forecast', scope) }}
+  </div>
+</div>
+<p class="muted lead-note">Each account starts from today's balance, plus anything still pending, then adds the paychecks and takes away the bills and payments that come on a schedule. Everyday spending isn't included, so leave some room for it.</p>
+
+{% for item in items %}
+{% set a = item.account %}
+<section class="panel outlook">
+  <div class="section-head">
+    <h2><a href="{{ url_for('account_page', account_id=a.id) }}">{{ a.name }}</a></h2>
+    {% if item.below %}<span class="tag warn">{{ icon('alert') }} Below {{ item.floor|money }} on {{ nice(item.below) }}</span>
+    {% else %}<span class="tag ok">{{ icon('check') }} Stays above {{ item.floor|money }}</span>{% endif %}
+  </div>
+  <div class="outlook-figures">
+    <div><small>Today{% if item.pending %} (with {{ item.pending|money }} pending){% endif %}</small><strong class="amount">{{ item.start|money }}</strong></div>
+    <div><small>Lowest point</small><strong class="amount {{ 'low' if item.below }}">{{ item.low|money }}</strong><small>{{ nice(item.low_day) }}</small></div>
+    <div><small>In {{ days }} days</small><strong class="amount">{{ item.end|money }}</strong></div>
+  </div>
+  {% set c = item.chart %}
+  <svg class="outlook-chart" viewBox="0 0 {{ c.width }} {{ c.height }}" preserveAspectRatio="none" role="img"
+       aria-label="{{ a.name }} balance over the next {{ days }} days, lowest {{ item.low|money }} on {{ item.low_day }}">
+    {% if c.floor_y is not none %}<line class="outlook-floor" x1="0" x2="{{ c.width }}" y1="{{ c.floor_y }}" y2="{{ c.floor_y }}"></line>{% endif %}
+    <polyline class="outlook-line {{ 'low' if item.below }}" points="{{ c.points }}"></polyline>
+  </svg>
+  <p class="outlook-axis muted"><span>Today</span><span>{% if c.floor_y is not none %}Dashed line: {{ item.floor|money }} warning level{% else %}Well above the {{ item.floor|money }} warning level{% endif %}</span><span>{{ nice(item.series[-1][0]) }}</span></p>
+
+  {% if item.steps %}
+  <details class="outlook-list" {% if item.below %}open{% endif %}><summary>What's expected ({{ item.steps|length }})</summary>
+  <div class="table-scroll"><table><thead><tr><th>Date</th><th>What</th><th class="end">Amount</th><th class="end">Balance after</th></tr></thead>
+    <tbody>{% for s in item.steps %}<tr>
+      <td>{{ nice(s.day) }}</td><td>{{ s.name }} <small class="row-note">{{ s.source }}</small></td>
+      <td class="end amount {{ 'inflow' if s.amount > 0 }}">{{ s.amount|money }}</td>
+      <td class="end amount {{ 'low' if s.balance < item.floor }}">{{ s.balance|money }}</td></tr>{% endfor %}</tbody>
+  </table></div></details>
+  {% else %}<p class="muted">Nothing on a schedule found for this account yet. Bills you add for it will show here.</p>{% endif %}
+
+  <details class="budget-edit"><summary>Warning level</summary>
+    <form class="inline wrap" method="post" action="{{ url_for('balance_forecast', days=days) }}">{{ csrf() }}
+      <input type="hidden" name="account" value="{{ a.id }}">
+      <label>Give me a heads-up below ($)<input name="floor" inputmode="decimal" value="{{ '%.2f'|format(item.floor / 100) if item.custom_floor else '' }}" placeholder="0.00"></label>
+      <button>Save</button>
+      <small class="muted">The Inbox and your reminder email mention it when the balance is heading below this in the next two weeks.</small>
+    </form>
+  </details>
+</section>
+{% else %}
+<section class="panel"><p>No checking, savings or PayPal accounts with recent activity yet.</p></section>
+{% endfor %}
+{% endblock %}

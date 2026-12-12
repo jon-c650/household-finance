@@ -21,7 +21,7 @@ from household import simplefin
 from household import mailer
 from household import websearch
 from household.statements import read_statement
-from household.finance import (retirement_projection, merchant_key, add_months, pay_ahead_date, goal_speedup, allocate, budget_status, detect_recurring, flow_ratio, goal_progress,
+from household.finance import (recurring_flows, project_balance, step_flow, retirement_projection, merchant_key, add_months, pay_ahead_date, goal_speedup, allocate, budget_status, detect_recurring, flow_ratio, goal_progress,
                                guess_category, parse_ofx, savings_plan,
                                parse_receipt_text, preset_range, forecast, forecast_settled, home_office,
                                tax_deductible, cancel_check, sub_upcoming, trim_progress)
@@ -899,6 +899,46 @@ def months_ago(n, day_of_month):
     return date(year, month + 1, day_of_month).isoformat()
 
 
+
+class BalanceForecastMathTest(unittest.TestCase):
+    def test_finds_paychecks_bills_and_ignores_one_offs(self):
+        today = date(2026, 12, 12)
+        e = lambda d, memo, amount: dict(posted=d, memo=memo, amount=amount)
+        entries = [
+            # Paid every other Friday.
+            *[e((date(2026, 9, 4) + timedelta(days=14 * i)).isoformat(), "ACME PAYROLL", 250000) for i in range(8)],
+            # Card autopay around the 20th, a different amount each month.
+            e("2026-09-20", "CITI AUTOPAY", -41000), e("2026-10-20", "CITI AUTOPAY", -52000), e("2026-11-20", "CITI AUTOPAY", -38000),
+            # A side job paid on the 1st and 15th.
+            *[e(f"2026-{m:02d}-{d:02d}", "GUSTO PAY", 60000) for m in (9, 10, 11) for d in (1, 15)], e("2026-12-01", "GUSTO PAY", 60000),
+            # One-off purchases and a schedule that stopped in September.
+            e("2026-11-03", "BEST BUY", -89900), e("2026-12-02", "BEST BUY", -1500),
+            e("2026-07-05", "OLD GYM", -4000), e("2026-08-05", "OLD GYM", -4000), e("2026-09-05", "OLD GYM", -4000),
+        ]
+        flows = {f["name"]: f for f in recurring_flows(entries, today)}
+        self.assertEqual(set(flows), {"Acme Payroll", "Citi Autopay", "Gusto Pay"})
+        self.assertEqual(flows["Acme Payroll"]["cadence"], "Every 2 weeks")
+        self.assertEqual(flows["Acme Payroll"]["next"], "2026-12-25")
+        self.assertEqual(flows["Citi Autopay"]["amount"], -41000)  # median of the last three
+        self.assertEqual(flows["Citi Autopay"]["next"], "2026-12-20")
+        self.assertEqual(flows["Gusto Pay"]["cadence"], "Twice a month")
+        self.assertEqual(flows["Gusto Pay"]["next"], "2026-12-15")
+        self.assertEqual(step_flow(date(2026, 12, 15), flows["Gusto Pay"]["step"]), date(2027, 1, 1))
+        self.assertEqual(step_flow(date(2027, 1, 31), ("months", 1, 31)), date(2027, 2, 28))
+
+    def test_projection_finds_the_low_point(self):
+        today = date(2026, 12, 12)
+        events = [dict(day="2026-12-15", amount=-90000, name="Rent"), dict(day="2026-12-18", amount=250000, name="Pay"),
+                  dict(day="2026-12-18", amount=-20000, name="Phone"), dict(day="2027-03-01", amount=-1, name="Later")]
+        result = project_balance(50000, events, today, 30, floor=10000)
+        self.assertEqual([s["name"] for s in result["steps"]], ["Rent", "Pay", "Phone"])  # pay first on the same day
+        self.assertEqual((result["low"], result["low_day"]), (-40000, "2026-12-15"))
+        self.assertEqual((result["below"], result["below_amount"]), ("2026-12-15", -40000))
+        self.assertEqual(result["end"], 190000)
+        self.assertEqual(len(result["series"]), 31)
+        self.assertIsNone(project_balance(50000, events[1:2], today, 30)["below"])
+
+
 class RecurringTest(unittest.TestCase):
     def entries(self):
         rows = []
@@ -1083,6 +1123,7 @@ class TagNoteTest(PlanningBase):
         self.assertEqual(len(self.app_rows("SELECT * FROM entry WHERE memo IN (?, ?)", ("HILTON MAUI", "MAUI SNORKEL CO"))), 2)
         actions = {r["action"] for r in self.app_rows("SELECT action FROM audit")}
         self.assertTrue({"Tags and note", "Tag renamed", "Tags merged", "Tag deleted"} <= actions)
+
 
 
 class RolloverTest(PlanningBase):
@@ -2944,6 +2985,70 @@ class PublicHostTest(unittest.TestCase):
             for host in ("finance.example.com", "finance.home.arpa", "10.0.0.5"):
                 self.assertEqual(client.get("/login", base_url=f"https://{host}").status_code, 200, host)
             self.assertEqual(client.get("/login", base_url="https://evil.example").status_code, 400)
+
+
+
+class BalanceForecastTest(AdminBase):
+    def setUp(self):
+        super().setUp()
+        self.enroll(self.alex, "alex")
+        self.post(self.alex, "/accounts", name="Checking", institution="Wells Fargo", kind="Checking", owner="0",
+                  opening="300.00", opened=D(120))
+        self.account = re.search(r'/accounts/([a-f0-9-]+)"', self.get(self.alex, "/accounts").data.decode()).group(1)
+        # Paid every two weeks, most recently 6 days ago; rent of $1,400 comes out on the same day each month.
+        lines = [(D(6 + 14 * i), "ACME PAYROLL", "1000.00") for i in range(6)]
+        rent_day = TODAY + timedelta(days=3)
+        lines += [(add_months(rent_day, -n).isoformat(), "PARKSIDE APTS RENT", "-1400.00") for n in (1, 2, 3)]
+        payload = ("Date,Description,Amount,ID\n" + "".join(f"{d},{m},{a},{i}\n" for i, (d, m, a) in enumerate(lines))).encode()
+        self.upload(self.alex, f"/accounts/{self.account}/import", payload, reference="ID")
+
+    def cli_output(self, *args):
+        result = self.runner.invoke(args=list(args))
+        self.assertEqual(result.exit_code, 0, result.output)
+        return result.output.strip()
+
+    def test_forecast_page_and_warnings(self):
+        page = self.get(self.alex, "/cashflow/ahead").data.decode()
+        self.assertIn("Where your balances are heading", page)
+        self.assertIn("Acme Payroll", page)
+        self.assertIn("Usually every 2 weeks", page)
+        self.assertIn("Parkside Apts", page)
+        # $300 + 6×$1,000 − 3×$1,400 = $2,100 today; rent in 3 days leaves $700, then pay in 8 days.
+        self.assertIn("$2,100.00", page)
+        self.assertIn("Stays above $0.00", page)
+        self.assertNotIn("Balances heading low", self.get(self.alex, "/inbox").data.decode())
+
+        # Ask for a heads-up below $1,000: rent takes it to $700 in 3 days.
+        self.post(self.alex, "/cashflow/ahead", account=self.account, floor="1000")
+        page = self.get(self.alex, "/cashflow/ahead").data.decode()
+        self.assertIn("Below $1,000.00 on", page)
+        inbox = self.get(self.alex, "/inbox").data.decode()
+        self.assertIn("Balances heading low", inbox)
+        self.assertIn("Heading to $700.00", inbox)
+        self.assertIn("below the $1,000.00 you set", inbox)
+
+        # It goes out in the reminder email once.
+        self.post(self.alex, "/account/settings", action="email", email="alex@example.com", reminders="1")
+        self.unlock_admin(self.alex, "alex")
+        self.post(self.alex, "/admin/email", host="smtp.example.com", port="587", security="starttls",
+                  sender="finance@example.com", username="finance@example.com", password="app-pass-123456")
+        with mock.patch.object(mailer, "send") as send:
+            self.assertEqual(self.cli_output("notify", "--no-weekly"), "alex@example.com: 1 reminder(s)")
+            self.assertIn("Balance heads-up", send.call_args.kwargs["html"])
+            self.assertIn("Checking: heading to $700.00", send.call_args[0][4])
+            self.assertEqual(self.cli_output("notify", "--no-weekly"), "Nothing new to send.")
+
+        # A bill set up by hand replaces the detected rent, and clearing the level goes back to $0.
+        self.post(self.alex, "/bills", account=self.account, name="Rent", amount="1400",
+                  due=(TODAY + timedelta(days=3)).isoformat(), cadence="Monthly")
+        page = self.get(self.alex, "/cashflow/ahead").data.decode()
+        self.assertNotIn("Parkside Apts", page)
+        self.assertIn(">Bill<", page.replace("<small class=\"row-note\">", ">").replace("</small>", "<"))
+        self.post(self.alex, "/cashflow/ahead", account=self.account, floor="")
+        self.assertEqual(self.app_rows("SELECT * FROM balance_floor"), [])
+        self.assertIn("Stays above $0.00", self.get(self.alex, "/cashflow/ahead?days=90").data.decode())
+        self.post(self.alex, "/cashflow/ahead", account=self.account, floor="-5")
+        self.assertEqual(self.app_rows("SELECT * FROM balance_floor"), [])
 
 
 if __name__ == "__main__":

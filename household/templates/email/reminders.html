@@ -7,7 +7,7 @@
   'stale': ('#fdf3dc', '#8a5a00', 'Bank data out of date', '&#8635;'),
   'card': ('#fdf3dc', '#8a5a00', 'Credit card', '%'), 'fsa': ('#eaf6ee', '#1f6b3a', 'FSA / HRA', '+'),
   'promo': ('#fdf3dc', '#8a5a00', 'Promo ending', '%'), 'closing': ('#eaf6ee', '#1f6b3a', 'Home closing', '&#8962;'),
-  'business': ('#eef0fd', '#3b3fb6', 'Business', '$') } %}
+  'business': ('#eef0fd', '#3b3fb6', 'Business', '$'), 'low': ('#fdf1e3', '#8f4a0b', 'Balance heads-up', '&#8600;') } %}
 {% set bills = items|selectattr('amount')|list %}
 {% block preview %}{{ items|map(attribute='text')|join(' · ')|truncate(140) }}{% endblock %}
 {% block header_right %}<td align="right" style="vertical-align:middle;color:#9fb3cf;font-size:13px;white-space:nowrap;">{{ today.strftime('%a, %b %-d') }}</td>{% endblock %}
