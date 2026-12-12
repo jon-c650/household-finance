@@ -1017,3 +1017,13 @@ CREATE TABLE IF NOT EXISTS balance_floor (
     account TEXT PRIMARY KEY REFERENCES account(id),
     floor BIGINT NOT NULL
 );
+-- Each person's alerts, sent with their reminder email: charges and deposits over an amount (NULL is off), bank fees
+-- and interest charges, for the whole household's accounts or only their own and joint ones.
+CREATE TABLE IF NOT EXISTS alert_setting (
+    user_id TEXT PRIMARY KEY REFERENCES app_user(id) ON DELETE CASCADE,
+    large_charge BIGINT,
+    large_deposit BIGINT,
+    fees INTEGER NOT NULL DEFAULT 0,
+    whose TEXT NOT NULL DEFAULT 'all' CHECK (whose IN ('all', 'mine')),
+    updated TEXT NOT NULL
+);

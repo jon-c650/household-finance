@@ -7734,8 +7734,54 @@ def create_app(config=None):
         return (f"\n\nOpen the Inbox: {app_link('/inbox')}\n"
                 f"Change what you receive under My account: {app_link('/account/settings')}\n")
 
+    ALERT_DAYS = 4  # transactions posted this recently can still alert; banks post a few days late
+
+    def alert_settings(user_id):
+        row = sql("SELECT * FROM alert_setting WHERE user_id=?", (user_id,)).fetchone()
+        return dict(row) if row else dict(large_charge=None, large_deposit=None, fees=0, whose="all")
+
+    def alert_matches(setting, slot, since):
+        """Transactions posted since ``since`` that a person's alerts are about, newest first, each with ``alert``
+        (charge, deposit or fee). Moves between your own accounts and card payments (Transfer) never alert."""
+        if not (setting["large_charge"] or setting["large_deposit"] or setting["fees"]):
+            return []
+        query = """SELECT entry.id, entry.posted, entry.memo, entry.amount, entry.category, entry.account,
+                          account.name AS account_name, account.owner
+                   FROM entry JOIN account ON account.id=entry.account
+                   LEFT JOIN excluded_entry ON entry.id=excluded_entry.entry
+                   WHERE excluded_entry.entry IS NULL AND entry.posted>=? AND entry.posted<=? AND entry.category<>'Transfer'"""
+        params = [since, date.today().isoformat()]
+        if setting["whose"] == "mine" and slot:
+            query += " AND account.owner IN (0, ?)"
+            params.append(slot)
+        names, found = merchant_names(), []
+        for row in sql(query + " ORDER BY entry.posted DESC, entry.id", params):
+            row = dict(row, name=names.get(row["memo"]) or merchant_key(row["memo"]) or row["memo"])
+            if setting["fees"] and row["category"] == "Interest & fees" and row["amount"] < 0:
+                found.append(dict(row, alert="fee", name=row["memo"]))  # the bank's words say what the fee was for
+            elif setting["large_charge"] and row["amount"] <= -setting["large_charge"]:
+                found.append(dict(row, alert="charge"))
+            elif setting["large_deposit"] and row["amount"] >= setting["large_deposit"]:
+                found.append(dict(row, alert="deposit"))
+        return found
+
+    def alert_lines(person):
+        """A person's alerts as reminder lines, keyed so each transaction alerts once."""
+        since = (date.today() - timedelta(days=ALERT_DAYS)).isoformat()
+        lines = []
+        for row in alert_matches(alert_settings(person["user_id"]), person["slot"], since):
+            when = date.fromisoformat(row["posted"]).strftime("%a, %b %-d")
+            amount = money(abs(row["amount"]))
+            title = {"charge": f"{amount} at {row['name']}", "deposit": f"{amount} from {row['name']}",
+                     "fee": f"{amount} · {row['name']}"}[row["alert"]]
+            word = {"charge": "Large charge", "deposit": "Money in", "fee": "Fee or interest"}[row["alert"]]
+            lines.append(dict(key=f"alert:{row['id']}", kind=row["alert"], title=title, detail=f"{when} · {row['account_name']}",
+                              text=f"{word}: {amount} {dict(deposit='from', charge='at').get(row['alert'], '·')} {row['name']} "
+                                   f"({row['account_name']}, {row['posted']})", amount=None, badge=None))
+        return lines
+
     def recipients(kind):
-        return list(sql(f"""SELECT mail_preference.*, app_user.name FROM mail_preference
+        return list(sql(f"""SELECT mail_preference.*, app_user.name, app_user.slot FROM mail_preference
                             JOIN app_user ON app_user.id=mail_preference.user_id
                             WHERE app_user.active=1 AND mail_preference.{kind}=1 ORDER BY app_user.name"""))
 
@@ -7747,7 +7793,7 @@ def create_app(config=None):
         footer = mail_footer_text()
         for person in recipients("reminders"):
             done = {row["item"] for row in sql("SELECT item FROM mail_log WHERE user_id=?", (person["user_id"],))}
-            new = [item for item in lines if item["key"] not in done]
+            new = [item for item in lines + alert_lines(person) if item["key"] not in done]
             if not new:
                 continue
             heading = f"{len(new)} thing{'s' if len(new) != 1 else ''} to look at"
@@ -7897,6 +7943,32 @@ def create_app(config=None):
                     audit("User saved email choices", g.user["username"])
                     db().commit()
                     flash("Email choices saved.", "success")
+            elif action == "alerts":
+                def limit(field):
+                    raw = request.form.get(field, "").strip()
+                    if not raw:
+                        return None
+                    value = cents(raw)
+                    if value <= 0:
+                        raise ValueError("Alert amounts must be more than $0. Leave a box empty to turn that alert off.")
+                    return value
+                try:
+                    charge, deposit = limit("large_charge"), limit("large_deposit")
+                except ValueError as exc:
+                    flash(str(exc), "error")
+                    return redirect(url_for("my_account") + "#alerts")
+                fees = int(bool(request.form.get("fees")))
+                whose = "mine" if request.form.get("whose") == "mine" else "all"
+                sql("""INSERT INTO alert_setting VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (user_id) DO UPDATE SET
+                       large_charge=excluded.large_charge, large_deposit=excluded.large_deposit, fees=excluded.fees,
+                       whose=excluded.whose, updated=excluded.updated""",
+                    (g.user["id"], charge, deposit, fees, whose, datetime.now(timezone.utc).isoformat()))
+                parts = [f"charges over {money(charge)}" if charge else "", f"deposits over {money(deposit)}" if deposit else "",
+                         "fees and interest" if fees else ""]
+                audit("Alerts saved", ", ".join(p for p in parts if p) or "off")
+                db().commit()
+                flash("Alerts saved." if any(parts) else "Alerts are off.", "success")
+                return redirect(url_for("my_account") + "#alerts")
             elif action == "email-now":
                 rate_limit(f"email-now:{g.user['id']}", 5)
                 pref = sql("SELECT email FROM mail_preference WHERE user_id=?", (g.user["id"],)).fetchone()
@@ -7967,10 +8039,12 @@ def create_app(config=None):
                     user_verification=webauthn.helpers.structs.UserVerificationRequirement.REQUIRED))
             remember_challenge(g.user["id"], "register", options.challenge)
             register = webauthn.options_to_json(options)
+        alerts = alert_settings(g.user["id"])
         return show("account_settings.html", roles=ROLES, passkeys=user_passkeys(g.user["id"]), register=register,
                     passkey_host=app.config["PASSKEY_HOST"],
                     needs_code=time.time() - session.get("verified_at", 0) >= PASSKEY_FRESH, mail_pref=sql(
-            "SELECT * FROM mail_preference WHERE user_id=?", (g.user["id"],)).fetchone(), mail_ready=bool(mail_config()))
+            "SELECT * FROM mail_preference WHERE user_id=?", (g.user["id"],)).fetchone(), mail_ready=bool(mail_config()),
+                    alerts=alerts, alert_preview=alert_matches(alerts, g.user["slot"], (date.today() - timedelta(days=30)).isoformat())[:8])
 
     home = papers.register(app, SimpleNamespace(
         sql=sql, show=show, mutation=mutation, audit=audit, balance=balance, money=money, get_account=get_account,

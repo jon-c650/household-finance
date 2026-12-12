@@ -3514,3 +3514,60 @@ class BackupAdminTest(AdminBase):
         result = self.runner.invoke(args=["backup", "--kind", "nightly", "--keep-days", "30"])
         self.assertEqual(result.exit_code, 0, result.output)
         self.assertEqual(len([n for n in os.listdir(folder) if n.endswith(".hfbackup")]), 3)
+
+
+class AlertTest(AdminBase):
+    def cli_output(self, *args):
+        result = self.runner.invoke(args=list(args))
+        self.assertEqual(result.exit_code, 0, result.output)
+        return result.output.strip()
+
+    def test_large_charges_deposits_and_fees(self):
+        self.enroll(self.alex, "alex")
+        self.post(self.alex, "/accounts", name="Checking", institution="Wells Fargo", kind="Checking", owner="0",
+                  opening="5000.00", opened=D(60))
+        account = re.search(r'/accounts/([a-f0-9-]+)"', self.get(self.alex, "/accounts").data.decode()).group(1)
+        today = TODAY.isoformat()
+        for posted, memo, amount, category in ((today, "BEST BUY 123", "-600.00", "Shopping"),
+                                               (today, "ACME PAYROLL", "2500.00", "Income"),
+                                               (today, "MONTHLY SERVICE FEE", "-12.00", "Interest & fees"),
+                                               (today, "CITI CARD PAYMENT", "-900.00", "Transfer"),
+                                               (today, "SAFEWAY 7", "-20.00", "Groceries"),
+                                               (D(10), "APPLE STORE", "-1200.00", "Shopping")):
+            self.post(self.alex, f"/accounts/{account}/entry", posted=posted, memo=memo, amount=amount, category=category)
+        page = self.get(self.alex, "/account/settings").data.decode()
+        self.assertIn("Alerts", page)
+        self.assertNotIn("these would have alerted you", page)
+
+        self.post(self.alex, "/account/settings", action="alerts", large_charge="0")
+        self.assertEqual(self.app_rows("SELECT * FROM alert_setting"), [])
+        self.post(self.alex, "/account/settings", action="alerts", large_charge="250", large_deposit="1,000", fees="1", whose="all")
+        row = self.app_rows("SELECT large_charge, large_deposit, fees, whose FROM alert_setting")[0]
+        self.assertEqual(tuple(row.values()), (25000, 100000, 1, "all"))
+        page = self.get(self.alex, "/account/settings").data.decode()
+        self.assertIn("these would have alerted you", page)
+        for text in ("Best Buy", "Acme Payroll", "MONTHLY SERVICE FEE", "Apple Store"):
+            self.assertIn(text, page)
+        self.assertNotIn("Citi Card Payment", page)  # card payments never alert
+        self.assertNotIn("Safeway", page)
+
+        # The email sends the recent ones (not the one from 10 days ago), once.
+        self.post(self.alex, "/account/settings", action="email", email="alex@example.com", reminders="1")
+        self.unlock_admin(self.alex, "alex")
+        self.post(self.alex, "/admin/email", host="smtp.example.com", port="587", security="starttls",
+                  sender="finance@example.com", username="finance@example.com", password="app-pass-123456")
+        with mock.patch.object(mailer, "send") as send:
+            self.assertEqual(self.cli_output("notify", "--no-weekly"), "alex@example.com: 3 reminder(s)")
+            body, html = send.call_args[0][4], send.call_args.kwargs["html"]
+            self.assertIn("Large charge: $600.00 at Best Buy (Checking", body)
+            self.assertIn("Money in: $2,500.00 from Acme Payroll", body)
+            self.assertIn("Fee or interest: $12.00 · MONTHLY SERVICE FEE", body)
+            self.assertNotIn("Apple Store", body)
+            for text in ("Large charge", "Money in", "Fee or interest", "$600.00 at Best Buy"):
+                self.assertIn(text, html)
+            self.assertNotIn("bills to pay", html)
+            self.assertEqual(self.cli_output("notify", "--no-weekly"), "Nothing new to send.")
+
+        # Turning everything off stops them.
+        self.post(self.alex, "/account/settings", action="alerts", large_charge="", large_deposit="")
+        self.assertIn("Alerts are off.", self.get(self.alex, "/account/settings").data.decode())

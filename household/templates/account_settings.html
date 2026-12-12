@@ -58,12 +58,37 @@
     {% if not mail_ready %}<p class="muted">Email isn't set up for this app yet.{% if g.user.role == 'admin' %} Set it up under <a href="{{ url_for('admin_email') }}">Admin → Email</a>.{% else %} Ask an admin to set it up.{% endif %} You can save your address now.</p>{% endif %}
     <form class="stack form-top" method="post">{{ csrf() }}<input type="hidden" name="action" value="email">
       <label>Your email address<input type="email" name="email" maxlength="254" autocomplete="email" value="{{ mail_pref.email if mail_pref else '' }}"><small>Leave it empty to receive nothing.</small></label>
-      <label class="check"><input type="checkbox" name="reminders" value="1" {% if not mail_pref or mail_pref.reminders %}checked{% endif %}> Reminders: bills due in the next 3 days, budgets that went over, bank sync problems, cards near their limit, FSA claims near the deadline. Each reminder is sent once.</label>
+      <label class="check"><input type="checkbox" name="reminders" value="1" {% if not mail_pref or mail_pref.reminders %}checked{% endif %}> Reminders: bills due in the next 3 days, budgets that went over, balances heading low, bank sync problems, cards near their limit, FSA claims near the deadline, and the alerts you choose below. Each reminder is sent once.</label>
       <label class="check"><input type="checkbox" name="weekly" value="1" {% if not mail_pref or mail_pref.weekly %}checked{% endif %}> Weekly status on Monday mornings: balances, credit cards, the month so far, budgets and bills ahead.</label>
       <button class="primary">Save email choices</button>
     </form>
     {% if mail_pref and mail_ready %}
     <form method="post" class="form-top">{{ csrf() }}<input type="hidden" name="action" value="email-now"><button data-busy="Sending…">Email me the status now</button></form>
+    {% endif %}
+  </section>
+  <section class="panel" id="alerts">
+    <h2>Alerts</h2>
+    <p class="muted">Get a heads-up about transactions as they come in from the bank. Alerts arrive with your reminder email{% if not mail_pref or not mail_pref.reminders %}, so add your address and tick Reminders above{% endif %}. Card payments and moves between your own accounts never alert.</p>
+    <form class="stack form-top alert-form" method="post">{{ csrf() }}<input type="hidden" name="action" value="alerts">
+      <label>Charges over ($)<input name="large_charge" inputmode="decimal" autocomplete="off" placeholder="Off, for example 250" value="{{ '%.2f'|format(alerts.large_charge / 100) if alerts.large_charge else '' }}"></label>
+      <label>Deposits over ($)<input name="large_deposit" inputmode="decimal" autocomplete="off" placeholder="Off, for example 1000" value="{{ '%.2f'|format(alerts.large_deposit / 100) if alerts.large_deposit else '' }}"></label>
+      <label class="check"><input type="checkbox" name="fees" value="1" {% if alerts.fees %}checked{% endif %}> Any bank fee or interest charge (transactions categorized Interest &amp; fees), whatever the amount</label>
+      {% if g.user.slot %}
+      <fieldset class="alert-whose"><legend>Which accounts</legend>
+        <label class="check"><input type="radio" name="whose" value="all" {% if alerts.whose != 'mine' %}checked{% endif %}> Everyone's</label>
+        <label class="check"><input type="radio" name="whose" value="mine" {% if alerts.whose == 'mine' %}checked{% endif %}> Mine and joint ones</label>
+      </fieldset>
+      {% endif %}
+      <button class="primary">Save alerts</button>
+    </form>
+    {% if alert_preview %}
+    <h3 class="form-top">In the last 30 days, these would have alerted you</h3>
+    {% for a in alert_preview %}
+    <div class="list-row"><div><a href="{{ url_for('entry_page', account_id=a.account, entry_id=a.id) }}"><strong>{{ a.name }}</strong></a><small>{{ a.posted|weekday_date }} · {{ a.account_name }} · {{ {'charge': 'Large charge', 'deposit': 'Money in', 'fee': 'Fee or interest'}[a.alert] }}</small></div>
+      <strong class="amount {{ 'inflow' if a.amount > 0 }}">{{ a.amount|money }}</strong></div>
+    {% endfor %}
+    {% elif alerts.large_charge or alerts.large_deposit or alerts.fees %}
+    <p class="muted form-top">Nothing in the last 30 days would have alerted you with these settings.</p>
     {% endif %}
   </section>
   {% endif %}

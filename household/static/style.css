@@ -876,6 +876,9 @@ form[data-autosave] select { min-width: 10.5rem; }
 .rollover-note .icon { width: 1rem; height: 1rem; flex: none; }
 .split-summary p { margin: 0; }
 .lead-note { margin: -.5rem 0 1rem; max-width: 52rem; }
+.alert-form label:not(.check) { max-width: 18rem; }
+.alert-whose { border: 0; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: .4rem 1.2rem; }
+.alert-whose legend { font-weight: 600; margin-bottom: .3rem; }
 .outlook-figures { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .75rem; margin: .25rem 0 .75rem; }
 .outlook-figures > div { display: grid; gap: .1rem; }
 .outlook-figures strong { font-size: 1.25rem; }
