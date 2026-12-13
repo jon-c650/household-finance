@@ -1883,7 +1883,7 @@ class EmailTest(AdminBase):
             html = send.call_args.kwargs["html"]
             self.assertTrue(html.startswith("<!doctype html>"))
             self.assertIn("$914.03", html)
-            self.assertIn("OVER</span>", html)
+            self.assertIn("· past budget</span>", html)
             self.assertIn("Mom &amp; Dad &lt;joint&gt;", html)  # names are shown, never treated as markup
             self.assertNotIn("<joint>", html)
             self.assertIn("Net worth: $914.03", body)

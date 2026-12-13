@@ -16,15 +16,7 @@
 {% set others = items|rejectattr('kind', 'in', ['bill', 'overdue', 'expected'])|list %}
 {% macro tidy(text) %}{{ text|title if text.isupper() else text }}{% endmacro %}
 {% block preview %}{{ items|map(attribute='text')|join(' · ')|truncate(140) }}{% endblock %}
-{% block header %}
-  <tr><td style="padding:4px 6px 14px;">
-    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr>
-      <td style="vertical-align:middle;width:30px;"><div style="width:26px;height:26px;line-height:26px;border-radius:8px;background:#2f6fd6;color:#ffffff;font-weight:800;font-size:14px;text-align:center;">H</div></td>
-      <td style="vertical-align:middle;padding-left:8px;color:#2a3442;font-size:15px;font-weight:700;">Household Finance</td>
-      <td align="right" style="vertical-align:middle;color:#6b7686;font-size:13px;white-space:nowrap;">{{ today.strftime('%a, %b %-d') }}</td>
-    </tr></table>
-  </td></tr>
-{% endblock %}
+{% block header %}{% set header_date = today.strftime('%a, %b %-d') %}{% include 'email/light_header.html' %}{% endblock %}
 {% block card_radius %}16px{% endblock %}
 {% block card_padding %}24px 18px 24px{% endblock %}
 {% block content %}
