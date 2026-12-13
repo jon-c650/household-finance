@@ -1843,7 +1843,7 @@ class EmailTest(AdminBase):
                       due=(TODAY + timedelta(days=1)).isoformat(), cadence="Monthly")
             self.assertEqual(self.cli_output("notify", "--no-weekly"), "alex@example.com: 1 reminder(s)")
             html = send.call_args.kwargs["html"]
-            for text in ("Heads up, Alex", "1 payment coming up in the next 3 days", "Electric", "$142.35", "Tomorrow"):
+            for text in ("Heads up, Alex", "1 payment</strong> coming up in the next 3 days", "Electric", "$142.35", "Tomorrow"):
                 self.assertIn(text, html)
             self.assertIn("Electric: $142.35 due", send.call_args[0][4])
 

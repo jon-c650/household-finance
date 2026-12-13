@@ -1,9 +1,8 @@
 {% extends "email/base.html" %}
+{% import "email/cards.html" as c %}
 {% set title = heading[:1]|upper ~ heading[1:] %}
 {#- A calm, scannable list: what's coming up first (one row per bill: who, when, how much), then anything else.
     Letter badges use soft tints; nothing is red. Every style is inline for mail apps. -#}
-{% set tints = [('#ece9fd', '#5b46c9'), ('#e3f1fb', '#1f6aa5'), ('#e6f5ec', '#23744a'), ('#fdf0e1', '#9a560f'),
-                ('#fbe9f1', '#a33a6b'), ('#e9eef5', '#44546b')] %}
 {#- Anything that isn't a bill: (tint, color, label, symbol). -#}
 {% set styles = {
   'budget': ('#fdf0e1', '#9a560f', 'Budget check-in', '%'), 'sync': ('#fdf3dc', '#8a5a00', 'Bank sync', '&#8635;'),
@@ -16,67 +15,40 @@
 {% set others = items|rejectattr('kind', 'in', ['bill', 'overdue', 'expected'])|list %}
 {% macro tidy(text) %}{{ text|title if text.isupper() else text }}{% endmacro %}
 {% block preview %}{{ items|map(attribute='text')|join(' · ')|truncate(140) }}{% endblock %}
-{% block header %}{% set header_date = today.strftime('%a, %b %-d') %}{% include 'email/light_header.html' %}{% endblock %}
-{% block card_radius %}16px{% endblock %}
-{% block card_padding %}24px 18px 24px{% endblock %}
+{% block page_bg %}#e6ecf4{% endblock %}
+{% block header %}{% set header_title = 'Heads up, ' ~ name %}{% set header_date = today.strftime('%a, %b %-d') %}{% include 'email/light_header.html' %}{% endblock %}
+{% block body_style %}padding:0;{% endblock %}
 {% block content %}
-  <div style="font-size:22px;font-weight:700;color:#1c2430;line-height:1.3;">Heads up, {{ name }}</div>
-  <p style="font-size:15px;line-height:1.5;color:#4a5a70;margin:6px 0 0;">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="{{ c.CARD }}"><tr><td style="padding:16px 20px;font-size:15px;line-height:1.5;color:#2a3442;">
     {%- if upcoming -%}
-      You have {{ upcoming|length }} {{ 'payment' if upcoming|length == 1 else 'payments' }} coming up in the next {{ '1 day' if days == 1 else days ~ ' days' }}{% if others %}, and {{ others|length }} other {{ 'thing' if others|length == 1 else 'things' }} worth a look{% endif %}.
+      You have <strong>{{ upcoming|length }} {{ 'payment' if upcoming|length == 1 else 'payments' }}</strong> coming up in the next {{ '1 day' if days == 1 else days ~ ' days' }}{% if others %}, and {{ others|length }} other {{ 'thing' if others|length == 1 else 'things' }} worth a look{% endif %}.
     {%- else -%}
       {{ 'Here’s one thing' if others|length == 1 else 'Here are ' ~ others|length ~ ' things' }} worth a quick look today.
     {%- endif -%}
-  </p>
+  </td></tr></table>
 
   {% if upcoming %}
-  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top:18px;border:1px solid #e6eaf0;border-radius:14px;border-collapse:separate;">
-    {% for item in upcoming %}{% set t = tints['abcdefghijklmnopqrstuvwxyz'.find(item.title[:1]|lower) % 6] %}
-    <tr>
-      <td width="52" style="padding:14px 0 14px 14px;vertical-align:middle;{% if not loop.first %}border-top:1px solid #eef1f5;{% endif %}">
-        <div style="width:36px;height:36px;line-height:36px;border-radius:18px;background:{{ t[0] }};color:{{ t[1] }};font-size:16px;font-weight:700;text-align:center;">{{ item.title[:1]|upper }}</div>
-      </td>
-      <td style="padding:14px 10px;vertical-align:middle;{% if not loop.first %}border-top:1px solid #eef1f5;{% endif %}">
-        <div style="font-size:15px;font-weight:600;color:#1c2430;">{{ item.title }}</div>
-        <div style="font-size:13px;color:#6b7686;margin-top:2px;">
-          {%- if item.badge %}<span style="color:#9a560f;font-weight:600;">{{ 'Was due ' ~ item.when.split(', ', 1)[-1] if item.kind == 'overdue' else item.badge }}</span>{% if item.kind != 'overdue' %} · {{ item.when }}{% endif %}{% else %}{{ item.when }}{% endif -%}
-        </div>
-      </td>
-      <td align="right" style="padding:14px 16px 14px 0;vertical-align:middle;white-space:nowrap;font-size:15px;font-weight:700;color:#1c2430;{% if not loop.first %}border-top:1px solid #eef1f5;{% endif %}">{% if item.kind == 'expected' %}<span style="font-weight:400;color:#6b7686;font-size:13px;">about </span>{% endif %}{{ item.amount|money }}</td>
-    </tr>
+  {% call c.card('Coming up', pad=false) %}{% call c.rows() %}
+    {% for item in upcoming %}
+    {% set sub %}{% if item.badge %}<span style="color:#9a560f;font-weight:600;">{{ 'Was due ' ~ item.when.split(', ', 1)[-1] if item.kind == 'overdue' else item.badge }}</span>{% if item.kind != 'overdue' %} · {{ item.when }}{% endif %}{% else %}{{ item.when }}{% endif %}{% endset %}
+    {% set amount %}{% if item.kind == 'expected' %}<span style="font-weight:400;color:#6b7686;font-size:13px;">about </span>{% endif %}{{ item.amount|money }}{% endset %}
+    {{ c.row(item.title, amount, sub, false, icon=c.badge(item.title)) }}
     {% endfor %}
-    {% if upcoming|length > 1 %}
-    <tr>
-      <td colspan="2" style="padding:12px 14px;background:#f7f9fb;border-top:1px solid #eef1f5;border-radius:0 0 0 14px;font-size:13px;color:#4a5a70;">Total coming up</td>
-      <td align="right" style="padding:12px 16px 12px 0;background:#f7f9fb;border-top:1px solid #eef1f5;border-radius:0 0 14px 0;font-size:15px;font-weight:700;color:#1c2430;white-space:nowrap;">{{ (upcoming|sum(attribute='amount'))|money }}</td>
-    </tr>
-    {% endif %}
-  </table>
+    {% if upcoming|length > 1 %}{{ c.total('Total coming up', (upcoming|sum(attribute='amount'))|money) }}{% endif %}
+  {% endcall %}{% endcall %}
   {% if upcoming|selectattr('kind', 'equalto', 'expected')|list %}
-  <p style="font-size:12px;line-height:1.5;color:#6b7686;margin:8px 2px 0;">“About” means a regular charge the app noticed but that isn’t on your Bills page yet. Add it there for exact dates.</p>
+  <p style="font-size:12px;line-height:1.5;color:#5d6b7e;margin:10px 6px 0;">“About” means a regular charge the app noticed but that isn’t on your Bills page yet. Add it there for exact dates.</p>
   {% endif %}
   {% endif %}
 
   {% if others %}
-  <div style="font-size:15px;font-weight:700;color:#1c2430;margin-top:24px;">{{ 'Also worth a look' if upcoming else 'Worth a look' }}</div>
-  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top:10px;border:1px solid #e6eaf0;border-radius:14px;border-collapse:separate;">
+  {% call c.card('Also worth a look' if upcoming else 'Worth a look', pad=false) %}{% call c.rows() %}
     {% for item in others %}{% set st = styles.get(item.kind, ('#e9eef5', '#44546b', 'Reminder', '&#8226;')) %}
-    <tr>
-      <td width="52" style="padding:14px 0 14px 14px;vertical-align:top;{% if not loop.first %}border-top:1px solid #eef1f5;{% endif %}">
-        <div style="width:36px;height:36px;line-height:36px;border-radius:18px;background:{{ st[0] }};color:{{ st[1] }};font-size:16px;font-weight:700;text-align:center;">{{ st[3]|safe }}</div>
-      </td>
-      <td style="padding:14px 10px;vertical-align:top;{% if not loop.first %}border-top:1px solid #eef1f5;{% endif %}">
-        <div style="font-size:12px;color:{{ st[1] }};font-weight:600;">{{ st[2] }}</div>
-        <div style="font-size:15px;font-weight:600;color:#1c2430;margin-top:1px;">{{ tidy(item.name) if item.name else item.title }}</div>
-        <div style="font-size:13px;line-height:1.45;color:#6b7686;margin-top:2px;">{{ item.detail }}</div>
-      </td>
-      <td align="right" style="padding:14px 16px 14px 0;vertical-align:top;white-space:nowrap;font-size:15px;font-weight:700;color:#1c2430;{% if not loop.first %}border-top:1px solid #eef1f5;{% endif %}">{% if item.sum %}{{ item.sum|money }}{% endif %}</td>
-    </tr>
+    {{ c.row(tidy(item.name) if item.name else item.title, item.sum|money if item.sum else '', item.detail, false,
+             icon=c.badge(none, st[3], (st[0], st[1])), label=(st[2], st[1]), top=true) }}
     {% endfor %}
-  </table>
+  {% endcall %}{% endcall %}
   {% endif %}
 {% endblock %}
-{% block button %}<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin-top:24px;"><tr>
-  <td style="background:#2f6fd6;border-radius:22px;"><a href="{{ link('/inbox') }}" style="display:inline-block;padding:11px 24px;color:#ffffff;font-weight:600;font-size:15px;text-decoration:none;">Open Household Finance</a></td>
-</tr></table>
-<p style="font-size:12px;line-height:1.5;color:#6b7686;margin:16px 0 0;">You'll get each reminder once. Everything is also waiting in your Inbox.</p>{% endblock %}
+{% block button %}{{ c.button(link('/inbox'), 'Open Household Finance') }}
+<p style="font-size:12px;line-height:1.5;color:#5d6b7e;margin:14px 0 0;text-align:center;">You'll get each reminder once. Everything is also waiting in your Inbox.</p>{% endblock %}

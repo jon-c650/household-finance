@@ -1,117 +1,89 @@
 {% extends "email/base.html" %}
-{#- The weekly status, in the same calm style as the reminder email: a light header, wins first, then short
-    rounded lists (one row per thing, the figure on the right). Soft tints only; nothing is red or all-caps. -#}
-{% set tints = [('#ece9fd', '#5b46c9'), ('#e3f1fb', '#1f6aa5'), ('#e6f5ec', '#23744a'), ('#fdf0e1', '#9a560f'),
-                ('#fbe9f1', '#a33a6b'), ('#e9eef5', '#44546b')] %}
-{% set line = 'border-top:1px solid #eef1f5;' %}
-{% macro section(heading, right='') %}<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top:26px;"><tr>
-  <td style="font-size:16px;font-weight:700;color:#1c2430;">{{ heading }}</td>
-  <td align="right" style="font-size:14px;color:#6b7686;white-space:nowrap;">{{ right }}</td>
-</tr></table>{% endmacro %}
-{% macro list() %}<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top:10px;border:1px solid #e6eaf0;border-radius:14px;border-collapse:separate;">{{ caller() }}</table>{% endmacro %}
-{% macro row(left, right, sub='', first=false, negative=false, badge=false) %}<tr>
-  {% if badge %}{% set t = tints['abcdefghijklmnopqrstuvwxyz'.find(left[:1]|lower) % 6] %}<td width="52" style="padding:12px 0 12px 14px;vertical-align:middle;{{ '' if first else line }}">
-    <div style="width:34px;height:34px;line-height:34px;border-radius:17px;background:{{ t[0] }};color:{{ t[1] }};font-size:15px;font-weight:700;text-align:center;">{{ left[:1]|upper }}</div></td>{% endif %}
-  <td style="padding:12px {{ '10px' if badge else '16px' }};vertical-align:middle;font-size:15px;color:#1c2430;{{ '' if first else line }}">{{ left }}{% if sub %}<div style="color:#6b7686;font-size:13px;margin-top:2px;">{{ sub }}</div>{% endif %}</td>
-  <td align="right" style="padding:12px 16px 12px 0;vertical-align:middle;font-size:15px;font-weight:700;white-space:nowrap;color:{{ '#9a560f' if negative else '#1c2430' }};{{ '' if first else line }}">{{ right }}</td>
-</tr>{% endmacro %}
-{% macro total(label, value) %}<tr>
-  <td colspan="3" style="padding:0;"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr>
-    <td style="padding:11px 16px;background:#f7f9fb;{{ line }}border-radius:0 0 0 14px;font-size:13px;color:#4a5a70;">{{ label }}</td>
-    <td align="right" style="padding:11px 16px;background:#f7f9fb;{{ line }}border-radius:0 0 14px 0;font-size:15px;font-weight:700;color:#1c2430;white-space:nowrap;">{{ value }}</td>
-  </tr></table></td>
-</tr>{% endmacro %}
-{% macro bar(pct, color) %}<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top:6px;"><tr>
-  {% if pct > 0 %}<td width="{{ [pct, 100]|min }}%" style="background:{{ color }};height:6px;border-radius:3px;font-size:0;line-height:0;">&nbsp;</td>{% endif %}
-  {% if pct < 100 %}<td style="background:#edf0f4;height:6px;border-radius:3px;font-size:0;line-height:0;">&nbsp;</td>{% endif %}
-</tr></table>{% endmacro %}
+{#- The weekly status: a blue header card, then each section on its own white card with a soft shadow, set on a
+    tinted background. Wins come first; nothing is red or shouted. -#}
+{% import "email/cards.html" as c %}
 {% block preview %}{{ d.cheer.headline }}{% if d.cheer.wins %} {{ d.cheer.wins[0] }}{% endif %}{% endblock %}
-{% block header %}{% set header_date = d.today.strftime('%a, %b %-d') %}{% include 'email/light_header.html' %}{% endblock %}
-{% block card_radius %}16px{% endblock %}
-{% block card_padding %}24px 18px 24px{% endblock %}
+{% block page_bg %}#e6ecf4{% endblock %}
+{% block header %}{% set header_title = title %}{% set header_date = d.today.strftime('%a, %b %-d') %}{% include 'email/light_header.html' %}{% endblock %}
+{% block body_style %}padding:0;{% endblock %}
 {% block content %}
-  <div style="font-size:22px;font-weight:700;color:#1c2430;line-height:1.3;">{{ title }}</div>
-  <p style="font-size:15px;line-height:1.5;color:#6b7686;margin:6px 0 0;">{{ d.cheer.affirmation }}</p>
-
   {# This month's wins #}
-  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top:16px;background:{{ '#eef8f1' if d.cheer.good else '#eef4fb' }};border-radius:14px;"><tr><td style="padding:16px 18px;">
-    <div style="font-size:17px;font-weight:700;line-height:1.35;color:{{ '#1d5e36' if d.cheer.good else '#1f4a75' }};">{{ d.cheer.headline }}</div>
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="{{ c.CARD }}"><tr><td style="padding:18px 20px;">
+    <div style="font-size:14px;font-style:italic;color:#6b7686;">{{ d.cheer.affirmation }}</div>
+    <div style="font-size:18px;font-weight:700;line-height:1.35;color:{{ '#1d5e36' if d.cheer.good else '#1f4a75' }};margin-top:8px;">{{ d.cheer.headline }}</div>
     {% for w in d.cheer.wins %}<div style="font-size:15px;line-height:1.45;color:#2a3442;margin-top:7px;"><span style="color:#2e8b57;font-weight:700;">&#10003;</span>&nbsp; {{ w }}</div>{% endfor %}
     {% if d.cheer.note %}<div style="font-size:14px;line-height:1.45;color:#4a5a70;margin-top:10px;">{{ d.cheer.note }}</div>{% endif %}
   </td></tr></table>
 
   {# This month so far #}
-  {{ section(d.month_name ~ ' so far') }}
-  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top:10px;"><tr>
-    <td width="50%" style="padding-right:5px;"><div style="border:1px solid #e6eaf0;border-radius:14px;padding:12px 14px;">
-      <div style="color:#6b7686;font-size:13px;">Money in</div><div style="font-size:20px;font-weight:700;color:#23744a;margin-top:2px;">{{ d.income|money }}</div></div></td>
-    <td width="50%" style="padding-left:5px;"><div style="border:1px solid #e6eaf0;border-radius:14px;padding:12px 14px;">
-      <div style="color:#6b7686;font-size:13px;">Spent</div><div style="font-size:20px;font-weight:700;color:#1c2430;margin-top:2px;">{{ d.spent|money }}</div></div></td>
-  </tr></table>
-  {% if d.kept is not none %}<div style="color:#4a5a70;font-size:14px;line-height:1.45;margin-top:8px;">{% if d.kept >= 0 %}You kept <strong style="color:#1c2430;">{{ d.kept|money }}</strong> so far this month.{% else %}Spending is {{ (-d.kept)|money }} more than income so far this month.{% endif %}{% if d.ahead %} Money in includes {{ d.ahead.amount|money }} paid {{ d.ahead.days }}.{% endif %}</div>{% endif %}
+  {% call c.card(d.month_name ~ ' so far') %}
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr>
+      <td width="50%" style="padding-right:5px;"><div style="background:#eef8f1;border-radius:12px;padding:12px 14px;">
+        <div style="color:#23744a;font-size:13px;">Money in</div><div style="font-size:21px;font-weight:700;color:#1d5e36;margin-top:2px;">{{ d.income|money }}</div></div></td>
+      <td width="50%" style="padding-left:5px;"><div style="background:#f2f5f9;border-radius:12px;padding:12px 14px;">
+        <div style="color:#4a5a70;font-size:13px;">Spent</div><div style="font-size:21px;font-weight:700;color:#1c2430;margin-top:2px;">{{ d.spent|money }}</div></div></td>
+    </tr></table>
+    {% if d.kept is not none %}<div style="color:#4a5a70;font-size:14px;line-height:1.45;margin-top:10px;">{% if d.kept >= 0 %}You kept <strong style="color:#1c2430;">{{ d.kept|money }}</strong> so far this month.{% else %}Spending is {{ (-d.kept)|money }} more than income so far this month.{% endif %}{% if d.ahead %} Money in includes {{ d.ahead.amount|money }} paid {{ d.ahead.days }}.{% endif %}</div>{% endif %}
+  {% endcall %}
 
   {# Bills ahead #}
   {% if d.bills %}
-  {{ section('Coming up this week') }}
-  {% call list() %}
-    {% for b in d.bills %}{{ row(b.name, b.amount|money, b.day ~ ' · ' ~ b.account_name, loop.first, badge=true) }}{% endfor %}
-    {% if d.bills|length > 1 %}{{ total('Total', (d.bills|sum(attribute='amount'))|money) }}{% endif %}
-  {% endcall %}
+  {% call c.card('Coming up this week', pad=false) %}{% call c.rows() %}
+    {% for b in d.bills %}{{ c.row(b.name, b.amount|money, b.day ~ ' · ' ~ b.account_name, loop.first, icon=c.badge(b.name)) }}{% endfor %}
+    {% if d.bills|length > 1 %}{{ c.total('Total', (d.bills|sum(attribute='amount'))|money) }}{% endif %}
+  {% endcall %}{% endcall %}
   {% endif %}
 
   {# Budgets #}
   {% if d.budgets %}
-  {{ section('Budgets') }}
-  {% call list() %}
+  {% call c.card('Budgets') %}
     {% for b in d.budgets %}{% set color = '#d9822b' if b.status == 'over' else '#e0a43a' if b.status == 'close' else '#3a9d68' %}
-    <tr><td colspan="3" style="padding:12px 16px;{{ '' if loop.first else line }}">
-      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr>
-        <td style="font-size:15px;color:#1c2430;">{{ b.category }}{% if b.status == 'over' %} <span style="color:#9a560f;font-size:13px;">· past budget</span>{% elif b.status == 'close' %} <span style="color:#8a5a00;font-size:13px;">· close</span>{% endif %}</td>
-        <td align="right" style="font-size:14px;color:#6b7686;white-space:nowrap;"><strong style="color:#1c2430;">{{ b.spent|money }}</strong> of {{ b.amount|money }}</td>
-      </tr></table>
-      {{ bar(b.pct, color) }}
-    </td></tr>
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top:{{ '4px' if loop.first else '14px' }};"><tr>
+      <td style="font-size:15px;color:#1c2430;">{{ b.category }}{% if b.status == 'over' %} <span style="color:#9a560f;font-size:13px;">· past budget</span>{% elif b.status == 'close' %} <span style="color:#8a5a00;font-size:13px;">· close</span>{% endif %}</td>
+      <td align="right" style="font-size:14px;color:#6b7686;white-space:nowrap;"><strong style="color:#1c2430;">{{ b.spent|money }}</strong> of {{ b.amount|money }}</td>
+    </tr></table>
+    {{ c.bar(b.pct, color) }}
     {% endfor %}
   {% endcall %}
   {% endif %}
 
   {# Debt plan #}
   {% if d.debt %}
-  {{ section('Paying it down', (d.debt.down|money ~ ' paid down') if d.debt.down > 0 else '') }}
-  <div style="color:#4a5a70;font-size:14px;line-height:1.5;margin-top:8px;">{% if d.debt.down > 0 %}<strong style="color:#23744a;">{{ d.debt.down|money }}</strong> paid down since {{ d.debt.started }} · {% endif %}{{ d.debt.name }} plan · debt-free by <strong style="color:#1c2430;">{{ d.debt.date or 'not in 50 years' }}</strong> · {{ d.debt.owed|money }} to go</div>
-  {% if d.debt.payments %}{% call list() %}{% for p in d.debt.payments %}{{ row(p.name, p.amount|money, 'This month', loop.first, badge=true) }}{% endfor %}{% endcall %}{% endif %}
-  {% for p in d.debt.at_risk %}<div style="margin-top:8px;padding:10px 14px;border-radius:12px;background:#fdf6e7;color:#8a5a00;font-size:14px;">{{ p.left|money }} of the {{ p.debt }} promo would be left when it ends {{ p.ends }}.</div>{% endfor %}
-  <div style="margin-top:8px;font-size:14px;"><a href="{{ link('/debt') }}" style="color:#2f6fd6;font-weight:600;text-decoration:none;">Open the plan →</a></div>
+  {% call c.card('Paying it down', (d.debt.down|money ~ ' paid down') if d.debt.down > 0 else '', pad=false) %}
+    <div style="color:#4a5a70;font-size:14px;line-height:1.5;padding:0 18px 8px;">{% if d.debt.down > 0 %}<strong style="color:#23744a;">{{ d.debt.down|money }}</strong> paid down since {{ d.debt.started }} · {% endif %}{{ d.debt.name }} plan · debt-free by <strong style="color:#1c2430;">{{ d.debt.date or 'not in 50 years' }}</strong> · {{ d.debt.owed|money }} to go</div>
+    {% call c.rows() %}{% for p in d.debt.payments %}{{ c.row(p.name, p.amount|money, 'This month', false, icon=c.badge(p.name)) }}{% endfor %}{% endcall %}
+    {% for p in d.debt.at_risk %}<div style="margin:8px 18px 0;padding:10px 14px;border-radius:12px;background:#fdf6e7;color:#8a5a00;font-size:14px;">{{ p.left|money }} of the {{ p.debt }} promo would be left when it ends {{ p.ends }}.</div>{% endfor %}
+    <div style="padding:12px 18px 16px;font-size:14px;"><a href="{{ link('/debt') }}" style="color:#2c66c4;font-weight:600;text-decoration:none;">Open the plan →</a></div>
+  {% endcall %}
   {% endif %}
 
   {# Credit cards #}
   {% if d.cards %}
-  {{ section('Credit cards', (d.card_summary.available|money ~ ' available') if d.card_summary.limit else '') }}
-  {% if d.card_summary.limit %}<div style="color:#4a5a70;font-size:14px;margin-top:8px;">{{ d.card_summary.available|money }} available of {{ d.card_summary.limit|money }} in limits ({{ d.card_summary.used_pct }}% used)</div>
-  {{ bar(d.card_summary.used_pct, '#d9822b' if d.card_summary.used_pct >= 90 else '#e0a43a' if d.card_summary.used_pct >= 30 else '#3a9d68') }}{% endif %}
-  {% set owing = d.cards|selectattr('owed')|list %}
-  {% if owing %}{% call list() %}{% for c in owing %}{{ row(c.name, c.owed|money, (c.used_pct ~ '% of limit used') if c.used_pct is not none else '', loop.first) }}{% endfor %}{% endcall %}{% endif %}
+  {% call c.card('Credit cards', (d.card_summary.available|money ~ ' available') if d.card_summary.limit else '', pad=false) %}
+    {% if d.card_summary.limit %}<div style="padding:0 18px 10px;"><div style="color:#4a5a70;font-size:14px;">{{ d.card_summary.available|money }} available of {{ d.card_summary.limit|money }} in limits ({{ d.card_summary.used_pct }}% used)</div>
+    {{ c.bar(d.card_summary.used_pct, '#d9822b' if d.card_summary.used_pct >= 90 else '#e0a43a' if d.card_summary.used_pct >= 30 else '#3a9d68') }}</div>{% endif %}
+    {% call c.rows() %}{% for card in d.cards|selectattr('owed') %}{{ c.row(card.name, card.owed|money, (card.used_pct ~ '% of limit used') if card.used_pct is not none else '', false) }}{% endfor %}{% endcall %}
+  {% endcall %}
   {% endif %}
 
   {# Accounts #}
   {% for g in d.groups if g.title != 'Credit cards' or not d.cards %}
-  {{ section(g.title, g.total|money) }}
-  {% call list() %}{% for a in g.accounts %}{{ row(a.name, a.balance|money, (a.available|money ~ ' available at the bank') if a.available is not none else '', loop.first, a.balance < 0 and g.title in ('Cash & banking', 'Savings & investments')) }}{% endfor %}{% endcall %}
+  {% call c.card(g.title, g.total|money, pad=false) %}{% call c.rows() %}
+    {% for a in g.accounts %}{{ c.row(a.name, a.balance|money, (a.available|money ~ ' available at the bank') if a.available is not none else '', false, a.balance < 0 and g.title in ('Cash & banking', 'Savings & investments')) }}{% endfor %}
+  {% endcall %}{% endcall %}
   {% endfor %}
 
-  {# Net worth, quietly, after the accounts #}
-  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top:18px;background:#f7f9fb;border-radius:14px;"><tr>
-    <td style="padding:14px 16px;font-size:14px;color:#4a5a70;">Net worth<div style="font-size:13px;color:#6b7686;margin-top:2px;">{{ d.assets|money }} owned · {{ d.owed|money }} owed</div></td>
-    <td align="right" style="padding:14px 16px;color:#1c2430;font-size:18px;font-weight:700;white-space:nowrap;">{{ d.net_worth|money }}</td>
+  {# Net worth #}
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top:14px;{{ c.CARD }}"><tr>
+    <td style="padding:16px 18px;font-size:15px;font-weight:700;color:#1c2430;">Net worth<div style="font-size:13px;font-weight:400;color:#6b7686;margin-top:2px;"><span style="color:#23744a;">{{ d.assets|money }}</span> owned · {{ d.owed|money }} owed</div></td>
+    <td align="right" style="padding:16px 18px;color:#1c2430;font-size:20px;font-weight:700;white-space:nowrap;">{{ d.net_worth|money }}</td>
   </tr></table>
 
   {# Inbox #}
   {% if d.inbox %}
-  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top:18px;background:#eef4fb;border-radius:14px;"><tr><td style="padding:14px 16px;font-size:15px;line-height:1.45;color:#1c2430;">
-    <strong>{{ d.inbox }} item{{ 's' if d.inbox != 1 }}</strong> waiting in your Inbox. <a href="{{ link('/inbox') }}" style="color:#2f6fd6;font-weight:600;text-decoration:none;">Open the Inbox →</a>
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top:14px;{{ c.CARD }}"><tr><td style="padding:14px 18px;font-size:15px;line-height:1.45;color:#1c2430;">
+    <strong>{{ d.inbox }} item{{ 's' if d.inbox != 1 }}</strong> waiting in your Inbox. <a href="{{ link('/inbox') }}" style="color:#2c66c4;font-weight:600;text-decoration:none;">Open the Inbox →</a>
   </td></tr></table>
   {% endif %}
 {% endblock %}
-{% block button %}<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin-top:24px;"><tr>
-  <td style="background:#2f6fd6;border-radius:22px;"><a href="{{ link('/') }}" style="display:inline-block;padding:11px 24px;color:#ffffff;font-weight:600;font-size:15px;text-decoration:none;">Open Household Finance</a></td>
-</tr></table>{% endblock %}
+{% block button %}{{ c.button(link('/'), 'Open Household Finance') }}{% endblock %}

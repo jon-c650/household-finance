@@ -9,9 +9,9 @@
 </head>
 {#- Email clients ignore stylesheets, so every style is inline; layout uses tables so Outlook renders it too.
     No images or remote resources: nothing loads from the internet when the email is opened. -#}
-<body style="margin:0;padding:0;background:#eef1f5;-webkit-text-size-adjust:100%;">
+<body style="margin:0;padding:0;background:{% block page_bg %}#eef1f5{% endblock %};-webkit-text-size-adjust:100%;">
 <div style="display:none;max-height:0;overflow:hidden;opacity:0;">{% block preview %}{% endblock %}</div>
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background:#eef1f5;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background:{{ self.page_bg() }};">
 <tr><td align="center" style="padding:24px 12px;">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:600px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#1c2430;">
   {% block header %}
@@ -26,7 +26,7 @@
     </tr></table>
   </td></tr>
   {% endblock %}
-  <tr><td style="background:#ffffff;border-radius:{% block card_radius %}0 0 14px 14px{% endblock %};padding:{% block card_padding %}8px 26px 26px{% endblock %};">
+  <tr><td style="{% block body_style %}background:#ffffff;border-radius:0 0 14px 14px;padding:8px 26px 26px;{% endblock %}">
     {% block content %}{% endblock %}
     {% block button %}<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin-top:24px;"><tr>
       <td style="background:#2f6fd6;border-radius:9px;"><a href="{{ link('/') }}" style="display:inline-block;padding:12px 22px;color:#ffffff;font-weight:700;font-size:15px;text-decoration:none;">Open Household Finance</a></td>

@@ -1,0 +1,33 @@
+{#- Building blocks for the card-style emails: each section is its own white card with a soft drop shadow, set on a
+    tinted background, so sections are clearly apart. A thin bottom border stands in where a mail app drops shadows. -#}
+{% set CARD = 'background:#ffffff;border-radius:16px;border-bottom:1px solid #d5dde8;box-shadow:0 1px 2px rgba(16,24,40,.06),0 4px 14px rgba(16,24,40,.08);' %}
+{% set LINE = 'border-top:1px solid #edf1f6;' %}
+{% set TINTS = [('#ece9fd', '#5b46c9'), ('#e3f1fb', '#1f6aa5'), ('#e6f5ec', '#23744a'), ('#fdf0e1', '#9a560f'),
+                ('#fbe9f1', '#a33a6b'), ('#e9eef5', '#44546b')] %}
+{% macro card(title='', right='', pad=true) %}<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top:14px;{{ CARD }}">
+  {% if title %}<tr><td style="padding:16px 18px {{ '4px' if pad else '10px' }};"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr>
+    <td style="font-size:16px;font-weight:700;color:#1c2430;">{{ title }}</td>
+    <td align="right" style="font-size:14px;color:#6b7686;white-space:nowrap;">{{ right }}</td>
+  </tr></table></td></tr>{% endif %}
+  <tr><td style="padding:{{ '8px 18px 16px' if pad else '0' }};">{{ caller() }}</td></tr>
+</table>{% endmacro %}
+{% macro rows() %}<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">{{ caller() }}</table>{% endmacro %}
+{% macro badge(name, symbol=none, tint=none) %}{% set t = tint or TINTS['abcdefghijklmnopqrstuvwxyz'.find((name or '?')[:1]|lower) % 6] %}<div style="width:36px;height:36px;line-height:36px;border-radius:18px;background:{{ t[0] }};color:{{ t[1] }};font-size:16px;font-weight:700;text-align:center;">{{ symbol|safe if symbol else (name or '?')[:1]|upper }}</div>{% endmacro %}
+{% macro row(left, right='', sub='', first=false, negative=false, icon=none, label='', top=false) %}<tr>
+  {% if icon %}<td width="54" style="padding:12px 0 12px 18px;vertical-align:{{ 'top' if top else 'middle' }};{{ '' if first else LINE }}">{{ icon }}</td>{% endif %}
+  <td style="padding:12px {{ '10px' if icon else '18px' }};vertical-align:{{ 'top' if top else 'middle' }};font-size:15px;color:#1c2430;{{ '' if first else LINE }}">
+    {% if label %}<div style="font-size:12px;font-weight:600;color:{{ label[1] }};">{{ label[0] }}</div>{% endif %}
+    <div style="font-weight:600;">{{ left }}</div>{% if sub %}<div style="color:#6b7686;font-size:13px;font-weight:400;line-height:1.45;margin-top:2px;">{{ sub }}</div>{% endif %}</td>
+  <td align="right" style="padding:12px 18px 12px 0;vertical-align:{{ 'top' if top else 'middle' }};font-size:15px;font-weight:700;white-space:nowrap;color:{{ '#9a560f' if negative else '#1c2430' }};{{ '' if first else LINE }}">{{ right }}</td>
+</tr>{% endmacro %}
+{% macro total(label, value) %}<tr><td colspan="3" style="padding:0;"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr>
+  <td style="padding:12px 18px;background:#f6f8fb;{{ LINE }}border-radius:0 0 0 16px;font-size:13px;color:#4a5a70;">{{ label }}</td>
+  <td align="right" style="padding:12px 18px;background:#f6f8fb;{{ LINE }}border-radius:0 0 16px 0;font-size:15px;font-weight:700;color:#1c2430;white-space:nowrap;">{{ value }}</td>
+</tr></table></td></tr>{% endmacro %}
+{% macro bar(pct, color) %}<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top:6px;"><tr>
+  {% if pct > 0 %}<td width="{{ [pct, 100]|min }}%" style="background:{{ color }};height:6px;border-radius:3px;font-size:0;line-height:0;">&nbsp;</td>{% endif %}
+  {% if pct < 100 %}<td style="background:#edf0f4;height:6px;border-radius:3px;font-size:0;line-height:0;">&nbsp;</td>{% endif %}
+</tr></table>{% endmacro %}
+{% macro button(href, text) %}<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:20px auto 0;"><tr>
+  <td style="background:#2c66c4;border-radius:22px;box-shadow:0 2px 6px rgba(44,102,196,.35);"><a href="{{ href }}" style="display:inline-block;padding:12px 26px;color:#ffffff;font-weight:600;font-size:15px;text-decoration:none;">{{ text }}</a></td>
+</tr></table>{% endmacro %}
