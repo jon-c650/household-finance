@@ -1035,3 +1035,9 @@ CREATE TABLE IF NOT EXISTS month_plan (
     updated TEXT NOT NULL,
     updated_by TEXT NOT NULL
 );
+-- How many days ahead each person's reminder email mentions a bill. Without a row it's 3 days.
+CREATE TABLE IF NOT EXISTS reminder_lead (
+    user_id TEXT PRIMARY KEY REFERENCES app_user(id) ON DELETE CASCADE,
+    days INTEGER NOT NULL CHECK (days BETWEEN 1 AND 14),
+    updated TEXT NOT NULL
+);

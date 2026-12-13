@@ -7705,25 +7705,45 @@ def create_app(config=None):
         db().commit()
         return refused
 
-    def reminder_lines():
-        """What needs attention now, as dicts (key, kind, title, detail, text). The key makes each reminder go out once."""
+    REMIND_CHOICES = (1, 3, 5, 7, 14)
+
+    def reminder_days(user_id):
+        """How many days ahead this person's reminder email mentions bills (3 unless they chose otherwise)."""
+        row = sql("SELECT days FROM reminder_lead WHERE user_id=?", (user_id,)).fetchone()
+        return row["days"] if row else 3
+
+    def reminder_lines(days=3):
+        """What needs attention now, as dicts (key, kind, title, detail, text, amount, badge, when). Bills and regular
+        charges due in the next ``days`` days come first. The key makes each reminder go out once."""
         items = inbox_items(full=False)
         today = date.today()
         lines = []
 
-        def add(key, kind, title, detail, text=None, amount=None, badge=None):
+        def add(key, kind, title, detail, text=None, amount=None, badge=None, when=None):
             lines.append(dict(key=key, kind=kind, title=title, detail=detail, text=text or f"{title}: {detail}",
-                              amount=amount, badge=badge))
+                              amount=amount, badge=badge, when=when))
 
         nice = lambda iso: date.fromisoformat(iso).strftime("%a, %b %-d")
-        for bill in items["bills"]:
-            if bill["due"] <= (today + timedelta(days=3)).isoformat():
-                when = "overdue since" if bill["due"] < today.isoformat() else "due"
-                days = (date.fromisoformat(bill["due"]) - today).days
-                add(f"bill:{bill['id']}:{bill['due']}", "overdue" if when.startswith("overdue") else "bill", bill["name"],
-                    f"{when[:1].upper()}{when[1:]} {nice(bill['due'])} · {bill['account_name']}",
-                    f"{bill['name']}: {money(bill['amount'])} {when} {bill['due']} ({bill['account_name']})",
-                    amount=bill["amount"], badge="Overdue" if days < 0 else "Today" if days == 0 else "Tomorrow" if days == 1 else nice(bill["due"]))
+        long_day = lambda iso: date.fromisoformat(iso).strftime("%A, %B %-d")
+        badge_for = lambda iso: ("Overdue" if iso < today.isoformat() else "Today" if iso == today.isoformat()
+                                 else "Tomorrow" if iso == (today + timedelta(days=1)).isoformat() else None)
+        horizon = (today + timedelta(days=days)).isoformat()
+        for bill in sql("""SELECT bill.*, account.name AS account_name FROM bill JOIN account ON bill.account=account.id
+                           WHERE active=1 AND due<=? ORDER BY due""", (horizon,)):
+            when = "overdue since" if bill["due"] < today.isoformat() else "due"
+            add(f"bill:{bill['id']}:{bill['due']}", "overdue" if when.startswith("overdue") else "bill", bill["name"],
+                f"{when[:1].upper()}{when[1:]} {nice(bill['due'])} · {bill['account_name']}",
+                f"{bill['name']}: {money(bill['amount'])} {when} {bill['due']} ({bill['account_name']})",
+                amount=bill["amount"], badge=badge_for(bill["due"]), when=long_day(bill["due"]))
+        # Regular charges the app noticed but nobody added as a bill yet, so they still get a heads-up.
+        for charge in recurring_charges():
+            if charge["active"] and charge["state"] is None and today.isoformat() <= charge["next_date"] <= horizon:
+                add(f"expected:{charge['key']}:{charge['next_date']}", "expected", charge["name"],
+                    f"Usually charged around {nice(charge['next_date'])} · {charge['account_name']}",
+                    f"{charge['name']}: about {money(charge['last'])} usually charged around {charge['next_date']} "
+                    f"({charge['account_name']})",
+                    amount=charge["last"], badge=badge_for(charge["next_date"]), when="Around " + long_day(charge["next_date"]))
+        lines.sort(key=lambda line: line["key"].split(":")[-1] if line["kind"] in ("bill", "overdue", "expected") else "")
         for conn in items["connections"]:
             status = conn["last_status"] or ""
             problem = (status if not status[:1].isdigit() else
@@ -7929,7 +7949,8 @@ def create_app(config=None):
             word = {"charge": "Large charge", "deposit": "Money in", "fee": "Fee or interest"}[row["alert"]]
             lines.append(dict(key=f"alert:{row['id']}", kind=row["alert"], title=title, detail=f"{when} · {row['account_name']}",
                               text=f"{word}: {amount} {dict(deposit='from', charge='at').get(row['alert'], '·')} {row['name']} "
-                                   f"({row['account_name']}, {row['posted']})", amount=None, badge=None))
+                                   f"({row['account_name']}, {row['posted']})", amount=None, badge=None, when=None,
+                              name=row["name"], sum=abs(row["amount"])))
         return lines
 
     def recipients(kind):
@@ -7941,18 +7962,21 @@ def create_app(config=None):
         """Email new reminders to everyone who wants them, and the weekly status when ``weekly``.
         Returns a list of (address, what) that were sent."""
         sent = []
-        lines = reminder_lines()
+        by_days = {}
         footer = mail_footer_text()
         for person in recipients("reminders"):
+            days = reminder_days(person["user_id"])
+            if days not in by_days:
+                by_days[days] = reminder_lines(days)
             done = {row["item"] for row in sql("SELECT item FROM mail_log WHERE user_id=?", (person["user_id"],))}
-            new = [item for item in lines + alert_lines(person) if item["key"] not in done]
+            new = [item for item in by_days[days] + alert_lines(person) if item["key"] not in done]
             if not new:
                 continue
             heading = f"{len(new)} thing{'s' if len(new) != 1 else ''} to look at"
             send_mail(person["email"], f"Household Finance: {heading}",
                       "\n".join("• " + item["text"] for item in new) + footer,
                       html=render_template("email/reminders.html", items=new, heading=heading, name=person["name"],
-                                           link=app_link, today=date.today()))
+                                           link=app_link, today=date.today(), days=days))
             now = datetime.now(timezone.utc).isoformat()
             for key in [item["key"] for item in new]:
                 sql("INSERT INTO mail_log VALUES (?, ?, ?) ON CONFLICT (user_id, item) DO NOTHING",
@@ -8092,6 +8116,11 @@ def create_app(config=None):
                     sql("""INSERT INTO mail_preference VALUES (?, ?, ?, ?) ON CONFLICT (user_id) DO UPDATE SET
                            email=excluded.email, reminders=excluded.reminders, weekly=excluded.weekly""",
                         (g.user["id"], address, reminders, weekly))
+                    lead = request.form.get("remind_days", "")
+                    if lead.isdigit() and int(lead) in REMIND_CHOICES:
+                        sql("""INSERT INTO reminder_lead VALUES (?, ?, ?) ON CONFLICT (user_id) DO UPDATE SET
+                               days=excluded.days, updated=excluded.updated""",
+                            (g.user["id"], int(lead), datetime.now(timezone.utc).isoformat()))
                     audit("User saved email choices", g.user["username"])
                     db().commit()
                     flash("Email choices saved.", "success")
@@ -8196,6 +8225,7 @@ def create_app(config=None):
                     passkey_host=app.config["PASSKEY_HOST"],
                     needs_code=time.time() - session.get("verified_at", 0) >= PASSKEY_FRESH, mail_pref=sql(
             "SELECT * FROM mail_preference WHERE user_id=?", (g.user["id"],)).fetchone(), mail_ready=bool(mail_config()),
+                    remind_days=reminder_days(g.user["id"]), remind_choices=REMIND_CHOICES,
                     alerts=alerts, alert_preview=alert_matches(alerts, g.user["slot"], (date.today() - timedelta(days=30)).isoformat())[:8])
 
     home = papers.register(app, SimpleNamespace(

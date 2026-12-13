@@ -58,7 +58,10 @@
     {% if not mail_ready %}<p class="muted">Email isn't set up for this app yet.{% if g.user.role == 'admin' %} Set it up under <a href="{{ url_for('admin_email') }}">Admin → Email</a>.{% else %} Ask an admin to set it up.{% endif %} You can save your address now.</p>{% endif %}
     <form class="stack form-top" method="post">{{ csrf() }}<input type="hidden" name="action" value="email">
       <label>Your email address<input type="email" name="email" maxlength="254" autocomplete="email" value="{{ mail_pref.email if mail_pref else '' }}"><small>Leave it empty to receive nothing.</small></label>
-      <label class="check"><input type="checkbox" name="reminders" value="1" {% if not mail_pref or mail_pref.reminders %}checked{% endif %}> Reminders: bills due in the next 3 days, budgets that went over, balances heading low, bank sync problems, cards near their limit, FSA claims near the deadline, and the alerts you choose below. Each reminder is sent once.</label>
+      <label class="check"><input type="checkbox" name="reminders" value="1" {% if not mail_pref or mail_pref.reminders %}checked{% endif %}> Reminders: bills and regular charges coming up, budgets that went over, balances heading low, bank sync problems, cards near their limit, FSA claims near the deadline, and the alerts you choose below. Each reminder is sent once.</label>
+      <label class="remind-days">Remind me about bills
+        <select name="remind_days">{% for d in remind_choices %}<option value="{{ d }}" {% if d == remind_days %}selected{% endif %}>{{ '1 day' if d == 1 else d ~ ' days' }} ahead{% if d == 3 %} (usual){% endif %}</option>{% endfor %}</select>
+        <small>A bill due further out than this waits for a later email.</small></label>
       <label class="check"><input type="checkbox" name="weekly" value="1" {% if not mail_pref or mail_pref.weekly %}checked{% endif %}> Weekly status on Monday mornings: balances, credit cards, the month so far, budgets and bills ahead.</label>
       <button class="primary">Save email choices</button>
     </form>

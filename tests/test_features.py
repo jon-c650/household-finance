@@ -1823,7 +1823,7 @@ class EmailTest(AdminBase):
 
         # An over-budget category becomes a reminder, sent once.
         self.post(self.alex, "/accounts", name="Checking", institution="Wells Fargo", kind="Checking", owner="0",
-                  opening="1000.00", opened=D(40))
+                  opening="1000.00", opened=D(120))
         account = re.search(r'/accounts/([a-f0-9-]+)"', self.get(self.alex, "/accounts").data.decode()).group(1)
         self.post(self.alex, "/budgets", category="Groceries", amount="10.00")
         self.post(self.alex, f"/accounts/{account}/entry", posted=TODAY.isoformat(), memo="SAFEWAY", amount="-50.00",
@@ -1834,7 +1834,7 @@ class EmailTest(AdminBase):
             html = send.call_args.kwargs["html"]
             self.assertIn("Budget check-in", html)
             self.assertIn("$50.00 spent of a $10.00 budget, $40.00 over", html)
-            self.assertIn("Open the Inbox", html)
+            self.assertIn("Open Household Finance", html)
             self.assertEqual(self.cli_output("notify", "--no-weekly"), "Nothing new to send.")
             self.assertEqual(send.call_count, 1)
 
@@ -1843,9 +1843,34 @@ class EmailTest(AdminBase):
                       due=(TODAY + timedelta(days=1)).isoformat(), cadence="Monthly")
             self.assertEqual(self.cli_output("notify", "--no-weekly"), "alex@example.com: 1 reminder(s)")
             html = send.call_args.kwargs["html"]
-            for text in ("Bill due", "Electric", "$142.35", "Tomorrow", "Open the Inbox"):
+            for text in ("Heads up, Alex", "1 payment coming up in the next 3 days", "Electric", "$142.35", "Tomorrow"):
                 self.assertIn(text, html)
             self.assertIn("Electric: $142.35 due", send.call_args[0][4])
+
+            # A bill further out waits until it's within the days you chose.
+            self.post(self.alex, "/bills", account=account, name="Water", amount="61.00",
+                      due=(TODAY + timedelta(days=6)).isoformat(), cadence="Monthly")
+            self.assertEqual(self.cli_output("notify", "--no-weekly"), "Nothing new to send.")
+            self.post(self.alex, "/account/settings", action="email", email="alex@example.com", reminders="1", weekly="1",
+                      remind_days="99")
+            self.assertEqual(self.app_rows("SELECT * FROM reminder_lead"), [])  # not one of the choices
+            self.post(self.alex, "/account/settings", action="email", email="alex@example.com", reminders="1", weekly="1",
+                      remind_days="7")
+            self.assertIn('<option value="7" selected>', self.get(self.alex, "/account/settings").data.decode())
+            self.assertEqual(self.cli_output("notify", "--no-weekly"), "alex@example.com: 1 reminder(s)")
+            html = send.call_args.kwargs["html"]
+            for text in ("Water", "$61.00", "coming up in the next 7 days"):
+                self.assertIn(text, html)
+
+            # A regular charge that isn't a bill yet still gets a heads-up, marked as approximate.
+            for back in (88, 58, 27):
+                self.post(self.alex, f"/accounts/{account}/entry", posted=(TODAY - timedelta(days=back)).isoformat(),
+                          memo="SPOTIFY USA", amount="-11.99", category="Subscriptions")
+            self.assertEqual(self.cli_output("notify", "--no-weekly"), "alex@example.com: 1 reminder(s)")
+            html = send.call_args.kwargs["html"]
+            for text in ("Spotify Usa", "about", "$11.99", "isn’t on your Bills page yet"):
+                self.assertIn(text, html)
+            self.assertIn("Spotify Usa: about $11.99 usually charged around", send.call_args[0][4])
             send.reset_mock()
 
             # The weekly status goes to everyone who wants it, once a week.
@@ -1857,12 +1882,12 @@ class EmailTest(AdminBase):
             body = send.call_args[0][4]
             html = send.call_args.kwargs["html"]
             self.assertTrue(html.startswith("<!doctype html>"))
-            self.assertIn("$950.00", html)
+            self.assertIn("$914.03", html)
             self.assertIn("OVER</span>", html)
             self.assertIn("Mom &amp; Dad &lt;joint&gt;", html)  # names are shown, never treated as markup
             self.assertNotIn("<joint>", html)
-            self.assertIn("Net worth: $950.00", body)
-            self.assertIn("Checking: $950.00", body)
+            self.assertIn("Net worth: $914.03", body)
+            self.assertIn("Checking: $914.03", body)
             self.assertIn("Groceries: $50.00 of $10.00 (over)", body)
             self.assertEqual(self.cli_output("notify", "--weekly"), "Nothing new to send.")
 
@@ -3071,8 +3096,10 @@ class BalanceForecastTest(AdminBase):
         self.post(self.alex, "/admin/email", host="smtp.example.com", port="587", security="starttls",
                   sender="finance@example.com", username="finance@example.com", password="app-pass-123456")
         with mock.patch.object(mailer, "send") as send:
-            self.assertEqual(self.cli_output("notify", "--no-weekly"), "alex@example.com: 1 reminder(s)")
+            # The rent isn't a bill yet, so it comes as a regular charge expected in 3 days, with the heads-up.
+            self.assertEqual(self.cli_output("notify", "--no-weekly"), "alex@example.com: 2 reminder(s)")
             self.assertIn("Balance heads-up", send.call_args.kwargs["html"])
+            self.assertIn("Parkside Apts", send.call_args.kwargs["html"])
             self.assertIn("Checking: heading to $700.00", send.call_args[0][4])
             self.assertEqual(self.cli_output("notify", "--no-weekly"), "Nothing new to send.")
 
@@ -3601,7 +3628,7 @@ class AlertTest(AdminBase):
             self.assertIn("Money in: $2,500.00 from Acme Payroll", body)
             self.assertIn("Fee or interest: $12.00 · MONTHLY SERVICE FEE", body)
             self.assertNotIn("Apple Store", body)
-            for text in ("Large charge", "Money in", "Fee or interest", "$600.00 at Best Buy"):
+            for text in ("Large charge", "Money in", "Fee or interest", "Best Buy", "$600.00", "Monthly Service Fee"):
                 self.assertIn(text, html)
             self.assertNotIn("bills to pay", html)
             self.assertEqual(self.cli_output("notify", "--no-weekly"), "Nothing new to send.")
