@@ -21,7 +21,7 @@ from household import simplefin
 from household import mailer
 from household import websearch
 from household.statements import read_statement
-from household.finance import (recurring_flows, project_balance, step_flow, retirement_projection, merchant_key, add_months, pay_ahead_date, goal_speedup, allocate, budget_status, detect_recurring, flow_ratio, goal_progress,
+from household.finance import (recurring_flows, bill_covers, project_balance, step_flow, retirement_projection, merchant_key, add_months, pay_ahead_date, goal_speedup, allocate, budget_status, detect_recurring, flow_ratio, goal_progress,
                                guess_category, parse_ofx, savings_plan,
                                parse_receipt_text, preset_range, forecast, forecast_settled, home_office,
                                tax_deductible, cancel_check, sub_upcoming, trim_progress)
@@ -965,6 +965,24 @@ class RecurringTest(unittest.TestCase):
         self.assertIsNone(found["Pg&E"]["increase"])  # utilities vary; no price-increase alert
         self.assertFalse(found["Old Gym"]["active"])
 
+    def test_a_skipped_month_still_counts(self):
+        days = [-158, -127, -61, -37, -5]  # one month paid early with two months' worth, as phone plans do
+        rows = [dict(posted=(TODAY + timedelta(days=d)).isoformat(), memo="RECURRING PAYMENT XFINITY",
+                     amount=-3000 if d == -61 else -1500, category="Utilities", account="a") for d in days]
+        found = {r["name"]: r for r in detect_recurring(rows, TODAY)}
+        self.assertEqual(found["Xfinity"]["cadence"], "Monthly")
+        self.assertEqual(found["Xfinity"]["typical"], 1500)
+
+    def test_bill_covers_needs_the_name_too(self):
+        bill = dict(account="a", name="Irs Tax", amount=15200)
+        self.assertFalse(bill_covers(bill, "a", "Comcast-Xfinity Cable", 15000))
+        self.assertTrue(bill_covers(bill, "a", "Irs Tax Payment", 15000))
+        self.assertFalse(bill_covers(bill, "b", "Irs Tax", 15200))  # another account
+        self.assertFalse(bill_covers(dict(bill, name="Xfinity Cable"), "a", "Xfinity Mobile", 1500))  # same company, other amount
+        self.assertTrue(bill_covers(dict(account="a", name="Rent", amount=150000, payees={"Parkside Apts"}),
+                                    "a", "Parkside Apts", 150000))
+        self.assertFalse(bill_covers(dict(bill, name="T-Mobile"), "a", "Xfinity Mobile", 15200))  # "mobile" alone isn't a name
+
     def test_budget_status(self):
         first, last = date(2026, 3, 1), date(2026, 3, 31)
         self.assertEqual(budget_status(20000, 50000, date(2026, 3, 10), first, last)["status"], "ok")
@@ -1218,6 +1236,17 @@ class PlanningTest(PlanningBase):
         self.assertIn(b"Tracked as bill", self.get(self.alex, "/recurring").data)
         self.assertNotIn(b"Recurring charges found", self.get(self.alex, "/inbox").data)
 
+    def test_bill_with_a_similar_amount_does_not_hide_a_charge(self):
+        self.importing([(D(30 * n + 2), "COMCAST CABLE SVCS", "-150.00") for n in range(3, -1, -1)]
+                       + [(D(40), "IRS USATAXPYMT", "-152.00")])
+        self.post(self.alex, "/bills", account=self.card.split("/")[-1], name="IRS tax", due=D(-5),
+                  cadence="Monthly", amount="152")
+        self.assertIn(b"Recurring charges found", self.get(self.alex, "/inbox").data)
+        self.assertNotIn(b"Tracked as bill", self.get(self.alex, "/recurring").data)
+        self.post(self.alex, "/bills", account=self.card.split("/")[-1], name="Cable", due=D(-5),
+                  cadence="Monthly", amount="150")
+        self.assertIn(b"Tracked as bill", self.get(self.alex, "/recurring").data)
+
     def test_bill_marked_paid_when_payment_arrives(self):
         self.post(self.alex, "/bills", account=self.card.split("/")[-1], name="Gym", due=D(2),
                   cadence="Monthly", amount="45")
@@ -1226,6 +1255,15 @@ class PlanningTest(PlanningBase):
         self.assertNotIn(f"Due {D(2)}".encode(), self.get(self.alex, "/bills").data)
         self.assertNotIn(b"Bills due this week", self.get(self.alex, "/inbox").data)
         self.assertIn(b"Bill paid", self.get(self.alex, "/activity").data)
+
+    def test_other_payee_of_the_same_amount_is_not_the_bill(self):
+        self.importing([(D(35), "HULU 8001", "-12.00")])
+        self.post(self.alex, "/bills", account=self.card.split("/")[-1], name="Hulu", due=D(2),
+                  cadence="Monthly", amount="12.00")
+        self.importing([(D(1), "PAYPAL *MICROSOFT", "-12.00")])
+        self.assertIn(f"Due {D(2)}".encode(), self.get(self.alex, "/bills").data)
+        self.importing([(D(0), "HULU 8001", "-12.00")])
+        self.assertNotIn(f"Due {D(2)}".encode(), self.get(self.alex, "/bills").data)
 
 class SubscriptionTest(PlanningBase):
     def test_cancel_check(self):

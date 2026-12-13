@@ -480,6 +480,27 @@ CADENCES = (("Weekly", 7, 5, 9, None), ("Every 2 weeks", 14, 12, 17, None),
 VARIABLE_OK = {"Utilities", "Housing", "Insurance"}
 
 
+_BILL_NOISE = {"com", "net", "org", "bill", "bills", "autopay", "auto", "pay", "membership", "subscription",
+               "services", "service", "mobile", "insurance", "and", "for", "monthly", "transfer"}
+
+
+def name_words(name):
+    """The words in a bill or merchant name that tell one payee from another."""
+    return {w for w in re.split(r"[^a-z0-9]+", (name or "").casefold())
+            if len(w) >= 3 and w not in _NOISE_WORDS and w not in _BILL_NOISE}
+
+
+def bill_covers(bill, account, name, amount, slack=0.1):
+    """Is this hand-made bill (account, name, amount) the same thing as a repeating charge?
+    The account and name must match as well as the amount, so two payees that happen to cost
+    about the same aren't mistaken for each other. ``bill["payees"]``, when given, holds the merchant
+    names of payments already matched to the bill, so a bill named "Rent" still covers "Parkside Apts".
+    A bill whose payee isn't known yet (``strict`` False) goes by account and amount alone."""
+    words = name_words(bill["name"]).union(*(name_words(p) for p in bill.get("payees", ())))
+    return (bill["account"] == account and abs(bill["amount"] - amount) <= bill["amount"] * slack
+            and (not bill.get("strict", True) or bool(words & name_words(name))))
+
+
 def _median(values):
     ordered = sorted(values)
     middle = len(ordered) // 2
@@ -520,7 +541,9 @@ def detect_recurring(entries, today=None):
         cadence = next((c for c in CADENCES if c[2] <= typical_gap <= c[3]), None)
         if not cadence or (len(rows) < 3 and cadence[0] != "Yearly"):
             continue
-        regular = sum(cadence[2] <= gap <= cadence[3] for gap in gaps) / len(gaps)
+        # A skipped month (one payment covering two) still counts as on schedule.
+        multiples = (1, 2, 3) if cadence[1] <= 31 else (1,)
+        regular = sum(any(cadence[2] * k <= gap <= cadence[3] * k for k in multiples) for gap in gaps) / len(gaps)
         if regular < 0.7:
             continue
         amounts = [-r["amount"] for r in rows]

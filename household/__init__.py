@@ -41,7 +41,7 @@ from . import mailer
 from . import websearch
 from . import papers
 from . import payoff
-from .finance import (recurring_flows, project_balance, step_flow, retirement_projection, columns as column_layout, ASSET_KINDS, CATEGORIES, DEBTS, ESSENTIAL, INSTITUTIONS, KIND_GROUPS, KINDS, MAX_FILE, MONTHS_PER,
+from .finance import (recurring_flows, bill_covers, name_words, project_balance, step_flow, retirement_projection, columns as column_layout, ASSET_KINDS, CATEGORIES, DEBTS, ESSENTIAL, INSTITUTIONS, KIND_GROUPS, KINDS, MAX_FILE, MONTHS_PER,
                       NON_SPENDING, SAVINGS_KINDS, add_months, allocate, goal_progress, goal_speedup, months_between, savings_plan,
                       budget_status, category_slot, cents, columns, day, detect_recurring, donut, flow_ratio, guess_category,
                       merchant_aliases, merchant_key, paired_columns, rule_pattern, import_rows, keyed_rows, label, next_due, parse_ofx,
@@ -2279,19 +2279,24 @@ def create_app(config=None):
         posted a week either side of the due date) appears in its account."""
         settled = 0
         today = date.today()
-        for bill in list(sql("""SELECT bill.*, bill_anchor.day FROM bill JOIN bill_anchor ON bill.id=bill_anchor.bill
-                                WHERE active=1 AND due<=?""", ((today + timedelta(days=7)).isoformat(),))):
+        due_soon = with_payees([dict(b) for b in sql("""SELECT bill.*, bill_anchor.day FROM bill JOIN bill_anchor ON bill.id=bill_anchor.bill
+                                                        WHERE active=1 AND due<=?""", ((today + timedelta(days=7)).isoformat(),))])
+        for bill in due_soon:
             due = bill["due"]
             for _ in range(24):
                 start = (date.fromisoformat(due) - timedelta(days=7)).isoformat()
                 end = min(date.fromisoformat(due) + timedelta(days=7), today).isoformat()
-                payment = sql("""SELECT entry.id, entry.posted FROM entry
+                found = list(sql("""SELECT entry.id, entry.posted, entry.memo, entry.amount FROM entry
                                  LEFT JOIN excluded_entry ON entry.id=excluded_entry.entry
                                  LEFT JOIN bill_payment ON entry.id=bill_payment.entry
                                  WHERE entry.account=? AND excluded_entry.entry IS NULL AND bill_payment.entry IS NULL
                                  AND entry.amount BETWEEN ? AND ? AND entry.posted BETWEEN ? AND ?
-                                 ORDER BY entry.posted LIMIT 1""",
-                              (bill["account"], -int(bill["amount"] * 1.1), -int(bill["amount"] * 0.9), start, end)).fetchone()
+                                 ORDER BY entry.posted, entry.id""",
+                              (bill["account"], -int(bill["amount"] * 1.1), -int(bill["amount"] * 0.9), start, end)))
+                # Only a payment to this bill's payee counts, so another charge of about the same amount
+                # (a phone bill next to a streaming one) doesn't mark it paid.
+                payment = next((p for p in found if bill_covers(bill, bill["account"], merchant_key(p["memo"]), -p["amount"])),
+                               None if bill["strict"] else (found[0] if found else None))
                 if not payment:
                     break
                 sql("INSERT INTO bill_payment VALUES (?, ?, ?)", (payment["id"], bill["id"], due))
@@ -4092,6 +4097,29 @@ def create_app(config=None):
         return redirect(url_for("budgets"))
 
     # ------------------------------------------------------------------ recurring charges
+    def with_payees(bills):
+        """Add what identifies each bill's payee. A bill named after its merchant ("Hulu") is known by its
+        name alone, and ``strict`` says a payment from another merchant can't be it. A bill with a name of its
+        own ("Rent") is known by the merchants of payments already matched to it (``payees``); before the
+        first payment any merchant of the right amount will do."""
+        if not bills:
+            return bills
+        since = (date.today() - timedelta(days=400)).isoformat()
+        merchants, paid = {}, {}
+        for account in {b["account"] for b in bills}:
+            merchants[account] = {merchant_key(r["memo"]) for r in sql(
+                "SELECT DISTINCT memo FROM entry WHERE account=? AND amount<0 AND posted>=?", (account, since))}
+        marks = ",".join("?" * len(bills))
+        for row in sql(f"""SELECT bill_payment.bill, entry.memo FROM bill_payment JOIN entry ON entry.id=bill_payment.entry
+                          WHERE bill_payment.bill IN ({marks})""", [b["id"] for b in bills]):
+            paid.setdefault(row["bill"], set()).add(merchant_key(row["memo"]))
+        for bill in bills:
+            own = name_words(bill["name"])
+            named = any(own & name_words(m) for m in merchants[bill["account"]])
+            bill["payees"] = set() if named else paid.get(bill["id"], set())
+            bill["strict"] = named or bool(bill["payees"])
+        return bills
+
     def recurring_charges():
         since = (date.today() - timedelta(days=400)).isoformat()
         entries = [dict(row) for row in sql(
@@ -4100,15 +4128,13 @@ def create_app(config=None):
                WHERE excluded_entry.entry IS NULL AND entry.posted>=?""", (since,))]
         states = {row["key"]: dict(row) for row in sql("SELECT * FROM recurring_state")}
         names = {row["id"]: row["name"] for row in sql("SELECT id,name FROM account")}
-        bills_now = list(sql("SELECT account, amount, name FROM bill WHERE active=1"))
+        bills_now = with_payees([dict(b) for b in sql("SELECT id, account, amount, name FROM bill WHERE active=1")])
         found = detect_recurring(entries)
         for item in found:
             item["state"] = states.get(item["key"], {}).get("state")
             item["account_name"] = names.get(item["account"], "")
             # A bill you already set up by hand counts as tracking this charge.
-            if item["state"] is None and any(
-                    b["account"] == item["account"] and abs(b["amount"] - item["last"]) <= b["amount"] * 0.1
-                    for b in bills_now):
+            if item["state"] is None and any(bill_covers(b, item["account"], item["name"], item["last"]) for b in bills_now):
                 item["state"] = "tracked"
         return found
 
@@ -4441,10 +4467,10 @@ def create_app(config=None):
                                            (account["id"], since, today.isoformat()))]
             if not any(e["posted"] >= recent for e in entries):
                 continue  # not in use lately
-            bills = [dict(b) for b in sql("SELECT * FROM bill WHERE account=? AND active=1", (account["id"],))]
+            bills = with_payees([dict(b) for b in sql("SELECT * FROM bill WHERE account=? AND active=1", (account["id"],))])
             flows = [f for f in recurring_flows(entries, today)
                      # A bill set up by hand covers the matching charge.
-                     if not (f["amount"] < 0 and any(abs(-f["amount"] - b["amount"]) <= b["amount"] * 0.15 for b in bills))]
+                     if not (f["amount"] < 0 and any(bill_covers(b, account["id"], f["name"], -f["amount"], 0.15) for b in bills))]
             end = today + timedelta(days=days)
             events = []
             for flow in flows:
