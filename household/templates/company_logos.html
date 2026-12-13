@@ -12,7 +12,7 @@
     {% if r.has_logo %}<img class="logo-pic" src="{{ url_for('logo_image', domain=r.domain) }}" alt="" width="36" height="36">{% else %}<span class="logo-pic logo-letter" aria-hidden="true">{{ r.name[:1]|upper }}</span>{% endif %}
     <div class="logo-main">
       <strong>{{ r.name }}</strong>
-      <small class="muted">{% if r.has_logo %}Logo from {{ r.domain }}{% elif r.domain and r.tried %}{{ r.domain }} didn't offer a logo{% elif r.domain %}From {{ r.domain }}, not fetched yet{% else %}Not recognized{% endif %}</small>
+      <small class="muted">{% if r.has_logo %}Logo from {{ r.domain }}{% if r.from_bank %} (the card or loan's bank){% endif %}{% elif r.domain and r.tried %}{{ r.domain }} didn't offer a logo{% elif r.domain %}From {{ r.domain }}, not fetched yet{% else %}Not recognized{% endif %}</small>
     </div>
     <details class="budget-edit"><summary>{{ 'Change' if r.domain else 'Add website' }}</summary>
       <form class="inline wrap" method="post">{{ csrf() }}<input type="hidden" name="name" value="{{ r.name }}">

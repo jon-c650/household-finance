@@ -29,6 +29,14 @@ DOMAIN = re.compile(r"^(?=.{4,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-
 # (words that identify the company in a bank's description, its website). Anything else can be
 # given a website on Settings → Company logos.
 KNOWN = (
+    # Store cards first, so "DISCOUNT TIRE / SYNCHRONY" shows the store rather than the bank behind the card.
+    (("carecredit",), "carecredit.com"), (("discount tire",), "discounttire.com"), (("cabela", "cabelas"), "cabelas.com"),
+    (("bass pro",), "basspro.com"), (("lowe", "lowes"), "lowes.com"), (("home depot",), "homedepot.com"),
+    (("kohl", "kohls"), "kohls.com"), (("macy", "macys"), "macys.com"), (("best buy",), "bestbuy.com"),
+    (("old navy",), "oldnavy.com"), (("gap",), "gap.com"), (("tjx", "tj maxx"), "tjmaxx.com"), (("ikea",), "ikea.com"),
+    (("rei",), "rei.com"), (("wayfair",), "wayfair.com"), (("nordstrom",), "nordstrom.com"),
+    (("sam s club", "sams club"), "samsclub.com"), (("belk",), "belk.com"), (("jcpenney", "jcp"), "jcpenney.com"),
+    (("care credit",), "carecredit.com"),
     (("xfinity", "comcast"), "xfinity.com"), (("spectrum", "charter"), "spectrum.com"), (("cox",), "cox.com"),
     (("verizon",), "verizon.com"), (("at&t", "att"), "att.com"), (("t-mobile", "tmobile"), "t-mobile.com"),
     (("netflix",), "netflix.com"), (("hulu",), "hulu.com"), (("disney",), "disneyplus.com"), (("spotify",), "spotify.com"),
@@ -62,13 +70,16 @@ def clean_domain(text):
     return host if DOMAIN.match(host) else None
 
 
-def known_domain(name):
-    """The website of a well-known company named in ``name`` (a bill or merchant name), or None."""
+def known_domains(name):
+    """Websites of the well-known companies named in ``name`` (a bill or merchant name), best match first."""
     words = " " + re.sub(r"[^a-z0-9&]+", " ", (name or "").casefold()) + " "
-    for keys, domain in KNOWN:
-        if any(f" {key} " in words for key in keys):
-            return domain
-    return None
+    return [domain for keys, domain in KNOWN if any(f" {key} " in words for key in keys)]
+
+
+def known_domain(name):
+    """The website of the well-known company named in ``name``, or None."""
+    found = known_domains(name)
+    return found[0] if found else None
 
 
 class _Icons(HTMLParser):

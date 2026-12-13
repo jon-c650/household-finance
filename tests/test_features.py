@@ -1770,6 +1770,7 @@ class LogoTest(unittest.TestCase):
         self.assertEqual(logos.known_domain("Paypal Microsoft"), "microsoft.com")
         self.assertEqual(logos.known_domain("T-Mobile Tmobile"), "t-mobile.com")
         self.assertIsNone(logos.known_domain("Spring Water District"))  # "ring" only as a word
+        self.assertEqual(logos.known_domains("DISCOUNT TIRE / SYNCHRONY CAR CARE"), ["discounttire.com", "synchrony.com"])
         self.assertEqual(logos.clean_domain(" https://www.Example.com/pay?x=1 "), "example.com")
         for bad in ("10.0.0.1", "localhost", "a b", "", "http://"):
             self.assertIsNone(logos.clean_domain(bad))
@@ -1837,6 +1838,29 @@ class EmailTest(AdminBase):
         # Clearing the website goes back to the letter.
         self.post(self.alex, "/settings/logos", name="Riverside Water", domain="")
         self.assertIn("Not recognized", self.get(self.alex, "/settings/logos").data.decode())
+
+        # A fee billed on a store card shows the card's bank, and so does the card itself.
+        self.post(self.alex, "/accounts", name="Store Card", institution="Synchrony", kind="Credit card", owner="0",
+                  opening="0", opened=D(40))
+        card = self.app_rows("SELECT id FROM account WHERE name='Store Card'")[0]["id"]
+        self.post(self.alex, "/bills", account=card, name="Paper statement fee", amount="1.99",
+                  due=(TODAY + timedelta(days=9)).isoformat(), cadence="Monthly")
+        self.logo_fetch.reset_mock()
+        self.post(self.alex, "/settings/logos", action="refresh")
+        self.assertIn("synchrony.com", [c.args[0] for c in self.logo_fetch.call_args_list])
+        page = self.get(self.alex, "/settings/logos").data.decode()
+        self.assertIn("Paper statement fee", page)
+        self.assertIn("Logo from synchrony.com (the card or loan", page)
+
+        # A store card whose own site gives no logo falls back to the bank behind it.
+        self.post(self.alex, "/accounts", name="Lowe's Advantage", institution="Synchrony", kind="Credit card", owner="0",
+                  opening="0", opened=D(40))
+        self.logo_fetch.side_effect = lambda domain: None if domain == "lowes.com" else LogoTest.picture()
+        self.post(self.alex, "/settings/logos", action="refresh")
+        self.assertIn("lowes.com", [c.args[0] for c in self.logo_fetch.call_args_list])
+        page = self.get(self.alex, "/settings/logos").data.decode()
+        row = page[page.index("Lowe&#39;s Advantage"):][:400]
+        self.assertIn("Logo from synchrony.com", row)
 
     def test_report_print_and_email(self):
         self.enroll(self.alex, "alex")

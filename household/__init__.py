@@ -906,7 +906,7 @@ def create_app(config=None):
             r["first"] = next((o["name"] for o in r["order"] if o["months"]), None)
             for o in r["order"]:
                 o["date"] = payoff.month_label(start, o["months"] - 1) if o["months"] else None
-        this_month = [dict(name=names[i], amount=a, minimum=next(d for d in debts if d["id"] == i)["minimum"])
+        this_month = [dict(name=names[i], account=i, amount=a, minimum=next(d for d in debts if d["id"] == i)["minimum"])
                       for i, a in (results[chosen]["schedule"][0].items() if results[chosen]["schedule"] else []) if a > 0]
         apart = payoff.first_difference(results)
         return dict(results=results, best=best, chosen=chosen, this_month=this_month, same=apart is None,
@@ -1790,7 +1790,7 @@ def create_app(config=None):
                        DO UPDATE SET domain=excluded.domain, updated=excluded.updated""",
                     (key, domain, datetime.now(timezone.utc).isoformat()))
                 db().commit()
-                refresh_logos([name], seconds=20)
+                refresh_logos([name], seconds=20)  # a typed website wins over the bank's
                 audit("Company logo website set", f"{name} · {domain}")
                 have = sql("SELECT image FROM company_logo WHERE domain=?", (domain,)).fetchone()
                 flash(f"{name} now uses the logo from {domain}." if have and have["image"] else
@@ -1798,11 +1798,12 @@ def create_app(config=None):
             db().commit()
             return redirect(url_for("company_logos"))
         rows = []
-        for name in logo_payees():
-            domain = logo_domain(name)
+        for name, bank in logo_payees():
+            domain = logo_domain(name, bank)
             row = sql("SELECT image FROM company_logo WHERE domain=?", (domain,)).fetchone() if domain else None
             custom = sql("SELECT domain FROM payee_site WHERE name=?", (name.casefold(),)).fetchone()
             rows.append(dict(name=name, domain=domain, custom=custom["domain"] if custom else "",
+                             from_bank=bool(domain and not custom and domain not in logos.known_domains(name)),
                              has_logo=bool(row and row["image"]), tried=row is not None))
         return show("company_logos.html", rows=rows)
 
@@ -7761,17 +7762,36 @@ def create_app(config=None):
 
     LOGO_RETRY_DAYS = 30
 
-    def logo_domain(name):
-        """The website a payee's logo comes from: one typed in on Settings → Company logos, else a well-known company's."""
+    def logo_sites(name, bank=None):
+        """Websites a payee's logo can come from, best first: one typed in on Settings → Company logos, else the
+        well-known companies in its name, then, for a card or loan (or a fee on one), its bank."""
         row = sql("SELECT domain FROM payee_site WHERE name=?", ((name or "").casefold().strip(),)).fetchone()
-        return row["domain"] if row else logos.known_domain(name)
+        if row:
+            return [row["domain"]]
+        return list(dict.fromkeys(logos.known_domains(name) + (logos.known_domains(bank) if bank else [])))
 
-    def refresh_logos(names, seconds=60):
-        """Fetch logos not fetched yet (or that failed over a month ago) for these payee names, for up to ``seconds``.
-        Returns how many new logos were found."""
+    def logo_domain(name, bank=None):
+        """The website the payee's logo comes from: the first that gave a logo, else the first not tried yet."""
+        sites = logo_sites(name, bank)
+        if len(sites) > 1:
+            stored = {r["domain"]: bool(r["image"]) for r in sql(
+                f"SELECT domain, image FROM company_logo WHERE domain IN ({','.join('?' * len(sites))})", sites)}
+            return next((d for d in sites if stored.get(d)), next((d for d in sites if d not in stored), sites[0]))
+        return sites[0] if sites else None
+
+    def debt_banks():
+        """{account id: bank name} for cards and loans, whose payments and fees can show the bank's logo."""
+        return {r["id"]: r["institution"] for r in sql("SELECT id, kind, institution FROM account") if r["kind"] in DEBTS}
+
+    def payee_pairs(payees):
+        return [p if isinstance(p, tuple) else (p, None) for p in payees]
+
+    def refresh_logos(payees, seconds=60):
+        """Fetch logos not fetched yet (or that failed over a month ago) for these payees (names, or (name, bank)
+        pairs), for up to ``seconds``. Returns how many new logos were found."""
         started, found = time.monotonic(), 0
         retry = (datetime.now(timezone.utc) - timedelta(days=LOGO_RETRY_DAYS)).isoformat()
-        for domain in sorted({d for d in (logo_domain(n) for n in names) if d}):
+        for domain in list(dict.fromkeys(d for n, b in payee_pairs(payees) for d in logo_sites(n, b))):
             if time.monotonic() - started > seconds:
                 break
             row = sql("SELECT image, fetched FROM company_logo WHERE domain=?", (domain,)).fetchone()
@@ -7785,11 +7805,12 @@ def create_app(config=None):
             found += bool(image)
         return found
 
-    def email_logos(names):
-        """{name: cid} for the payees that have a stored logo, and the (cid, png) pictures to attach."""
+    def email_logos(payees):
+        """{name: cid} for the payees (names, or (name, bank) pairs) that have a stored logo, and the (cid, png)
+        pictures to attach."""
         by_domain, cids, pictures = {}, {}, []
-        for name in names:
-            domain = logo_domain(name)
+        for name, bank in payee_pairs(payees):
+            domain = logo_domain(name, bank)
             if not domain:
                 continue
             if domain not in by_domain:
@@ -7803,10 +7824,14 @@ def create_app(config=None):
         return cids, pictures
 
     def logo_payees():
-        """Names that show in the emails with a logo: active bills and regular charges not yet added as bills."""
-        names = [b["name"] for b in sql("SELECT name FROM bill WHERE active=1 ORDER BY name")]
-        names += [r["name"] for r in recurring_charges() if r["active"] and r["state"] is None]
-        return list(dict.fromkeys(names))
+        """(name, bank) for what shows in the emails with a logo: active bills, regular charges not yet added as bills,
+        and cards and loans. ``bank`` is set for payments made from a card or loan account (such as its fees)."""
+        banks = debt_banks()
+        pairs = [(b["name"], banks.get(b["account"])) for b in sql("SELECT name, account FROM bill WHERE active=1 ORDER BY name")]
+        pairs += [(r["name"], banks.get(r["account"])) for r in recurring_charges() if r["active"] and r["state"] is None]
+        pairs += [(r["name"], r["institution"]) for r in sql("SELECT id, name, institution FROM account ORDER BY name")
+                  if r["id"] in banks]
+        return list(dict.fromkeys(pairs))
 
     REMIND_CHOICES = (1, 3, 5, 7, 14)
 
@@ -7831,6 +7856,7 @@ def create_app(config=None):
         badge_for = lambda iso: ("Overdue" if iso < today.isoformat() else "Today" if iso == today.isoformat()
                                  else "Tomorrow" if iso == (today + timedelta(days=1)).isoformat() else None)
         horizon = (today + timedelta(days=days)).isoformat()
+        banks = debt_banks()
         for bill in sql("""SELECT bill.*, account.name AS account_name FROM bill JOIN account ON bill.account=account.id
                            WHERE active=1 AND due<=? ORDER BY due""", (horizon,)):
             when = "overdue since" if bill["due"] < today.isoformat() else "due"
@@ -7838,6 +7864,7 @@ def create_app(config=None):
                 f"{when[:1].upper()}{when[1:]} {nice(bill['due'])} · {bill['account_name']}",
                 f"{bill['name']}: {money(bill['amount'])} {when} {bill['due']} ({bill['account_name']})",
                 amount=bill["amount"], badge=badge_for(bill["due"]), when=long_day(bill["due"]))
+            lines[-1]["bank"] = banks.get(bill["account"])
         # Regular charges the app noticed but nobody added as a bill yet, so they still get a heads-up.
         for charge in recurring_charges():
             if charge["active"] and charge["state"] is None and today.isoformat() <= charge["next_date"] <= horizon:
@@ -7846,6 +7873,7 @@ def create_app(config=None):
                     f"{charge['name']}: about {money(charge['last'])} usually charged around {charge['next_date']} "
                     f"({charge['account_name']})",
                     amount=charge["last"], badge=badge_for(charge["next_date"]), when="Around " + long_day(charge["next_date"]))
+                lines[-1]["bank"] = banks.get(charge["account"])
         lines.sort(key=lambda line: line["key"].split(":")[-1] if line["kind"] in ("bill", "overdue", "expected") else "")
         for conn in items["connections"]:
             status = conn["last_status"] or ""
@@ -8003,8 +8031,9 @@ def create_app(config=None):
     def status_email(title="Weekly status"):
         """(text, html, pictures) for the status email; pictures are the company logos the html shows."""
         data = status_data()
-        cids, pictures = email_logos([b["name"] for b in data["bills"]] +
-                                     [p["name"] for p in (data["debt"] or {}).get("payments", [])])
+        banks = debt_banks()
+        cids, pictures = email_logos([(b["name"], banks.get(b["account"])) for b in data["bills"]] +
+                                     [(p["name"], banks.get(p.get("account"))) for p in (data["debt"] or {}).get("payments", [])])
         return (status_text(data), render_template("email/status.html", d=data, title=title, link=app_link, logos=cids),
                 pictures)
 
@@ -8083,7 +8112,8 @@ def create_app(config=None):
             if not new:
                 continue
             heading = f"{len(new)} thing{'s' if len(new) != 1 else ''} to look at"
-            cids, pictures = email_logos([item["title"] for item in new if item["kind"] in ("bill", "overdue", "expected")])
+            cids, pictures = email_logos([(item["title"], item.get("bank")) for item in new
+                                          if item["kind"] in ("bill", "overdue", "expected")])
             send_mail(person["email"], f"Household Finance: {heading}",
                       "\n".join("• " + item["text"] for item in new) + footer,
                       html=render_template("email/reminders.html", items=new, heading=heading, name=person["name"],
