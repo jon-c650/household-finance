@@ -1041,3 +1041,17 @@ CREATE TABLE IF NOT EXISTS reminder_lead (
     days INTEGER NOT NULL CHECK (days BETWEEN 1 AND 14),
     updated TEXT NOT NULL
 );
+-- A company's website, typed in on Settings → Company logos, for a bill or merchant name (lowercased) the app
+-- doesn't recognize. Its logo comes from that site.
+CREATE TABLE IF NOT EXISTS payee_site (
+    name TEXT PRIMARY KEY,
+    domain TEXT NOT NULL,
+    updated TEXT NOT NULL
+);
+-- Logos fetched from each company's own website, as small PNGs for the emails. image is empty when the site
+-- offered nothing usable, and the app tries again after a month.
+CREATE TABLE IF NOT EXISTS company_logo (
+    domain TEXT PRIMARY KEY,
+    image BYTEA,
+    fetched TEXT NOT NULL
+);

@@ -31,7 +31,7 @@ from qrcode.image.svg import SvgPathImage
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from . import ai as ai_helpers
+from . import logos, ai as ai_helpers
 from . import backup as backups
 from . import business as business_pages
 from . import receipts as receipt_ocr
@@ -1760,6 +1760,60 @@ def create_app(config=None):
                               WHERE entry_tag.tag=? AND excluded_entry.entry IS NULL""", (tag["id"],)).fetchone()
             rows.append(dict(tag, count=stats["n"], spent=int(stats["spent"]), first=stats["first"], last=stats["last"]))
         return show("tags.html", tags=rows)
+
+    @app.route("/settings/logos", methods=["GET", "POST"])
+    def company_logos():
+        """Which company each bill's logo comes from, with a way to name the website of ones the app doesn't know."""
+        if request.method == "POST":
+            action = request.form.get("action")
+            if action == "refresh":
+                found = refresh_logos(logo_payees(), seconds=90)
+                audit("Company logos looked up", f"{found} found")
+                flash(f"Found {found} new logo{'s' if found != 1 else ''}." if found else
+                      "No new logos found. Sites that don't offer an icon keep their letter.", "success")
+                return redirect(url_for("company_logos"))
+            name = request.form.get("name", "").strip()
+            key = name.casefold()
+            if not name or len(name) > 120:
+                abort(400)
+            typed = request.form.get("domain", "").strip()
+            if not typed:
+                sql("DELETE FROM payee_site WHERE name=?", (key,))
+                audit("Company logo website cleared", name)
+                flash(f"{name} uses its usual logo again.", "success")
+            else:
+                domain = logos.clean_domain(typed)
+                if not domain:
+                    flash("That doesn't look like a website. Type just the address, like example.com.", "error")
+                    return redirect(url_for("company_logos"))
+                sql("""INSERT INTO payee_site VALUES (?, ?, ?) ON CONFLICT (name)
+                       DO UPDATE SET domain=excluded.domain, updated=excluded.updated""",
+                    (key, domain, datetime.now(timezone.utc).isoformat()))
+                db().commit()
+                refresh_logos([name], seconds=20)
+                audit("Company logo website set", f"{name} · {domain}")
+                have = sql("SELECT image FROM company_logo WHERE domain=?", (domain,)).fetchone()
+                flash(f"{name} now uses the logo from {domain}." if have and have["image"] else
+                      f"Saved. {domain} didn't offer a logo the app can use, so {name} keeps its letter.", "success")
+            db().commit()
+            return redirect(url_for("company_logos"))
+        rows = []
+        for name in logo_payees():
+            domain = logo_domain(name)
+            row = sql("SELECT image FROM company_logo WHERE domain=?", (domain,)).fetchone() if domain else None
+            custom = sql("SELECT domain FROM payee_site WHERE name=?", (name.casefold(),)).fetchone()
+            rows.append(dict(name=name, domain=domain, custom=custom["domain"] if custom else "",
+                             has_logo=bool(row and row["image"]), tried=row is not None))
+        return show("company_logos.html", rows=rows)
+
+    @app.get("/logos/<domain>.png")
+    def logo_image(domain):
+        row = sql("SELECT image FROM company_logo WHERE domain=?", (domain,)).fetchone()
+        if not row or not row["image"]:
+            abort(404)
+        response = send_file(io.BytesIO(bytes(row["image"])), mimetype="image/png")
+        response.headers["Cache-Control"] = "private, max-age=86400"
+        return response
 
     @app.post("/tags/<tag_id>")
     def tag_change(tag_id):
@@ -7705,6 +7759,55 @@ def create_app(config=None):
         db().commit()
         return refused
 
+    LOGO_RETRY_DAYS = 30
+
+    def logo_domain(name):
+        """The website a payee's logo comes from: one typed in on Settings → Company logos, else a well-known company's."""
+        row = sql("SELECT domain FROM payee_site WHERE name=?", ((name or "").casefold().strip(),)).fetchone()
+        return row["domain"] if row else logos.known_domain(name)
+
+    def refresh_logos(names, seconds=60):
+        """Fetch logos not fetched yet (or that failed over a month ago) for these payee names, for up to ``seconds``.
+        Returns how many new logos were found."""
+        started, found = time.monotonic(), 0
+        retry = (datetime.now(timezone.utc) - timedelta(days=LOGO_RETRY_DAYS)).isoformat()
+        for domain in sorted({d for d in (logo_domain(n) for n in names) if d}):
+            if time.monotonic() - started > seconds:
+                break
+            row = sql("SELECT image, fetched FROM company_logo WHERE domain=?", (domain,)).fetchone()
+            if row and (row["image"] or row["fetched"] > retry):
+                continue
+            image = logos.fetch(domain)
+            sql("""INSERT INTO company_logo VALUES (?, ?, ?) ON CONFLICT (domain)
+                   DO UPDATE SET image=excluded.image, fetched=excluded.fetched""",
+                (domain, image, datetime.now(timezone.utc).isoformat()))
+            db().commit()
+            found += bool(image)
+        return found
+
+    def email_logos(names):
+        """{name: cid} for the payees that have a stored logo, and the (cid, png) pictures to attach."""
+        by_domain, cids, pictures = {}, {}, []
+        for name in names:
+            domain = logo_domain(name)
+            if not domain:
+                continue
+            if domain not in by_domain:
+                row = sql("SELECT image FROM company_logo WHERE domain=?", (domain,)).fetchone()
+                by_domain[domain] = None
+                if row and row["image"]:
+                    by_domain[domain] = f"logo{len(pictures) + 1}"
+                    pictures.append((by_domain[domain], bytes(row["image"])))
+            if by_domain[domain]:
+                cids[name] = by_domain[domain]
+        return cids, pictures
+
+    def logo_payees():
+        """Names that show in the emails with a logo: active bills and regular charges not yet added as bills."""
+        names = [b["name"] for b in sql("SELECT name FROM bill WHERE active=1 ORDER BY name")]
+        names += [r["name"] for r in recurring_charges() if r["active"] and r["state"] is None]
+        return list(dict.fromkeys(names))
+
     REMIND_CHOICES = (1, 3, 5, 7, 14)
 
     def reminder_days(user_id):
@@ -7898,9 +8001,12 @@ def create_app(config=None):
         return "\n".join(out)
 
     def status_email(title="Weekly status"):
-        """(text, html) for the status email."""
+        """(text, html, pictures) for the status email; pictures are the company logos the html shows."""
         data = status_data()
-        return status_text(data), render_template("email/status.html", d=data, title=title, link=app_link)
+        cids, pictures = email_logos([b["name"] for b in data["bills"]] +
+                                     [p["name"] for p in (data["debt"] or {}).get("payments", [])])
+        return (status_text(data), render_template("email/status.html", d=data, title=title, link=app_link, logos=cids),
+                pictures)
 
     def mail_footer_text():
         return (f"\n\nOpen the Inbox: {app_link('/inbox')}\n"
@@ -7964,6 +8070,10 @@ def create_app(config=None):
         sent = []
         by_days = {}
         footer = mail_footer_text()
+        try:
+            refresh_logos(logo_payees())
+        except Exception:  # a logo is a nicety; never let it stop the reminders
+            app.logger.exception("Fetching company logos failed")
         for person in recipients("reminders"):
             days = reminder_days(person["user_id"])
             if days not in by_days:
@@ -7973,10 +8083,12 @@ def create_app(config=None):
             if not new:
                 continue
             heading = f"{len(new)} thing{'s' if len(new) != 1 else ''} to look at"
+            cids, pictures = email_logos([item["title"] for item in new if item["kind"] in ("bill", "overdue", "expected")])
             send_mail(person["email"], f"Household Finance: {heading}",
                       "\n".join("• " + item["text"] for item in new) + footer,
                       html=render_template("email/reminders.html", items=new, heading=heading, name=person["name"],
-                                           link=app_link, today=date.today(), days=days))
+                                           link=app_link, today=date.today(), days=days, logos=cids),
+                      pictures=pictures)
             now = datetime.now(timezone.utc).isoformat()
             for key in [item["key"] for item in new]:
                 sql("INSERT INTO mail_log VALUES (?, ?, ?) ON CONFLICT (user_id, item) DO NOTHING",
@@ -7991,7 +8103,7 @@ def create_app(config=None):
                     continue
                 email = email or status_email(f"Week of {date.today().strftime('%B %-d')}")
                 send_mail(person["email"], f"Household Finance: week of {date.today().strftime('%B %-d')}",
-                          email[0] + footer, html=email[1])
+                          email[0] + footer, html=email[1], pictures=email[2])
                 sql("INSERT INTO mail_log VALUES (?, ?, ?)", (person["user_id"], week, datetime.now(timezone.utc).isoformat()))
                 db().commit()
                 sent.append((person["email"], "weekly status"))
@@ -8157,8 +8269,9 @@ def create_app(config=None):
                     flash("Add your email address first.", "error")
                 else:
                     try:
-                        text, html = status_email("Your status")
-                        send_mail(pref["email"], "Household Finance status", text + mail_footer_text(), html=html)
+                        text, html, pictures = status_email("Your status")
+                        send_mail(pref["email"], "Household Finance status", text + mail_footer_text(), html=html,
+                                  pictures=pictures)
                         flash(f"Status email sent to {pref['email']}.", "success")
                     except mailer.MailError as exc:
                         flash(str(exc), "error")

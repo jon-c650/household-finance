@@ -907,6 +907,12 @@ a.tag.label-tag:hover { text-decoration: underline; }
 .tag-picks legend { font-weight: 600; margin-bottom: .3rem; }
 .tag-row { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: .4rem 1rem; padding: .6rem 0; border-bottom: 1px solid var(--border); }
 .tag-row-main { display: grid; gap: .2rem; justify-items: start; }
+.logo-row { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem .8rem; padding: .6rem 0; border-bottom: 1px solid var(--border); }
+.logo-main { display: grid; gap: .15rem; flex: 1 1 12rem; min-width: 0; }
+.logo-pic { width: 36px; height: 36px; border-radius: 50%; border: 1px solid var(--border); flex: none; object-fit: cover; background: #fff; }
+.logo-letter { display: inline-grid; place-items: center; font-weight: 700; color: #44546b; background: #e9eef5; }
+.logo-row .budget-edit { flex: 1 1 100%; }
+@media (min-width: 700px) { .logo-row .budget-edit { flex: 0 1 auto; } }
 .split-table tfoot td { font-weight: 650; border-top: 1px solid var(--border); }
 .split-edit summary { cursor: pointer; font-weight: 600; margin: .75rem 0 .5rem; }
 .split-lines { display: grid; gap: .6rem; }

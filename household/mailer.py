@@ -46,7 +46,7 @@ def send(settings, password, to, subject, body, html=None, attachments=(), sende
         message.add_alternative(html, subtype="html")
         for cid, picture in pictures:
             message.get_payload()[1].add_related(picture, maintype="image", subtype="png", cid=f"<{cid}>",
-                                                 disposition="inline", filename="logo.png")
+                                                 disposition="inline", filename=f"{cid}.png")
     for filename, payload, mimetype in attachments:
         maintype, subtype = mimetype.split("/", 1)
         message.add_attachment(payload, maintype=maintype, subtype=subtype, filename=filename)

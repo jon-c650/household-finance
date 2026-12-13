@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% from "forms.html" import csrf %}
+{% block title %}Company logos{% endblock %}
+{% block content %}
+<div class="page-head"><h1>Company logos</h1>
+  <form method="post">{{ csrf() }}<button name="action" value="refresh" data-busy="Looking…">Look for logos now</button></form>
+</div>
+<section class="panel">
+  <p class="muted">Bills and regular charges show their company's logo in your emails. The app fetches each logo once from the company's own website and keeps a copy, so no logo service sees who you pay and opening an email loads nothing from the internet. If a name isn't recognized, type the company's website. Names without a logo keep a colored letter.</p>
+  {% for r in rows %}
+  <div class="logo-row">
+    {% if r.has_logo %}<img class="logo-pic" src="{{ url_for('logo_image', domain=r.domain) }}" alt="" width="36" height="36">{% else %}<span class="logo-pic logo-letter" aria-hidden="true">{{ r.name[:1]|upper }}</span>{% endif %}
+    <div class="logo-main">
+      <strong>{{ r.name }}</strong>
+      <small class="muted">{% if r.has_logo %}Logo from {{ r.domain }}{% elif r.domain and r.tried %}{{ r.domain }} didn't offer a logo{% elif r.domain %}From {{ r.domain }}, not fetched yet{% else %}Not recognized{% endif %}</small>
+    </div>
+    <details class="budget-edit"><summary>{{ 'Change' if r.domain else 'Add website' }}</summary>
+      <form class="inline wrap" method="post">{{ csrf() }}<input type="hidden" name="name" value="{{ r.name }}">
+        <label class="sr-only" for="site{{ loop.index }}">Website for {{ r.name }}</label>
+        <input id="site{{ loop.index }}" name="domain" maxlength="200" inputmode="url" autocomplete="off" placeholder="example.com" value="{{ r.custom }}">
+        <button>Save</button>
+        {% if r.custom %}<small class="muted">Leave it empty to go back to {{ 'the usual logo' }}.</small>{% endif %}
+      </form>
+    </details>
+  </div>
+  {% else %}<p>No bills or regular charges yet.</p>{% endfor %}
+</section>
+{% endblock %}

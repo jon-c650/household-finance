@@ -9,7 +9,9 @@ from pathlib import Path
 import pyotp
 from cryptography.fernet import Fernet
 
-from household import create_app
+from unittest import mock
+
+from household import create_app, logos
 from household.finance import cents, next_due, plan_values, scenario
 
 
@@ -42,6 +44,10 @@ class HouseholdCase(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
+        # Tests never reach out to company websites for logos.
+        fetch = mock.patch.object(logos, "fetch", return_value=None)
+        self.logo_fetch = fetch.start()
+        self.addCleanup(fetch.stop)
         settings = dict(TESTING=True, SECRET_KEY="test-only-" * 8, MFA_KEY=Fernet.generate_key().decode())
         pg = os.environ.get("HOUSEHOLD_TEST_POSTGRES")
         if pg:

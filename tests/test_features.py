@@ -21,6 +21,7 @@ from household import simplefin
 from household import mailer
 from household import websearch
 from household.statements import read_statement
+from household import logos
 from household.finance import (recurring_flows, bill_covers, project_balance, step_flow, retirement_projection, merchant_key, add_months, pay_ahead_date, goal_speedup, allocate, budget_status, detect_recurring, flow_ratio, goal_progress,
                                guess_category, parse_ofx, savings_plan,
                                parse_receipt_text, preset_range, forecast, forecast_settled, home_office,
@@ -1753,7 +1754,90 @@ class UserAdminTest(AdminBase):
         self.assertEqual(row, [("old", "admin", 1)])
 
 
+class LogoTest(unittest.TestCase):
+    @staticmethod
+    def picture(size=64, flat=False, fmt="PNG"):
+        from PIL import Image, ImageDraw
+        image = Image.new("RGB", (size, size), "white")
+        if not flat:
+            ImageDraw.Draw(image).ellipse((size // 8, size // 8, size * 7 // 8, size * 7 // 8), fill="#d33")
+        out = io.BytesIO()
+        image.save(out, fmt)
+        return out.getvalue()
+
+    def test_names_websites_and_pictures(self):
+        self.assertEqual(logos.known_domain("COMCAST-XFINITY CABLE SVCS"), "xfinity.com")
+        self.assertEqual(logos.known_domain("Paypal Microsoft"), "microsoft.com")
+        self.assertEqual(logos.known_domain("T-Mobile Tmobile"), "t-mobile.com")
+        self.assertIsNone(logos.known_domain("Spring Water District"))  # "ring" only as a word
+        self.assertEqual(logos.clean_domain(" https://www.Example.com/pay?x=1 "), "example.com")
+        for bad in ("10.0.0.1", "localhost", "a b", "", "http://"):
+            self.assertIsNone(logos.clean_domain(bad))
+        png = logos.to_png(self.picture())
+        from PIL import Image
+        self.assertEqual(Image.open(io.BytesIO(png)).size, (logos.SIZE, logos.SIZE))
+        self.assertIsNotNone(logos.to_png(self.picture(48, fmt="ICO")))
+        self.assertIsNone(logos.to_png(self.picture(flat=True)))  # blank
+        self.assertIsNone(logos.to_png(self.picture(16)))  # too small to look good
+        self.assertIsNone(logos.to_png(b"<svg></svg>"))
+
+    def test_fetch_prefers_the_app_icon(self):
+        page = (b'<link rel="icon" href="/small.png" sizes="32x32">'
+                b'<link rel="apple-touch-icon" href="/touch.png" sizes="180x180">')
+        asked = []
+
+        def get(opener, url, accept):
+            asked.append(url)
+            if url == "https://example.com/":
+                return page, url
+            return (self.picture(180), url) if url.endswith("/touch.png") else (None, None)
+
+        with mock.patch.object(logos, "_get", side_effect=get):
+            self.assertIsNotNone(logos.fetch("example.com"))
+        self.assertEqual(asked, ["https://example.com/", "https://example.com/touch.png"])
+        with mock.patch.object(logos, "_get", return_value=(None, None)):
+            self.assertIsNone(logos.fetch("example.com"))
+        self.assertIsNone(logos.fetch("192.168.1.10"))
+
+
 class EmailTest(AdminBase):
+    def test_company_logos(self):
+        self.enroll(self.alex, "alex")
+        self.post(self.alex, "/accounts", name="Checking", institution="Wells Fargo", kind="Checking", owner="0",
+                  opening="1000.00", opened=D(40))
+        account = re.search(r'/accounts/([a-f0-9-]+)"', self.get(self.alex, "/accounts").data.decode()).group(1)
+        self.post(self.alex, "/bills", account=account, name="Riverside Water", amount="40.00",
+                  due=(TODAY + timedelta(days=1)).isoformat(), cadence="Monthly")
+        page = self.get(self.alex, "/settings/logos").data.decode()
+        self.assertIn("Riverside Water", page)
+        self.assertIn("Not recognized", page)
+        self.post(self.alex, "/settings/logos", name="Riverside Water", domain="not a site")
+        self.assertIn("look like a website", self.get(self.alex, "/settings/logos").data.decode())
+        self.logo_fetch.return_value = LogoTest.picture()
+        self.post(self.alex, "/settings/logos", name="Riverside Water", domain="https://www.riverside-water.example.org/")
+        self.logo_fetch.assert_called_with("riverside-water.example.org")
+        page = self.get(self.alex, "/settings/logos").data.decode()
+        self.assertIn("Logo from riverside-water.example.org", page)
+        self.assertEqual(self.get(self.alex, "/logos/riverside-water.example.org.png").mimetype, "image/png")
+        self.assertEqual(self.get(self.alex, "/logos/nothing.example.png").status_code, 404)
+        self.assertIn("Company logo website set", self.get(self.alex, "/activity").data.decode())
+
+        # The reminder email attaches the logo instead of loading it from the web.
+        self.unlock_admin(self.alex, "alex")
+        self.post(self.alex, "/admin/email", host="smtp.example.com", port="587", security="starttls",
+                  sender="finance@example.com", username="finance@example.com", password="app-pass-123456")
+        self.post(self.alex, "/account/settings", action="email", email="alex@example.com", reminders="1")
+        with mock.patch.object(mailer, "send") as send:
+            self.assertEqual(self.cli_output("notify", "--no-weekly"), "alex@example.com: 1 reminder(s)")
+            html, pictures = send.call_args.kwargs["html"], send.call_args.kwargs["pictures"]
+            self.assertEqual([cid for cid, _ in pictures], ["logo1"])
+            self.assertIn('src="cid:logo1"', html)
+            self.assertNotIn("https://riverside", html)
+
+        # Clearing the website goes back to the letter.
+        self.post(self.alex, "/settings/logos", name="Riverside Water", domain="")
+        self.assertIn("Not recognized", self.get(self.alex, "/settings/logos").data.decode())
+
     def test_report_print_and_email(self):
         self.enroll(self.alex, "alex")
         self.post(self.alex, "/accounts", name="Checking", institution="Wells Fargo", kind="Checking", owner="0",

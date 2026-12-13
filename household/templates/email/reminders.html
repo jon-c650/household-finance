@@ -32,7 +32,7 @@
     {% for item in upcoming %}
     {% set sub %}{% if item.badge %}<span style="color:#9a560f;font-weight:600;">{{ 'Was due ' ~ item.when.split(', ', 1)[-1] if item.kind == 'overdue' else item.badge }}</span>{% if item.kind != 'overdue' %} · {{ item.when }}{% endif %}{% else %}{{ item.when }}{% endif %}{% endset %}
     {% set amount %}{% if item.kind == 'expected' %}<span style="font-weight:400;color:#6b7686;font-size:13px;">about </span>{% endif %}{{ item.amount|money }}{% endset %}
-    {{ c.row(item.title, amount, sub, false, icon=c.badge(item.title)) }}
+    {{ c.row(item.title, amount, sub, false, icon=c.badge(item.title, logo=(logos or {}).get(item.title))) }}
     {% endfor %}
     {% if upcoming|length > 1 %}{{ c.total('Total coming up', (upcoming|sum(attribute='amount'))|money) }}{% endif %}
   {% endcall %}{% endcall %}
