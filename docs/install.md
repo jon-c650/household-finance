@@ -83,6 +83,20 @@ bash install.sh
 
 If you use [Dockge](https://github.com/louislam/dockge), its **Update** button does the same download and restart (without the backup).
 
+### Stay on one release
+
+The installer follows the newest version. To stay on a release instead, pick one from the [releases page](https://github.com/jon-c650/household-finance/releases) and name it when you install or update:
+
+```bash
+HF_REF=v1.0.0 HF_IMAGE=ghcr.io/jon-c650/household-finance:1.0.0 bash install.sh
+```
+
+The release is saved in `.env`, so later updates stay on it. To follow the newest version again:
+
+```bash
+HF_IMAGE=ghcr.io/jon-c650/household-finance:latest bash install.sh
+```
+
 ## Behind a reverse proxy
 
 To reach the app at a public name through a reverse proxy such as Nginx Proxy Manager, answer **yes** to the reverse proxy question when installing, or add two lines to `.env` and run `docker compose up -d`:

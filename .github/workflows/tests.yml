@@ -41,10 +41,11 @@ jobs:
         run: python -m unittest discover -s tests -v
 
   image:
-    # After the tests pass on main, publish the ready-made app image that install.sh downloads.
+    # After the tests pass on main, publish the ready-made app image that install.sh downloads (as "latest").
+    # A version tag such as v1.0.0 also publishes it as 1.0.0 and 1.0, for installs that stay on one release.
     name: Publish the app image
     needs: test
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -67,8 +68,10 @@ jobs:
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
-            type=raw,value=latest
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
             type=raw,value=${{ steps.short.outputs.tag }}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
           labels: |
             org.opencontainers.image.title=Household Finance
             org.opencontainers.image.description=A private, self-hosted money app for a two-person household

@@ -26,4 +26,4 @@ docker compose -f compose.yaml -f compose.build.yaml up -d --build --wait
 
 ## How the image is published
 
-Every push to `main` runs the tests on SQLite and PostgreSQL. When they pass, GitHub builds the image for Intel/AMD and ARM, publishes it as `ghcr.io/jon-c650/household-finance:latest` (and a `sha-…` tag per commit), and then does a fresh install with `install.sh` on a clean machine to check it works. See [.github/workflows/tests.yml](../.github/workflows/tests.yml).
+Every push to `main` runs the tests on SQLite and PostgreSQL. When they pass, GitHub builds the image for Intel/AMD and ARM, publishes it as `ghcr.io/jon-c650/household-finance:latest` (and a `sha-…` tag per commit). Pushing a version tag such as `v1.0.0` publishes the same image as `1.0.0` and `1.0` too, and then does a fresh install with `install.sh` on a clean machine to check it works. See [.github/workflows/tests.yml](../.github/workflows/tests.yml).
